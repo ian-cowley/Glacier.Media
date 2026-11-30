@@ -29,28 +29,71 @@ public static unsafe class KittenTensorOps
                 }
                 sum += Vector512.Sum(vSum);
             }
-            if (Vector256.IsHardwareAccelerated && i <= length - 8)
+            if (i < length)
             {
-                var vSum = Vector256<float>.Zero;
-                for (; i <= length - 8; i += 8)
+                if (Vector256.IsHardwareAccelerated && i <= length - 8)
                 {
-                    vSum = Vector256.FusedMultiplyAdd(Vector256.Load(pA + i), Vector256.Load(pB + i), vSum);
+                    var vSum = Vector256<float>.Zero;
+                    for (; i <= length - 8; i += 8)
+                    {
+                        vSum = Vector256.FusedMultiplyAdd(Vector256.Load(pA + i), Vector256.Load(pB + i), vSum);
+                    }
+                    sum += Vector256.Sum(vSum);
                 }
-                sum += Vector256.Sum(vSum);
-            }
-            if (Vector128.IsHardwareAccelerated && i <= length - 4)
-            {
-                var vSum = Vector128<float>.Zero;
-                for (; i <= length - 4; i += 4)
+                if (Vector128.IsHardwareAccelerated && i <= length - 4)
                 {
-                    vSum = Vector128.FusedMultiplyAdd(Vector128.Load(pA + i), Vector128.Load(pB + i), vSum);
+                    var vSum = Vector128<float>.Zero;
+                    for (; i <= length - 4; i += 4)
+                    {
+                        vSum = Vector128.FusedMultiplyAdd(Vector128.Load(pA + i), Vector128.Load(pB + i), vSum);
+                    }
+                    sum += Vector128.Sum(vSum);
                 }
-                sum += Vector128.Sum(vSum);
+                for (; i < length; i++)
+                {
+                    sum += pA[i] * pB[i];
+                }
             }
-            for (; i < length; i++)
+        }
+        return sum;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static float DotPtr(float* pA, float* pB, int length)
+    {
+        int i = 0;
+        float sum = 0f;
+        if (Vector512.IsHardwareAccelerated && length >= 16)
+        {
+            var vSum = Vector512<float>.Zero;
+            for (; i <= length - 16; i += 16)
             {
-                sum += pA[i] * pB[i];
+                vSum = Vector512.FusedMultiplyAdd(Vector512.Load(pA + i), Vector512.Load(pB + i), vSum);
             }
+            sum += Vector512.Sum(vSum);
+            if (i == length) return sum;
+        }
+        if (Vector256.IsHardwareAccelerated && i <= length - 8)
+        {
+            var vSum = Vector256<float>.Zero;
+            for (; i <= length - 8; i += 8)
+            {
+                vSum = Vector256.FusedMultiplyAdd(Vector256.Load(pA + i), Vector256.Load(pB + i), vSum);
+            }
+            sum += Vector256.Sum(vSum);
+        }
+        if (Vector128.IsHardwareAccelerated && i <= length - 4)
+        {
+            var vSum = Vector128<float>.Zero;
+            for (; i <= length - 4; i += 4)
+            {
+                vSum = Vector128.FusedMultiplyAdd(Vector128.Load(pA + i), Vector128.Load(pB + i), vSum);
+            }
+            sum += Vector128.Sum(vSum);
+        }
+        for (; i < length; i++)
+        {
+            sum += pA[i] * pB[i];
         }
         return sum;
     }
@@ -162,7 +205,7 @@ public static unsafe class KittenTensorOps
         }
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static void Linear(
         ReadOnlySpan<float> input,
         ReadOnlySpan<float> weight,
@@ -176,19 +219,130 @@ public static unsafe class KittenTensorOps
         fixed (float* pOut = output)
         fixed (float* pB = bias)
         {
-            for (int o = 0; o < outFeatures; o++)
+            if ((long)outFeatures * inFeatures >= 524_288 && outFeatures >= 32)
             {
-                float sum = pB != null ? pB[o] : 0.0f;
-                var rowW = new ReadOnlySpan<float>(pW + o * inFeatures, inFeatures);
-                sum += Dot(input, rowW);
-                pOut[o] = sum;
+                float* inPtr = pIn;
+                float* wPtr = pW;
+                float* bPtr = pB;
+                float* outPtr = pOut;
+                int chunks = Math.Min(Environment.ProcessorCount, outFeatures / 16);
+                int rowsPerChunk = ((outFeatures + chunks - 1) / chunks + 3) & ~3;
+                int numChunks = (outFeatures + rowsPerChunk - 1) / rowsPerChunk;
+
+                Parallel.For(0, numChunks, c =>
+                {
+                    int oStart = c * rowsPerChunk;
+                    int oCount = Math.Min(rowsPerChunk, outFeatures - oStart);
+                    if (oCount > 0)
+                    {
+                        LinearPtr(
+                            inPtr,
+                            wPtr + (nint)oStart * inFeatures,
+                            bPtr != null ? bPtr + oStart : null,
+                            outPtr + oStart,
+                            inFeatures,
+                            oCount);
+                    }
+                });
+                return;
             }
+
+            LinearPtr(pIn, pW, pB, pOut, inFeatures, outFeatures);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal static void LinearPtr(
+        float* pIn,
+        float* pW,
+        float* pB,
+        float* pOut,
+        int inFeatures,
+        int outFeatures)
+    {
+        int o = 0;
+        for (; o <= outFeatures - 4; o += 4)
+        {
+            float* w0 = pW + (nint)o * inFeatures;
+            float* w1 = w0 + inFeatures;
+            float* w2 = w1 + inFeatures;
+            float* w3 = w2 + inFeatures;
+
+            float s0 = 0f, s1 = 0f, s2 = 0f, s3 = 0f;
+            int i = 0;
+            if (Vector512.IsHardwareAccelerated && inFeatures >= 16)
+            {
+                var a0 = Vector512<float>.Zero;
+                var a1 = Vector512<float>.Zero;
+                var a2 = Vector512<float>.Zero;
+                var a3 = Vector512<float>.Zero;
+                for (; i <= inFeatures - 16; i += 16)
+                {
+                    var vx = Vector512.Load(pIn + i);
+                    a0 = Vector512.FusedMultiplyAdd(vx, Vector512.Load(w0 + i), a0);
+                    a1 = Vector512.FusedMultiplyAdd(vx, Vector512.Load(w1 + i), a1);
+                    a2 = Vector512.FusedMultiplyAdd(vx, Vector512.Load(w2 + i), a2);
+                    a3 = Vector512.FusedMultiplyAdd(vx, Vector512.Load(w3 + i), a3);
+                }
+                s0 += Vector512.Sum(a0);
+                s1 += Vector512.Sum(a1);
+                s2 += Vector512.Sum(a2);
+                s3 += Vector512.Sum(a3);
+            }
+            else if (Vector256.IsHardwareAccelerated && inFeatures >= 8)
+            {
+                var a0 = Vector256<float>.Zero;
+                var a1 = Vector256<float>.Zero;
+                var a2 = Vector256<float>.Zero;
+                var a3 = Vector256<float>.Zero;
+                for (; i <= inFeatures - 8; i += 8)
+                {
+                    var vx = Vector256.Load(pIn + i);
+                    a0 = Vector256.FusedMultiplyAdd(vx, Vector256.Load(w0 + i), a0);
+                    a1 = Vector256.FusedMultiplyAdd(vx, Vector256.Load(w1 + i), a1);
+                    a2 = Vector256.FusedMultiplyAdd(vx, Vector256.Load(w2 + i), a2);
+                    a3 = Vector256.FusedMultiplyAdd(vx, Vector256.Load(w3 + i), a3);
+                }
+                s0 += Vector256.Sum(a0);
+                s1 += Vector256.Sum(a1);
+                s2 += Vector256.Sum(a2);
+                s3 += Vector256.Sum(a3);
+            }
+            for (; i < inFeatures; i++)
+            {
+                float xv = pIn[i];
+                s0 += xv * w0[i];
+                s1 += xv * w1[i];
+                s2 += xv * w2[i];
+                s3 += xv * w3[i];
+            }
+
+            if (pB != null)
+            {
+                s0 += pB[o];
+                s1 += pB[o + 1];
+                s2 += pB[o + 2];
+                s3 += pB[o + 3];
+            }
+
+            pOut[o] = s0;
+            pOut[o + 1] = s1;
+            pOut[o + 2] = s2;
+            pOut[o + 3] = s3;
+        }
+
+        for (; o < outFeatures; o++)
+        {
+            float sum = pB != null ? pB[o] : 0.0f;
+            sum += DotPtr(pIn, pW + (nint)o * inFeatures, inFeatures);
+            pOut[o] = sum;
         }
     }
 
     /// <summary>
     /// Batched linear projection over sequence tokens: input [seqLen, inFeatures] * W^T [inFeatures, outFeatures] + b.
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static void BatchLinear(
         ReadOnlySpan<float> input,
         ReadOnlySpan<float> weight,
@@ -198,11 +352,40 @@ public static unsafe class KittenTensorOps
         int inFeatures,
         int outFeatures)
     {
-        for (int s = 0; s < seqLen; s++)
+        if (seqLen <= 0 || outFeatures <= 0) return;
+
+        fixed (float* pIn = input)
+        fixed (float* pW = weight)
+        fixed (float* pB = bias)
+        fixed (float* pOut = output)
         {
-            var inSlice = input.Slice(s * inFeatures, inFeatures);
-            var outSlice = output.Slice(s * outFeatures, outFeatures);
-            Linear(inSlice, weight, bias, outSlice, inFeatures, outFeatures);
+            if (seqLen >= 4 && (long)seqLen * inFeatures * outFeatures >= 65_536)
+            {
+                float* inPtr = pIn;
+                float* wPtr = pW;
+                float* bPtr = pB;
+                float* outPtr = pOut;
+
+                int workers = Math.Min(Environment.ProcessorCount, seqLen);
+                int chunk = (seqLen + workers - 1) / workers;
+                int numChunks = (seqLen + chunk - 1) / chunk;
+
+                Parallel.For(0, numChunks, c =>
+                {
+                    int sStart = c * chunk;
+                    int sEnd = Math.Min(sStart + chunk, seqLen);
+                    for (int s = sStart; s < sEnd; s++)
+                    {
+                        LinearPtr(inPtr + (nint)s * inFeatures, wPtr, bPtr, outPtr + (nint)s * outFeatures, inFeatures, outFeatures);
+                    }
+                });
+                return;
+            }
+
+            for (int s = 0; s < seqLen; s++)
+            {
+                LinearPtr(pIn + (nint)s * inFeatures, pW, pB, pOut + (nint)s * outFeatures, inFeatures, outFeatures);
+            }
         }
     }
 
@@ -330,6 +513,11 @@ public static unsafe class KittenTensorOps
         if (Vector512.IsHardwareAccelerated && length >= 16)
         {
             var v = Vector512.Create(value);
+            for (; i <= length - 32; i += 32)
+            {
+                v.Store(dst + i);
+                v.Store(dst + i + 16);
+            }
             for (; i <= length - 16; i += 16)
                 v.Store(dst + i);
         }
@@ -358,6 +546,13 @@ public static unsafe class KittenTensorOps
         if (Vector512.IsHardwareAccelerated && length >= 16)
         {
             var vW = Vector512.Create(w);
+            for (; i <= length - 32; i += 32)
+            {
+                var d0 = Vector512.FusedMultiplyAdd(Vector512.Load(src + i), vW, Vector512.Load(dst + i));
+                var d1 = Vector512.FusedMultiplyAdd(Vector512.Load(src + i + 16), vW, Vector512.Load(dst + i + 16));
+                d0.Store(dst + i);
+                d1.Store(dst + i + 16);
+            }
             for (; i <= length - 16; i += 16)
             {
                 var vDst = Vector512.Load(dst + i);
@@ -430,6 +625,7 @@ public static unsafe class KittenTensorOps
     /// 1D Transposed Convolution (upsampling): input [inChannels, length] -> output [outChannels, outLength].
     /// Weight layout: [inChannels, outChannels, kernelSize].
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static void ConvTranspose1D(
         ReadOnlySpan<float> input,
         ReadOnlySpan<float> weight,
@@ -446,7 +642,9 @@ public static unsafe class KittenTensorOps
         int outLength = (length - 1) * stride + kernelSize + outputPadding - 2 * padding;
         if (outLength <= 0) return;
 
-        output.Clear();
+        int interiorStart = padding <= 0 ? 0 : Math.Min(length, (padding + stride - 1) / stride);
+        int maxTailIn = outLength + padding - kernelSize;
+        int interiorEnd = maxTailIn < 0 ? interiorStart : Math.Clamp(maxTailIn / stride + 1, interiorStart, length);
 
         fixed (float* pIn = input)
         fixed (float* pW = weight)
@@ -462,31 +660,48 @@ public static unsafe class KittenTensorOps
             {
                 float bVal = bPtr != null ? bPtr[oc] : 0.0f;
                 int ocOutOffset = oc * outLength;
-                if (bVal != 0.0f)
-                {
-                    for (int t = 0; t < outLength; t++)
-                    {
-                        outPtr[ocOutOffset + t] = bVal;
-                    }
-                }
+                float* pOutOc = outPtr + ocOutOffset;
+                FillConstant(pOutOc, outLength, bVal);
 
                 for (int ic = 0; ic < inChannels; ic++)
                 {
                     int icInOffset = ic * length;
                     int wOffset = (ic * outChannels + oc) * kernelSize;
+                    float* pWRow = wPtr + wOffset;
 
-                    for (int i = 0; i < length; i++)
+                    for (int i = 0; i < interiorStart; i++)
                     {
                         float inVal = inPtr[icInOffset + i];
                         if (inVal == 0.0f) continue;
-                        int outStart = i * stride;
-
+                        int outBase = i * stride - padding;
                         for (int k = 0; k < kernelSize; k++)
                         {
-                            int outIdx = outStart + k - padding;
-                            if (outIdx >= 0 && outIdx < outLength)
+                            int outIdx = outBase + k;
+                            if ((uint)outIdx < (uint)outLength)
                             {
-                                outPtr[ocOutOffset + outIdx] += inVal * wPtr[wOffset + k];
+                                pOutOc[outIdx] += inVal * pWRow[k];
+                            }
+                        }
+                    }
+
+                    for (int i = interiorStart; i < interiorEnd; i++)
+                    {
+                        float inVal = inPtr[icInOffset + i];
+                        if (inVal == 0.0f) continue;
+                        AccumulateScaledSimd(pWRow, pOutOc + (i * stride - padding), inVal, kernelSize);
+                    }
+
+                    for (int i = interiorEnd; i < length; i++)
+                    {
+                        float inVal = inPtr[icInOffset + i];
+                        if (inVal == 0.0f) continue;
+                        int outBase = i * stride - padding;
+                        for (int k = 0; k < kernelSize; k++)
+                        {
+                            int outIdx = outBase + k;
+                            if ((uint)outIdx < (uint)outLength)
+                            {
+                                pOutOc[outIdx] += inVal * pWRow[k];
                             }
                         }
                     }
@@ -498,6 +713,7 @@ public static unsafe class KittenTensorOps
     /// <summary>
     /// Layer Normalization over the last dimension (hiddenSize).
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static void LayerNorm(
         ReadOnlySpan<float> input,
         ReadOnlySpan<float> gamma,
@@ -507,32 +723,161 @@ public static unsafe class KittenTensorOps
         int hiddenSize,
         float eps = 1e-5f)
     {
-        for (int c = 0; c < count; c++)
+        if (count <= 0 || hiddenSize <= 0) return;
+
+        bool hasGamma = gamma.Length > 0;
+        bool hasBeta = beta.Length > 0;
+
+        fixed (float* pIn = input)
+        fixed (float* pG = gamma)
+        fixed (float* pB = beta)
+        fixed (float* pOut = output)
         {
-            var inSlice = input.Slice(c * hiddenSize, hiddenSize);
-            var outSlice = output.Slice(c * hiddenSize, hiddenSize);
-
-            float mean = Sum(inSlice) / hiddenSize;
-            float varSum = 0.0f;
-            for (int i = 0; i < hiddenSize; i++)
+            if ((long)count * hiddenSize >= 262_144 && count >= 16)
             {
-                float diff = inSlice[i] - mean;
-                varSum += diff * diff;
+                float* inPtr = pIn, gPtr = hasGamma ? pG : null, bPtr = hasBeta ? pB : null, outPtr = pOut;
+                Parallel.For(0, count, c =>
+                {
+                    LayerNormRow(inPtr + (nint)c * hiddenSize, gPtr, bPtr, outPtr + (nint)c * hiddenSize, hiddenSize, eps);
+                });
+                return;
             }
-            float invStd = 1.0f / MathF.Sqrt((varSum / hiddenSize) + eps);
 
-            for (int i = 0; i < hiddenSize; i++)
+            float* gUse = hasGamma ? pG : null;
+            float* bUse = hasBeta ? pB : null;
+            for (int c = 0; c < count; c++)
             {
-                float g = gamma.Length > 0 ? gamma[i] : 1.0f;
-                float b = beta.Length > 0 ? beta[i] : 0.0f;
-                outSlice[i] = ((inSlice[i] - mean) * invStd) * g + b;
+                LayerNormRow(pIn + (nint)c * hiddenSize, gUse, bUse, pOut + (nint)c * hiddenSize, hiddenSize, eps);
             }
         }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
+    private static void LayerNormRow(float* src, float* gamma, float* beta, float* dst, int hiddenSize, float eps)
+    {
+        float mean = SumPtr(src, hiddenSize) / hiddenSize;
+        float varSum = 0.0f;
+        int i = 0;
+
+        if (Vector512.IsHardwareAccelerated && hiddenSize >= 16)
+        {
+            var vMean = Vector512.Create(mean);
+            var vVar = Vector512<float>.Zero;
+            for (; i <= hiddenSize - 16; i += 16)
+            {
+                var diff = Vector512.Load(src + i) - vMean;
+                vVar = Vector512.FusedMultiplyAdd(diff, diff, vVar);
+            }
+            varSum += Vector512.Sum(vVar);
+        }
+        else if (Vector256.IsHardwareAccelerated && hiddenSize >= 8)
+        {
+            var vMean = Vector256.Create(mean);
+            var vVar = Vector256<float>.Zero;
+            for (; i <= hiddenSize - 8; i += 8)
+            {
+                var diff = Vector256.Load(src + i) - vMean;
+                vVar = Vector256.FusedMultiplyAdd(diff, diff, vVar);
+            }
+            varSum += Vector256.Sum(vVar);
+        }
+        for (; i < hiddenSize; i++)
+        {
+            float diff = src[i] - mean;
+            varSum += diff * diff;
+        }
+
+        float invStd = 1.0f / MathF.Sqrt((varSum / hiddenSize) + eps);
+        i = 0;
+
+        if (Vector512.IsHardwareAccelerated && hiddenSize >= 16)
+        {
+            var vMean = Vector512.Create(mean);
+            var vInvStd = Vector512.Create(invStd);
+            if (gamma != null && beta != null)
+            {
+                for (; i <= hiddenSize - 16; i += 16)
+                {
+                    var norm = (Vector512.Load(src + i) - vMean) * vInvStd;
+                    Vector512.FusedMultiplyAdd(norm, Vector512.Load(gamma + i), Vector512.Load(beta + i)).Store(dst + i);
+                }
+            }
+            else if (gamma != null)
+            {
+                for (; i <= hiddenSize - 16; i += 16)
+                {
+                    var norm = (Vector512.Load(src + i) - vMean) * vInvStd;
+                    (norm * Vector512.Load(gamma + i)).Store(dst + i);
+                }
+            }
+            else if (beta != null)
+            {
+                for (; i <= hiddenSize - 16; i += 16)
+                {
+                    var norm = (Vector512.Load(src + i) - vMean) * vInvStd;
+                    (norm + Vector512.Load(beta + i)).Store(dst + i);
+                }
+            }
+            else
+            {
+                for (; i <= hiddenSize - 16; i += 16)
+                {
+                    ((Vector512.Load(src + i) - vMean) * vInvStd).Store(dst + i);
+                }
+            }
+        }
+        else if (Vector256.IsHardwareAccelerated && hiddenSize >= 8)
+        {
+            var vMean = Vector256.Create(mean);
+            var vInvStd = Vector256.Create(invStd);
+            for (; i <= hiddenSize - 8; i += 8)
+            {
+                var norm = (Vector256.Load(src + i) - vMean) * vInvStd;
+                var vG = gamma != null ? Vector256.Load(gamma + i) : Vector256<float>.One;
+                var vB = beta != null ? Vector256.Load(beta + i) : Vector256<float>.Zero;
+                Vector256.FusedMultiplyAdd(norm, vG, vB).Store(dst + i);
+            }
+        }
+
+        for (; i < hiddenSize; i++)
+        {
+            float g = gamma != null ? gamma[i] : 1.0f;
+            float b = beta != null ? beta[i] : 0.0f;
+            dst[i] = ((src[i] - mean) * invStd) * g + b;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static float SumPtr(float* pA, int length)
+    {
+        int i = 0;
+        float sum = 0f;
+        if (Vector512.IsHardwareAccelerated && length >= 16)
+        {
+            var vSum = Vector512<float>.Zero;
+            for (; i <= length - 16; i += 16) vSum += Vector512.Load(pA + i);
+            sum += Vector512.Sum(vSum);
+        }
+        if (Vector256.IsHardwareAccelerated && i <= length - 8)
+        {
+            var vSum = Vector256<float>.Zero;
+            for (; i <= length - 8; i += 8) vSum += Vector256.Load(pA + i);
+            sum += Vector256.Sum(vSum);
+        }
+        if (Vector128.IsHardwareAccelerated && i <= length - 4)
+        {
+            var vSum = Vector128<float>.Zero;
+            for (; i <= length - 4; i += 4) vSum += Vector128.Load(pA + i);
+            sum += Vector128.Sum(vSum);
+        }
+        for (; i < length; i++) sum += pA[i];
+        return sum;
     }
 
     /// <summary>
     /// Instance Normalization over time dimension for channels [channels, time].
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static void InstanceNorm(
         ReadOnlySpan<float> input,
         Span<float> output,
@@ -540,7 +885,7 @@ public static unsafe class KittenTensorOps
         int time,
         float eps = 1e-5f)
     {
-        if (time == 0) return;
+        if (time <= 0 || channels <= 0) return;
 
         fixed (float* pIn = input)
         fixed (float* pOut = output)
@@ -548,28 +893,20 @@ public static unsafe class KittenTensorOps
             float* inPtr = pIn;
             float* outPtr = pOut;
 
-            Parallel.For(0, channels, c =>
+            if (channels >= 4 && (long)channels * time >= 16_384)
             {
-                float* inSlice = inPtr + c * time;
-                float* outSlice = outPtr + c * time;
-
-                float sum = 0.0f;
-                for (int t = 0; t < time; t++) sum += inSlice[t];
-                float mean = sum / time;
-
-                float varSum = 0.0f;
-                for (int t = 0; t < time; t++)
+                Parallel.For(0, channels, c =>
                 {
-                    float diff = inSlice[t] - mean;
-                    varSum += diff * diff;
-                }
-                float invStd = 1.0f / MathF.Sqrt((varSum / time) + eps);
-
-                for (int t = 0; t < time; t++)
+                    InstanceNormAffineChannel(inPtr + (nint)c * time, outPtr + (nint)c * time, time, eps, gamma: 1.0f, beta: 0.0f);
+                });
+            }
+            else
+            {
+                for (int c = 0; c < channels; c++)
                 {
-                    outSlice[t] = (inSlice[t] - mean) * invStd;
+                    InstanceNormAffineChannel(inPtr + (nint)c * time, outPtr + (nint)c * time, time, eps, gamma: 1.0f, beta: 0.0f);
                 }
-            });
+            }
         }
     }
 
@@ -579,6 +916,7 @@ public static unsafe class KittenTensorOps
     /// out = normed * (gamma + 1.0) + beta
     /// where gamma, beta come from style projection [2 * channels].
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static void AdaIN(
         ReadOnlySpan<float> input,
         ReadOnlySpan<float> styleProjection,
@@ -586,32 +924,141 @@ public static unsafe class KittenTensorOps
         int channels,
         int time)
     {
-        InstanceNorm(input, output, channels, time);
+        if (time <= 0 || channels <= 0) return;
 
+        fixed (float* pIn = input)
         fixed (float* pProj = styleProjection)
         fixed (float* pOut = output)
         {
-            for (int c = 0; c < channels; c++)
-            {
-                float gamma = pProj[c] + 1.0f;
-                float beta = pProj[channels + c];
-                int offset = c * time;
+            float* inPtr = pIn;
+            float* projPtr = pProj;
+            float* outPtr = pOut;
 
-                for (int t = 0; t < time; t++)
+            if (channels >= 4 && (long)channels * time >= 16_384)
+            {
+                Parallel.For(0, channels, c =>
                 {
-                    pOut[offset + t] = pOut[offset + t] * gamma + beta;
+                    InstanceNormAffineChannel(
+                        inPtr + (nint)c * time,
+                        outPtr + (nint)c * time,
+                        time,
+                        1e-5f,
+                        gamma: projPtr[c] + 1.0f,
+                        beta: projPtr[channels + c]);
+                });
+            }
+            else
+            {
+                for (int c = 0; c < channels; c++)
+                {
+                    InstanceNormAffineChannel(
+                        inPtr + (nint)c * time,
+                        outPtr + (nint)c * time,
+                        time,
+                        1e-5f,
+                        gamma: projPtr[c] + 1.0f,
+                        beta: projPtr[channels + c]);
                 }
             }
         }
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
+    private static void InstanceNormAffineChannel(float* inSlice, float* outSlice, int time, float eps, float gamma, float beta)
+    {
+        float mean = SumPtr(inSlice, time) / time;
+
+        float varSum = 0.0f;
+        int t = 0;
+        if (Vector512.IsHardwareAccelerated && time >= 16)
+        {
+            var vMean = Vector512.Create(mean);
+            var vVar = Vector512<float>.Zero;
+            for (; t <= time - 16; t += 16)
+            {
+                var diff = Vector512.Load(inSlice + t) - vMean;
+                vVar = Vector512.FusedMultiplyAdd(diff, diff, vVar);
+            }
+            varSum += Vector512.Sum(vVar);
+        }
+        else if (Vector256.IsHardwareAccelerated && time >= 8)
+        {
+            var vMean = Vector256.Create(mean);
+            var vVar = Vector256<float>.Zero;
+            for (; t <= time - 8; t += 8)
+            {
+                var diff = Vector256.Load(inSlice + t) - vMean;
+                vVar = Vector256.FusedMultiplyAdd(diff, diff, vVar);
+            }
+            varSum += Vector256.Sum(vVar);
+        }
+        for (; t < time; t++)
+        {
+            float diff = inSlice[t] - mean;
+            varSum += diff * diff;
+        }
+
+        float invStd = 1.0f / MathF.Sqrt((varSum / time) + eps);
+        float scale = invStd * gamma;
+        float shift = beta - mean * scale;
+
+        t = 0;
+        if (Vector512.IsHardwareAccelerated && time >= 16)
+        {
+            var vScale = Vector512.Create(scale);
+            var vShift = Vector512.Create(shift);
+            for (; t <= time - 16; t += 16)
+            {
+                Vector512.FusedMultiplyAdd(Vector512.Load(inSlice + t), vScale, vShift).Store(outSlice + t);
+            }
+        }
+        else if (Vector256.IsHardwareAccelerated && time >= 8)
+        {
+            var vScale = Vector256.Create(scale);
+            var vShift = Vector256.Create(shift);
+            for (; t <= time - 8; t += 8)
+            {
+                Vector256.FusedMultiplyAdd(Vector256.Load(inSlice + t), vScale, vShift).Store(outSlice + t);
+            }
+        }
+        for (; t < time; t++)
+        {
+            outSlice[t] = (inSlice[t] - mean) * scale + beta;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
     public static void LeakyRelu(Span<float> span, float alpha = 0.2f)
     {
-        for (int i = 0; i < span.Length; i++)
+        int length = span.Length;
+        int i = 0;
+        fixed (float* p = span)
         {
-            float v = span[i];
-            if (v < 0.0f) span[i] = v * alpha;
+            if (Vector512.IsHardwareAccelerated && length >= 16)
+            {
+                var zero = Vector512<float>.Zero;
+                var vAlpha = Vector512.Create(alpha);
+                for (; i <= length - 16; i += 16)
+                {
+                    var v = Vector512.Load(p + i);
+                    Vector512.ConditionalSelect(Vector512.LessThan(v, zero), v * vAlpha, v).Store(p + i);
+                }
+            }
+            else if (Vector256.IsHardwareAccelerated && length >= 8)
+            {
+                var zero = Vector256<float>.Zero;
+                var vAlpha = Vector256.Create(alpha);
+                for (; i <= length - 8; i += 8)
+                {
+                    var v = Vector256.Load(p + i);
+                    Vector256.ConditionalSelect(Vector256.LessThan(v, zero), v * vAlpha, v).Store(p + i);
+                }
+            }
+            for (; i < length; i++)
+            {
+                float v = p[i];
+                if (v < 0.0f) p[i] = v * alpha;
+            }
         }
     }
 
@@ -629,20 +1076,43 @@ public static unsafe class KittenTensorOps
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static void Softmax(Span<float> span)
     {
+        if (span.IsEmpty) return;
         float max = Max(span);
         float sum = 0.0f;
-        for (int i = 0; i < span.Length; i++)
+        int length = span.Length;
+        fixed (float* p = span)
         {
-            float exp = MathF.Exp(span[i] - max);
-            span[i] = exp;
-            sum += exp;
-        }
-        float invSum = 1.0f / MathF.Max(sum, 1e-9f);
-        for (int i = 0; i < span.Length; i++)
-        {
-            span[i] *= invSum;
+            for (int i = 0; i < length; i++)
+            {
+                float exp = MathF.Exp(p[i] - max);
+                p[i] = exp;
+                sum += exp;
+            }
+            float invSum = 1.0f / MathF.Max(sum, 1e-9f);
+            int j = 0;
+            if (Vector512.IsHardwareAccelerated && length >= 16)
+            {
+                var vInv = Vector512.Create(invSum);
+                for (; j <= length - 16; j += 16)
+                {
+                    (Vector512.Load(p + j) * vInv).Store(p + j);
+                }
+            }
+            else if (Vector256.IsHardwareAccelerated && length >= 8)
+            {
+                var vInv = Vector256.Create(invSum);
+                for (; j <= length - 8; j += 8)
+                {
+                    (Vector256.Load(p + j) * vInv).Store(p + j);
+                }
+            }
+            for (; j < length; j++)
+            {
+                p[j] *= invSum;
+            }
         }
     }
 

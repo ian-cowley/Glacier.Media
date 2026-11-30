@@ -35,13 +35,25 @@ public static class MediaKernels
 
         if (Vector128.IsHardwareAccelerated && rowBytes >= 16)
         {
-            // Process 5 pixels (15 bytes) per SIMD step
-            int limit = rowBytes - 16;
-            while (x <= limit)
+            ref byte rSrc = ref MemoryMarshal.GetReference(srcRow);
+            ref byte rDst = ref MemoryMarshal.GetReference(dstRow);
+            var mask = RgbToBgrShuffleMask15;
+
+            int limit2 = rowBytes - 31;
+            while (x <= limit2)
             {
-                var v = Vector128.LoadUnsafe(ref MemoryMarshal.GetReference(srcRow.Slice(x)));
-                var shuffled = Vector128.Shuffle(v, RgbToBgrShuffleMask15);
-                shuffled.StoreUnsafe(ref MemoryMarshal.GetReference(dstRow.Slice(x)));
+                var v0 = Vector128.LoadUnsafe(ref rSrc, (nuint)x);
+                var v1 = Vector128.LoadUnsafe(ref rSrc, (nuint)(x + 15));
+                Vector128.Shuffle(v0, mask).StoreUnsafe(ref rDst, (nuint)x);
+                Vector128.Shuffle(v1, mask).StoreUnsafe(ref rDst, (nuint)(x + 15));
+                x += 30;
+            }
+
+            int limit1 = rowBytes - 16;
+            while (x <= limit1)
+            {
+                var v = Vector128.LoadUnsafe(ref rSrc, (nuint)x);
+                Vector128.Shuffle(v, mask).StoreUnsafe(ref rDst, (nuint)x);
                 x += 15;
             }
         }

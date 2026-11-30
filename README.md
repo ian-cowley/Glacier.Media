@@ -76,12 +76,27 @@ PngWriter.SavePng24("fjord.png", img.RgbPixels, img.Width, img.Height);
 
 ---
 
+## Benchmarks
+
+Measured in Release on **AMD Ryzen AI 9 HX 370 (12C/24T Zen 5, AVX-512), 31 GB RAM, Windows 11, .NET 10.0.15**:
+
+| Workload | Shape / Scope | Result | Throughput / Notes |
+| :--- | :--- | ---: | :--- |
+| `MelSpectrogram.Process` | 30 s @ 16 kHz (`80 x 2,998`) | **1.115 ms** | Sparse Mel filterbanks + vectorized FFT |
+| `MediaKernels.ConvertFrameBottomUp` | `1920 x 1080` RGB -> BGR | **237.4 us** | **4,212 FPS** (`0 B` heap alloc) |
+| `VisionPreprocessor.ExtractPatches` | `1024^2 -> 392^2` (`14x14`) | **1.055 ms** | 784 patches (`parallel` resample) |
+| `KittenTensorOps.BatchLinear` | `64 x 512 -> 512` | **0.205 ms** | 4-row tiled `Vector512` FMA |
+| `KittenTensorOps.AdaIN` / `LayerNorm` | `128 x 512` / `64 x 512` | **18.79 us** / **5.55 us** | Single fused affine norm pass |
+
+---
+
 ## Documentation
 
 - [User Manual Index](docs/manual.md) — Overview and shared containers/kernels
   - [Audio (TTS, STT, Voice Pipeline)](docs/manual/audio.md)
   - [Image & Video Generation](docs/manual/image-and-video.md)
   - [Vision & Frame Sampling](docs/manual/vision.md)
+- [Benchmarks](docs/benchmarks.md) — Complete audio, vision, and container kernel timings
 - [Architecture](docs/architecture.md) — FLUX.1 / Wan 2.1 DiT flow-matching pipelines, KittenTTS, and audio/video containers
 - [Changelog](CHANGELOG.md) — Release history (`v1.1.3`)
 

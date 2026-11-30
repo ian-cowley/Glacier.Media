@@ -1,6 +1,9 @@
 namespace Glacier.Media.Audio.Kitten;
 
 using System;
+using System.Buffers;
+using System.Runtime.CompilerServices;
+using System.Threading.Tasks;
 using Glacier.Inference.Format;
 
 /// <summary>
@@ -72,80 +75,123 @@ public sealed class KittenBiLstm
     /// input: [seqLen, inputSize]
     /// output: [seqLen, 2 * hiddenSize]
     /// </summary>
-    public void Forward(ReadOnlySpan<float> input, Span<float> output, int seqLen)
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    public unsafe void Forward(ReadOnlySpan<float> input, Span<float> output, int seqLen)
     {
+        if (seqLen <= 0) return;
+
         int h = HiddenSize;
         int h4 = 4 * h;
         int outDim = 2 * h;
+        int dirElems = seqLen * h;
+        int projElems = seqLen * h4;
 
-        float[] fwdOutputs = new float[seqLen * h];
-        float[] bwdOutputs = new float[seqLen * h];
+        float[] fwdOutputs = ArrayPool<float>.Shared.Rent(dirElems);
+        float[] bwdOutputs = ArrayPool<float>.Shared.Rent(dirElems);
+        float[] fwdProj = ArrayPool<float>.Shared.Rent(projElems);
+        float[] bwdProj = ArrayPool<float>.Shared.Rent(projElems);
 
-        // 1. Forward direction
-        RunDirection(input, _wFwd, _rFwd, _bFwd, fwdOutputs, seqLen, reverse: false);
-
-        // 2. Backward direction
-        RunDirection(input, _wBwd, _rBwd, _bBwd, bwdOutputs, seqLen, reverse: true);
-
-        // 3. Concatenate forward and backward outputs [seqLen, 2*H]
-        for (int t = 0; t < seqLen; t++)
+        try
         {
-            var dst = output.Slice(t * outDim, outDim);
-            var fwdSrc = new ReadOnlySpan<float>(fwdOutputs, t * h, h);
-            var bwdSrc = new ReadOnlySpan<float>(bwdOutputs, t * h, h);
+            // Precompute input-to-gate projections X * W^T + B across all timesteps via batched tiled SIMD GEMM
+            KittenTensorOps.BatchLinear(input, _wFwd, _bFwd, fwdProj.AsSpan(0, projElems), seqLen, InputSize, h4);
+            KittenTensorOps.BatchLinear(input, _wBwd, _bBwd, bwdProj.AsSpan(0, projElems), seqLen, InputSize, h4);
 
-            fwdSrc.CopyTo(dst.Slice(0, h));
-            bwdSrc.CopyTo(dst.Slice(h, h));
+            fixed (float* pRf = _rFwd, pRb = _rBwd)
+            fixed (float* pFwdProj = fwdProj, pBwdProj = bwdProj)
+            fixed (float* pFwdOut = fwdOutputs, pBwdOut = bwdOutputs)
+            {
+                if (dirElems >= 4_096)
+                {
+                    float* rf = pRf, rb = pRb;
+                    float* fp = pFwdProj, bp = pBwdProj;
+                    float* fo = pFwdOut, bo = pBwdOut;
+
+                    Parallel.Invoke(
+                        () => RunDirectionRecurrent(rf, fp, fo, seqLen, h, reverse: false),
+                        () => RunDirectionRecurrent(rb, bp, bo, seqLen, h, reverse: true));
+                }
+                else
+                {
+                    RunDirectionRecurrent(pRf, pFwdProj, pFwdOut, seqLen, h, reverse: false);
+                    RunDirectionRecurrent(pRb, pBwdProj, pBwdOut, seqLen, h, reverse: true);
+                }
+
+                // Concatenate forward and backward outputs [seqLen, 2*H]
+                fixed (float* pOut = output)
+                {
+                    long copyBytes = (long)h * sizeof(float);
+                    for (int t = 0; t < seqLen; t++)
+                    {
+                        float* dst = pOut + (nint)t * outDim;
+                        Buffer.MemoryCopy(pFwdOut + (nint)t * h, dst, copyBytes, copyBytes);
+                        Buffer.MemoryCopy(pBwdOut + (nint)t * h, dst + h, copyBytes, copyBytes);
+                    }
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(fwdOutputs);
+            ArrayPool<float>.Shared.Return(bwdOutputs);
+            ArrayPool<float>.Shared.Return(fwdProj);
+            ArrayPool<float>.Shared.Return(bwdProj);
         }
     }
 
-    private void RunDirection(
-        ReadOnlySpan<float> input,
-        ReadOnlySpan<float> w,
-        ReadOnlySpan<float> r,
-        ReadOnlySpan<float> b,
-        Span<float> output,
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static unsafe void RunDirectionRecurrent(
+        float* rPtr,
+        float* precomputedProj,
+        float* outPtr,
         int seqLen,
+        int h,
         bool reverse)
     {
-        int h = HiddenSize;
         int h4 = 4 * h;
-
-        Span<float> hidden = stackalloc float[h];
-        Span<float> cell = stackalloc float[h];
-        Span<float> gates = stackalloc float[h4];
-        hidden.Clear();
-        cell.Clear();
-
-        for (int step = 0; step < seqLen; step++)
+        const int StackLimit = 2048;
+        float[]? rentedH = h > StackLimit ? ArrayPool<float>.Shared.Rent(h * 2 + h4) : null;
+        try
         {
-            int t = reverse ? (seqLen - 1 - step) : step;
-            var xt = input.Slice(t * InputSize, InputSize);
-
-            // gates = xt * W^T + hidden * R^T + b
-            b.CopyTo(gates);
-            for (int g = 0; g < h4; g++)
+            Span<float> stackBuf = rentedH == null ? stackalloc float[h * 2 + h4] : Span<float>.Empty;
+            fixed (float* pRented = rentedH)
             {
-                var wRow = w.Slice(g * InputSize, InputSize);
-                var rRow = r.Slice(g * h, h);
-                gates[g] += KittenTensorOps.Dot(xt, wRow) + KittenTensorOps.Dot(hidden, rRow);
+                float* pWork = pRented != null ? pRented : (float*)Unsafe.AsPointer(ref stackBuf[0]);
+                float* pHidden = pWork;
+                float* pCell = pWork + h;
+                float* pGates = pWork + 2 * h;
+                new Span<float>(pWork, 2 * h).Clear();
+
+                for (int step = 0; step < seqLen; step++)
+                {
+                    int t = reverse ? (seqLen - 1 - step) : step;
+                    float* pPre = precomputedProj + (nint)t * h4;
+
+                    // gates = hidden * R^T + (xt * W^T + B)
+                    KittenTensorOps.LinearPtr(pHidden, rPtr, pPre, pGates, h, h4);
+
+                    // ONNX gate order: i (0..h), o (h..2h), f (2h..3h), c (3h..4h)
+                    float* pOutT = outPtr + (nint)t * h;
+                    for (int j = 0; j < h; j++)
+                    {
+                        float iGate = KittenTensorOps.Sigmoid(pGates[j]);
+                        float oGate = KittenTensorOps.Sigmoid(pGates[h + j]);
+                        float fGate = KittenTensorOps.Sigmoid(pGates[2 * h + j]);
+                        float gGate = MathF.Tanh(pGates[3 * h + j]);
+
+                        float cNew = fGate * pCell[j] + iGate * gGate;
+                        float hNew = oGate * MathF.Tanh(cNew);
+
+                        pCell[j] = cNew;
+                        pHidden[j] = hNew;
+                        pOutT[j] = hNew;
+                    }
+                }
             }
-
-            // ONNX gate order: i (0..h), o (h..2h), f (2h..3h), c (3h..4h)
-            for (int j = 0; j < h; j++)
-            {
-                float iGate = KittenTensorOps.Sigmoid(gates[j]);
-                float oGate = KittenTensorOps.Sigmoid(gates[h + j]);
-                float fGate = KittenTensorOps.Sigmoid(gates[2 * h + j]);
-                float gGate = MathF.Tanh(gates[3 * h + j]);
-
-                float cNew = fGate * cell[j] + iGate * gGate;
-                float hNew = oGate * MathF.Tanh(cNew);
-
-                cell[j] = cNew;
-                hidden[j] = hNew;
-                output[t * h + j] = hNew;
-            }
+        }
+        finally
+        {
+            if (rentedH != null) ArrayPool<float>.Shared.Return(rentedH);
         }
     }
 }

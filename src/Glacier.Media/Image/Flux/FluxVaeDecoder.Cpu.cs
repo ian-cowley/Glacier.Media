@@ -1,6 +1,7 @@
 namespace Glacier.Media.Image.Flux;
 
 using System;
+using System.Buffers;
 using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
 using System.Threading.Tasks;
@@ -199,18 +200,12 @@ public unsafe sealed partial class FluxVaeDecoder
                 fixed (float* pShort = shortcut)
                 {
                     Conv1x1(src, pShort, inC, outC, h, w, GetWeight($"{prefix}.nin_shortcut.weight"), GetWeight($"{prefix}.nin_shortcut.bias"));
-                    for (int i = 0; i < outC * spatial; i++)
-                    {
-                        dst[i] += pShort[i];
-                    }
+                    AddInPlaceSimd(dst, pShort, outC * spatial);
                 }
             }
             else
             {
-                for (int i = 0; i < outC * spatial; i++)
-                {
-                    dst[i] += src[i];
-                }
+                AddInPlaceSimd(dst, src, outC * spatial);
             }
         }
     }
@@ -257,40 +252,46 @@ public unsafe sealed partial class FluxVaeDecoder
                         float* pVLocal = (float*)vPtr;
                         float* pAttnLocal = (float*)attnPtr;
 
-                        float[] scores = new float[spatial];
-                        float maxScore = -float.MaxValue;
-
-                        for (int j = 0; j < spatial; j++)
+                        float[] scoresArr = ArrayPool<float>.Shared.Rent(spatial);
+                        try
                         {
-                            float dot = 0.0f;
-                            for (int c = 0; c < channels; c++)
+                            fixed (float* pScores = scoresArr)
                             {
-                                dot += pQLocal[c * spatial + i] * pKLocal[c * spatial + j];
-                            }
-                            dot *= scale;
-                            scores[j] = dot;
-                            if (dot > maxScore) maxScore = dot;
-                        }
+                                float maxScore = -float.MaxValue;
 
-                        // Softmax
-                        float sumExp = 0.0f;
-                        for (int j = 0; j < spatial; j++)
-                        {
-                            float exp = MathF.Exp(scores[j] - maxScore);
-                            scores[j] = exp;
-                            sumExp += exp;
-                        }
-                        float invSum = 1.0f / sumExp;
+                                for (int j = 0; j < spatial; j++)
+                                {
+                                    float dot = 0.0f;
+                                    for (int c = 0; c < channels; c++)
+                                    {
+                                        dot += pQLocal[c * spatial + i] * pKLocal[c * spatial + j];
+                                    }
+                                    dot *= scale;
+                                    pScores[j] = dot;
+                                    if (dot > maxScore) maxScore = dot;
+                                }
 
-                        // Weighted V sum
-                        for (int c = 0; c < channels; c++)
-                        {
-                            float val = 0.0f;
-                            for (int j = 0; j < spatial; j++)
-                            {
-                                val += scores[j] * invSum * pVLocal[c * spatial + j];
+                                // Softmax
+                                float sumExp = 0.0f;
+                                for (int j = 0; j < spatial; j++)
+                                {
+                                    float exp = MathF.Exp(pScores[j] - maxScore);
+                                    pScores[j] = exp;
+                                    sumExp += exp;
+                                }
+                                float invSum = 1.0f / sumExp;
+                                ScaleInPlaceSimd(pScores, spatial, invSum);
+
+                                // Weighted V sum using vectorized dot product
+                                for (int c = 0; c < channels; c++)
+                                {
+                                    pAttnLocal[c * spatial + i] = DotPtr(pScores, pVLocal + (nint)c * spatial, spatial);
+                                }
                             }
-                            pAttnLocal[c * spatial + i] = val;
+                        }
+                        finally
+                        {
+                            ArrayPool<float>.Shared.Return(scoresArr);
                         }
                     });
 
@@ -301,16 +302,74 @@ public unsafe sealed partial class FluxVaeDecoder
                         Conv1x1(pAttn, pProj, channels, channels, h, w, GetWeight($"{prefix}.proj_out.weight"), GetWeight($"{prefix}.proj_out.bias"));
 
                         // Residual add: dst = src + proj
-                        for (int i = 0; i < channels * spatial; i++)
-                        {
-                            dst[i] = src[i] + pProj[i];
-                        }
+                        Buffer.MemoryCopy(src, dst, (long)channels * spatial * sizeof(float), (long)channels * spatial * sizeof(float));
+                        AddInPlaceSimd(dst, pProj, channels * spatial);
                     }
                 }
             }
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void AddInPlaceSimd(float* dst, float* src, int count)
+    {
+        int i = 0;
+        if (Vector512.IsHardwareAccelerated && count >= 16)
+        {
+            for (; i <= count - 16; i += 16)
+                (Vector512.Load(dst + i) + Vector512.Load(src + i)).Store(dst + i);
+        }
+        if (Vector256.IsHardwareAccelerated && i <= count - 8)
+        {
+            for (; i <= count - 8; i += 8)
+                (Vector256.Load(dst + i) + Vector256.Load(src + i)).Store(dst + i);
+        }
+        for (; i < count; i++) dst[i] += src[i];
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void ScaleInPlaceSimd(float* data, int count, float scale)
+    {
+        int i = 0;
+        if (Vector512.IsHardwareAccelerated && count >= 16)
+        {
+            var vS = Vector512.Create(scale);
+            for (; i <= count - 16; i += 16)
+                (Vector512.Load(data + i) * vS).Store(data + i);
+        }
+        if (Vector256.IsHardwareAccelerated && i <= count - 8)
+        {
+            var vS = Vector256.Create(scale);
+            for (; i <= count - 8; i += 8)
+                (Vector256.Load(data + i) * vS).Store(data + i);
+        }
+        for (; i < count; i++) data[i] *= scale;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static float DotPtr(float* pA, float* pB, int length)
+    {
+        int i = 0;
+        float sum = 0f;
+        if (Vector512.IsHardwareAccelerated && length >= 16)
+        {
+            var acc = Vector512<float>.Zero;
+            for (; i <= length - 16; i += 16)
+                acc = Vector512.FusedMultiplyAdd(Vector512.Load(pA + i), Vector512.Load(pB + i), acc);
+            sum += Vector512.Sum(acc);
+        }
+        if (Vector256.IsHardwareAccelerated && i <= length - 8)
+        {
+            var acc = Vector256<float>.Zero;
+            for (; i <= length - 8; i += 8)
+                acc = Vector256.FusedMultiplyAdd(Vector256.Load(pA + i), Vector256.Load(pB + i), acc);
+            sum += Vector256.Sum(acc);
+        }
+        for (; i < length; i++) sum += pA[i] * pB[i];
+        return sum;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void GroupNorm(float* src, float* dst, int channels, int h, int w, int groups, float* weight, float* bias)
     {
         int channelsPerGroup = channels / groups;
@@ -326,7 +385,34 @@ public unsafe sealed partial class FluxVaeDecoder
             {
                 int fullC = g * channelsPerGroup + c;
                 float* pC = src + fullC * spatial;
-                for (int i = 0; i < spatial; i++)
+                int i = 0;
+                if (Vector512.IsHardwareAccelerated && spatial >= 16)
+                {
+                    var vSum = Vector512<float>.Zero;
+                    var vSq = Vector512<float>.Zero;
+                    for (; i <= spatial - 16; i += 16)
+                    {
+                        var v = Vector512.Load(pC + i);
+                        vSum += v;
+                        vSq = Vector512.FusedMultiplyAdd(v, v, vSq);
+                    }
+                    sum += Vector512.Sum(vSum);
+                    sumSq += Vector512.Sum(vSq);
+                }
+                if (Vector256.IsHardwareAccelerated && i <= spatial - 8)
+                {
+                    var vSum = Vector256<float>.Zero;
+                    var vSq = Vector256<float>.Zero;
+                    for (; i <= spatial - 8; i += 8)
+                    {
+                        var v = Vector256.Load(pC + i);
+                        vSum += v;
+                        vSq = Vector256.FusedMultiplyAdd(v, v, vSq);
+                    }
+                    sum += Vector256.Sum(vSum);
+                    sumSq += Vector256.Sum(vSq);
+                }
+                for (; i < spatial; i++)
                 {
                     float v = pC[i];
                     sum += v;
@@ -341,14 +427,29 @@ public unsafe sealed partial class FluxVaeDecoder
             for (int c = 0; c < channelsPerGroup; c++)
             {
                 int fullC = g * channelsPerGroup + c;
-                float gamma = weight[fullC];
-                float beta = bias[fullC];
+                float scale = invStd * weight[fullC];
+                float shift = bias[fullC] - mean * scale;
                 float* pSrcC = src + fullC * spatial;
                 float* pDstC = dst + fullC * spatial;
 
-                for (int i = 0; i < spatial; i++)
+                int i = 0;
+                if (Vector512.IsHardwareAccelerated && spatial >= 16)
                 {
-                    pDstC[i] = (pSrcC[i] - mean) * invStd * gamma + beta;
+                    var vScale = Vector512.Create(scale);
+                    var vShift = Vector512.Create(shift);
+                    for (; i <= spatial - 16; i += 16)
+                        Vector512.FusedMultiplyAdd(Vector512.Load(pSrcC + i), vScale, vShift).Store(pDstC + i);
+                }
+                if (Vector256.IsHardwareAccelerated && i <= spatial - 8)
+                {
+                    var vScale = Vector256.Create(scale);
+                    var vShift = Vector256.Create(shift);
+                    for (; i <= spatial - 8; i += 8)
+                        Vector256.FusedMultiplyAdd(Vector256.Load(pSrcC + i), vScale, vShift).Store(pDstC + i);
+                }
+                for (; i < spatial; i++)
+                {
+                    pDstC[i] = pSrcC[i] * scale + shift;
                 }
             }
         });
@@ -390,6 +491,7 @@ public unsafe sealed partial class FluxVaeDecoder
         });
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void Conv1x1(float* src, float* dst, int inC, int outC, int h, int w, float* weight, float* bias)
     {
         int spatial = h * w;
@@ -399,51 +501,57 @@ public unsafe sealed partial class FluxVaeDecoder
             float b = bias[oc];
             float* pDstOc = dst + oc * spatial;
 
-            // Initialize with bias
-            if (Vector256.IsHardwareAccelerated)
+            int i = 0;
+            if (Vector512.IsHardwareAccelerated && spatial >= 16)
+            {
+                var vb = Vector512.Create(b);
+                for (; i <= spatial - 16; i += 16) vb.Store(pDstOc + i);
+            }
+            if (Vector256.IsHardwareAccelerated && i <= spatial - 8)
             {
                 var vb = Vector256.Create(b);
-                int i = 0;
                 for (; i <= spatial - 8; i += 8) vb.Store(pDstOc + i);
-                for (; i < spatial; i++) pDstOc[i] = b;
             }
-            else
-            {
-                for (int i = 0; i < spatial; i++) pDstOc[i] = b;
-            }
+            for (; i < spatial; i++) pDstOc[i] = b;
 
             for (int ic = 0; ic < inC; ic++)
             {
                 float wVal = weight[oc * inC + ic];
                 float* pSrcIc = src + ic * spatial;
 
-                if (Vector256.IsHardwareAccelerated)
+                int s = 0;
+                if (Vector512.IsHardwareAccelerated && spatial >= 16)
                 {
-                    var vw = Vector256.Create(wVal);
-                    int i = 0;
-                    for (; i <= spatial - 16; i += 16)
+                    var vw = Vector512.Create(wVal);
+                    for (; s <= spatial - 32; s += 32)
                     {
-                        var d0 = Vector256.Load(pDstOc + i) + vw * Vector256.Load(pSrcIc + i);
-                        var d1 = Vector256.Load(pDstOc + i + 8) + vw * Vector256.Load(pSrcIc + i + 8);
-                        d0.Store(pDstOc + i);
-                        d1.Store(pDstOc + i + 8);
+                        var d0 = Vector512.FusedMultiplyAdd(vw, Vector512.Load(pSrcIc + s), Vector512.Load(pDstOc + s));
+                        var d1 = Vector512.FusedMultiplyAdd(vw, Vector512.Load(pSrcIc + s + 16), Vector512.Load(pDstOc + s + 16));
+                        d0.Store(pDstOc + s);
+                        d1.Store(pDstOc + s + 16);
                     }
-                    for (; i < spatial; i++)
+                    for (; s <= spatial - 16; s += 16)
                     {
-                        pDstOc[i] += pSrcIc[i] * wVal;
+                        Vector512.FusedMultiplyAdd(vw, Vector512.Load(pSrcIc + s), Vector512.Load(pDstOc + s)).Store(pDstOc + s);
                     }
                 }
-                else
+                if (Vector256.IsHardwareAccelerated && s <= spatial - 8)
                 {
-                    for (int i = 0; i < spatial; i++)
+                    var vw = Vector256.Create(wVal);
+                    for (; s <= spatial - 8; s += 8)
                     {
-                        pDstOc[i] += pSrcIc[i] * wVal;
+                        Vector256.FusedMultiplyAdd(vw, Vector256.Load(pSrcIc + s), Vector256.Load(pDstOc + s)).Store(pDstOc + s);
                     }
+                }
+                for (; s < spatial; s++)
+                {
+                    pDstOc[s] += pSrcIc[s] * wVal;
                 }
             }
         });
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void Conv3x3(float* src, float* dst, int inC, int outC, int h, int w, float* weight, float* bias)
     {
         int spatial = h * w;
@@ -457,21 +565,24 @@ public unsafe sealed partial class FluxVaeDecoder
             float* pDstRow = dst + oc * spatial + y * w;
 
             // Initialize row with bias
-            if (Vector256.IsHardwareAccelerated)
+            int bx = 0;
+            if (Vector512.IsHardwareAccelerated && w >= 16)
+            {
+                var vb = Vector512.Create(b);
+                for (; bx <= w - 16; bx += 16) vb.Store(pDstRow + bx);
+            }
+            if (Vector256.IsHardwareAccelerated && bx <= w - 8)
             {
                 var vb = Vector256.Create(b);
-                int x = 0;
-                for (; x <= w - 8; x += 8) vb.Store(pDstRow + x);
-                for (; x < w; x++) pDstRow[x] = b;
+                for (; bx <= w - 8; bx += 8) vb.Store(pDstRow + bx);
             }
-            else
-            {
-                for (int x = 0; x < w; x++) pDstRow[x] = b;
-            }
+            for (; bx < w; bx++) pDstRow[bx] = b;
 
             int y0 = y - 1;
             int y1 = y;
             int y2 = y + 1;
+            bool hasTop = y0 >= 0;
+            bool hasBot = y2 < h;
 
             float* wOc = weight + oc * (inC * 9);
 
@@ -480,9 +591,9 @@ public unsafe sealed partial class FluxVaeDecoder
                 float* wIc = wOc + ic * 9;
                 float* pSrcIc = src + ic * spatial;
 
-                float* r0 = y0 >= 0 ? (pSrcIc + y0 * w) : null;
+                float* r0 = hasTop ? (pSrcIc + y0 * w) : null;
                 float* r1 = pSrcIc + y1 * w;
-                float* r2 = y2 < h ? (pSrcIc + y2 * w) : null;
+                float* r2 = hasBot ? (pSrcIc + y2 * w) : null;
 
                 float w0 = wIc[0], w1 = wIc[1], w2 = wIc[2];
                 float w3 = wIc[3], w4 = wIc[4], w5 = wIc[5];
@@ -497,19 +608,61 @@ public unsafe sealed partial class FluxVaeDecoder
                     pDstRow[0] += sum;
                 }
 
-                // Middle vector loop x in [1, w - 8]
+                // Middle vector loop x in [1, w - 1]
                 int xMid = 1;
-                if (Vector256.IsHardwareAccelerated)
+                if (Vector512.IsHardwareAccelerated && w >= 18)
                 {
-                    var vw0 = Vector256.Create(w0);
-                    var vw1 = Vector256.Create(w1);
-                    var vw2 = Vector256.Create(w2);
-                    var vw3 = Vector256.Create(w3);
-                    var vw4 = Vector256.Create(w4);
-                    var vw5 = Vector256.Create(w5);
-                    var vw6 = Vector256.Create(w6);
-                    var vw7 = Vector256.Create(w7);
-                    var vw8 = Vector256.Create(w8);
+                    var vw0 = Vector512.Create(w0); var vw1 = Vector512.Create(w1); var vw2 = Vector512.Create(w2);
+                    var vw3 = Vector512.Create(w3); var vw4 = Vector512.Create(w4); var vw5 = Vector512.Create(w5);
+                    var vw6 = Vector512.Create(w6); var vw7 = Vector512.Create(w7); var vw8 = Vector512.Create(w8);
+                    int vecEnd = w - 17;
+
+                    if (hasTop && hasBot)
+                    {
+                        for (; xMid <= vecEnd; xMid += 16)
+                        {
+                            var acc = Vector512.Load(pDstRow + xMid);
+                            acc = Vector512.FusedMultiplyAdd(Vector512.Load(r0! + xMid - 1), vw0, acc);
+                            acc = Vector512.FusedMultiplyAdd(Vector512.Load(r0 + xMid), vw1, acc);
+                            acc = Vector512.FusedMultiplyAdd(Vector512.Load(r0 + xMid + 1), vw2, acc);
+                            acc = Vector512.FusedMultiplyAdd(Vector512.Load(r1 + xMid - 1), vw3, acc);
+                            acc = Vector512.FusedMultiplyAdd(Vector512.Load(r1 + xMid), vw4, acc);
+                            acc = Vector512.FusedMultiplyAdd(Vector512.Load(r1 + xMid + 1), vw5, acc);
+                            acc = Vector512.FusedMultiplyAdd(Vector512.Load(r2! + xMid - 1), vw6, acc);
+                            acc = Vector512.FusedMultiplyAdd(Vector512.Load(r2 + xMid), vw7, acc);
+                            acc = Vector512.FusedMultiplyAdd(Vector512.Load(r2 + xMid + 1), vw8, acc);
+                            acc.Store(pDstRow + xMid);
+                        }
+                    }
+                    else
+                    {
+                        for (; xMid <= vecEnd; xMid += 16)
+                        {
+                            var acc = Vector512.Load(pDstRow + xMid);
+                            if (r0 != null)
+                            {
+                                acc = Vector512.FusedMultiplyAdd(Vector512.Load(r0 + xMid - 1), vw0, acc);
+                                acc = Vector512.FusedMultiplyAdd(Vector512.Load(r0 + xMid), vw1, acc);
+                                acc = Vector512.FusedMultiplyAdd(Vector512.Load(r0 + xMid + 1), vw2, acc);
+                            }
+                            acc = Vector512.FusedMultiplyAdd(Vector512.Load(r1 + xMid - 1), vw3, acc);
+                            acc = Vector512.FusedMultiplyAdd(Vector512.Load(r1 + xMid), vw4, acc);
+                            acc = Vector512.FusedMultiplyAdd(Vector512.Load(r1 + xMid + 1), vw5, acc);
+                            if (r2 != null)
+                            {
+                                acc = Vector512.FusedMultiplyAdd(Vector512.Load(r2 + xMid - 1), vw6, acc);
+                                acc = Vector512.FusedMultiplyAdd(Vector512.Load(r2 + xMid), vw7, acc);
+                                acc = Vector512.FusedMultiplyAdd(Vector512.Load(r2 + xMid + 1), vw8, acc);
+                            }
+                            acc.Store(pDstRow + xMid);
+                        }
+                    }
+                }
+                if (Vector256.IsHardwareAccelerated && xMid <= w - 9)
+                {
+                    var vw0 = Vector256.Create(w0); var vw1 = Vector256.Create(w1); var vw2 = Vector256.Create(w2);
+                    var vw3 = Vector256.Create(w3); var vw4 = Vector256.Create(w4); var vw5 = Vector256.Create(w5);
+                    var vw6 = Vector256.Create(w6); var vw7 = Vector256.Create(w7); var vw8 = Vector256.Create(w8);
 
                     int vecEnd = w - 9;
                     for (; xMid <= vecEnd; xMid += 8)
@@ -518,20 +671,20 @@ public unsafe sealed partial class FluxVaeDecoder
 
                         if (r0 != null)
                         {
-                            acc += Vector256.Load(r0 + xMid - 1) * vw0
-                                 + Vector256.Load(r0 + xMid) * vw1
-                                 + Vector256.Load(r0 + xMid + 1) * vw2;
+                            acc = Vector256.FusedMultiplyAdd(Vector256.Load(r0 + xMid - 1), vw0, acc);
+                            acc = Vector256.FusedMultiplyAdd(Vector256.Load(r0 + xMid), vw1, acc);
+                            acc = Vector256.FusedMultiplyAdd(Vector256.Load(r0 + xMid + 1), vw2, acc);
                         }
 
-                        acc += Vector256.Load(r1 + xMid - 1) * vw3
-                             + Vector256.Load(r1 + xMid) * vw4
-                             + Vector256.Load(r1 + xMid + 1) * vw5;
+                        acc = Vector256.FusedMultiplyAdd(Vector256.Load(r1 + xMid - 1), vw3, acc);
+                        acc = Vector256.FusedMultiplyAdd(Vector256.Load(r1 + xMid), vw4, acc);
+                        acc = Vector256.FusedMultiplyAdd(Vector256.Load(r1 + xMid + 1), vw5, acc);
 
                         if (r2 != null)
                         {
-                            acc += Vector256.Load(r2 + xMid - 1) * vw6
-                                 + Vector256.Load(r2 + xMid) * vw7
-                                 + Vector256.Load(r2 + xMid + 1) * vw8;
+                            acc = Vector256.FusedMultiplyAdd(Vector256.Load(r2 + xMid - 1), vw6, acc);
+                            acc = Vector256.FusedMultiplyAdd(Vector256.Load(r2 + xMid), vw7, acc);
+                            acc = Vector256.FusedMultiplyAdd(Vector256.Load(r2 + xMid + 1), vw8, acc);
                         }
 
                         acc.Store(pDstRow + xMid);

@@ -5,6 +5,7 @@ using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
+using System.Threading.Tasks;
 
 /// <summary>
 /// High-performance SIMD Log-Mel Spectrogram DSP processor for speech recognition (Whisper / SenseVoice).
@@ -27,9 +28,13 @@ public sealed unsafe class MelSpectrogram : IDisposable
 
     private readonly float[] _window;
     private readonly float[] _melFilters; // [NMels, FftBins] flattened
+    private readonly int[] _melStart;
+    private readonly int[] _melEnd;
     private readonly int[] _bitReverse;
     private readonly float[] _twiddleCos;
     private readonly float[] _twiddleSin;
+    private readonly float[] _stageCos;
+    private readonly float[] _stageSin;
 
     // Preallocated scratch memory
     private float* _fftReal;
@@ -52,8 +57,20 @@ public sealed unsafe class MelSpectrogram : IDisposable
 
         _window = BuildHannWindow(WinLength);
         _melFilters = BuildMelFilterbank(NMels, FftBins, SampleRate, 0.0f, 8000.0f);
+        _melStart = new int[NMels];
+        _melEnd = new int[NMels];
+        for (int m = 0; m < NMels; m++)
+        {
+            int rowBase = m * FftBins;
+            int first = 0;
+            while (first < FftBins && _melFilters[rowBase + first] == 0.0f) first++;
+            int last = FftBins - 1;
+            while (last >= first && _melFilters[rowBase + last] == 0.0f) last--;
+            _melStart[m] = first;
+            _melEnd[m] = last >= first ? last + 1 : first;
+        }
         
-        // Precompute FFT structures for size 512
+        // Precompute FFT structures
         _bitReverse = BuildBitReverseTable(NFft);
         _twiddleCos = new float[NFft / 2];
         _twiddleSin = new float[NFft / 2];
@@ -62,6 +79,19 @@ public sealed unsafe class MelSpectrogram : IDisposable
             double angle = -2.0 * Math.PI * i / NFft;
             _twiddleCos[i] = (float)Math.Cos(angle);
             _twiddleSin[i] = (float)Math.Sin(angle);
+        }
+
+        _stageCos = new float[NFft];
+        _stageSin = new float[NFft];
+        for (int len = 2; len <= NFft; len <<= 1)
+        {
+            int half = len >> 1;
+            int step = NFft / len;
+            for (int k = 0; k < half; k++)
+            {
+                _stageCos[half + k] = _twiddleCos[k * step];
+                _stageSin[half + k] = _twiddleSin[k * step];
+            }
         }
 
         // Allocate unmanaged 64-byte aligned scratch buffers
@@ -86,97 +116,98 @@ public sealed unsafe class MelSpectrogram : IDisposable
         fixed (float* pAudio = audio)
         fixed (float* pWindow = _window)
         fixed (float* pMelFilters = _melFilters)
+        fixed (int* pMelStart = _melStart, pMelEnd = _melEnd, pBitRev = _bitReverse)
+        fixed (float* pStageCos = _stageCos, pStageSin = _stageSin)
         fixed (float* pOutMel = outputMel)
         {
             float maxLogVal = -1e30f;
 
-            for (int f = 0; f < nFrames; f++)
+            if (nFrames >= 64 && NFft <= 2048)
             {
-                int audioOffset = f * HopLength;
+                int numChunks = Math.Min(Environment.ProcessorCount, Math.Max(1, nFrames / 16));
+                int framesPerChunk = (nFrames + numChunks - 1) / numChunks;
+                float* pChunkMax = stackalloc float[numChunks];
 
-                // 1. Apply Hann window and zero pad to NFft
-                new Span<float>(_fftReal, NFft).Clear();
-                new Span<float>(_fftImag, NFft).Clear();
+                float* audioPtr = pAudio;
+                float* winPtr = pWindow;
+                float* melPtr = pMelFilters;
+                int* melStartPtr = pMelStart;
+                int* melEndPtr = pMelEnd;
+                int* bitRevPtr = pBitRev;
+                float* stageCosPtr = pStageCos;
+                float* stageSinPtr = pStageSin;
+                float* outPtr = pOutMel;
+                int audioLen = audio.Length;
+                int nFft = NFft;
+                int hopLen = HopLength;
+                int winLen = WinLength;
+                int nMels = NMels;
+                int fftBins = FftBins;
 
-                int copyLen = Math.Min(WinLength, audio.Length - audioOffset);
-                int i = 0;
-                if (Vector256.IsHardwareAccelerated)
+                Parallel.For(0, numChunks, c =>
                 {
-                    int vecLimit = copyLen - 8;
-                    for (; i <= vecLimit; i += 8)
+                    float* fftReal = stackalloc float[nFft];
+                    float* fftImag = stackalloc float[nFft];
+                    float* powerSpec = stackalloc float[fftBins];
+
+                    int fStart = c * framesPerChunk;
+                    int fEnd = Math.Min(fStart + framesPerChunk, nFrames);
+                    float localMax = -1e30f;
+
+                    for (int f = fStart; f < fEnd; f++)
                     {
-                        var vAudio = Vector256.Load(pAudio + audioOffset + i);
-                        var vWin = Vector256.Load(pWindow + i);
-                        (vAudio * vWin).Store(_fftReal + i);
+                        float frameMax = ProcessFrame(
+                            audioPtr + f * hopLen,
+                            Math.Min(winLen, audioLen - f * hopLen),
+                            winPtr, melPtr, melStartPtr, melEndPtr,
+                            bitRevPtr, stageCosPtr, stageSinPtr,
+                            fftReal, fftImag, powerSpec,
+                            outPtr + f, nFrames, nFft, nMels, fftBins);
+                        if (frameMax > localMax) localMax = frameMax;
                     }
+
+                    pChunkMax[c] = localMax;
+                });
+
+                for (int c = 0; c < numChunks; c++)
+                {
+                    if (pChunkMax[c] > maxLogVal) maxLogVal = pChunkMax[c];
                 }
-                for (; i < copyLen; i++)
+            }
+            else
+            {
+                for (int f = 0; f < nFrames; f++)
                 {
-                    _fftReal[i] = pAudio[audioOffset + i] * pWindow[i];
-                }
-
-                // 2. Perform in-place Radix-2 FFT
-                ComputeFft(_fftReal, _fftImag, NFft);
-
-                // 3. Compute Power Spectrum: |X|^2 = real^2 + imag^2
-                int b = 0;
-                if (Vector256.IsHardwareAccelerated)
-                {
-                    int vecLimit = FftBins - 8;
-                    for (; b <= vecLimit; b += 8)
-                    {
-                        var vr = Vector256.Load(_fftReal + b);
-                        var vi = Vector256.Load(_fftImag + b);
-                        (vr * vr + vi * vi).Store(_powerSpectrum + b);
-                    }
-                }
-                for (; b < FftBins; b++)
-                {
-                    float r = _fftReal[b];
-                    float im = _fftImag[b];
-                    _powerSpectrum[b] = r * r + im * im;
-                }
-
-                // 4. Multiply with Mel filterbank matrix: mel[m, f] = dot(filter[m], powerSpectrum)
-                for (int m = 0; m < NMels; m++)
-                {
-                    float* filterRow = pMelFilters + m * FftBins;
-                    float sum = 0.0f;
-
-                    int k = 0;
-                    if (Vector256.IsHardwareAccelerated)
-                    {
-                        var vAcc = Vector256<float>.Zero;
-                        int vecLimit = FftBins - 8;
-                        for (; k <= vecLimit; k += 8)
-                        {
-                            var vFilt = Vector256.Load(filterRow + k);
-                            var vPow = Vector256.Load(_powerSpectrum + k);
-                            vAcc += vFilt * vPow;
-                        }
-                        sum = Vector256.Sum(vAcc);
-                    }
-                    for (; k < FftBins; k++)
-                    {
-                        sum += filterRow[k] * _powerSpectrum[k];
-                    }
-
-                    // 5. Log compression: log10(max(sum, 1e-5))
-                    float logVal = MathF.Log10(Math.Max(sum, 1e-5f));
-                    pOutMel[m * nFrames + f] = logVal;
-
-                    if (logVal > maxLogVal)
-                    {
-                        maxLogVal = logVal;
-                    }
+                    int audioOffset = f * HopLength;
+                    int copyLen = Math.Min(WinLength, audio.Length - audioOffset);
+                    float frameMax = ProcessFrame(
+                        pAudio + audioOffset, copyLen,
+                        pWindow, pMelFilters, pMelStart, pMelEnd,
+                        pBitRev, pStageCos, pStageSin,
+                        _fftReal, _fftImag, _powerSpectrum,
+                        pOutMel + f, nFrames, NFft, NMels, FftBins);
+                    if (frameMax > maxLogVal) maxLogVal = frameMax;
                 }
             }
 
-            // 6. Normalize dynamic range: clamp to [max - 8.0, max] then (x + 4.0) / 4.0
+            // Normalize dynamic range: clamp to [max - 8.0, max] then (x + 4.0) / 4.0
             float clampMin = maxLogVal - 8.0f;
             int totalElements = NMels * nFrames;
             int j = 0;
-            if (Vector256.IsHardwareAccelerated)
+            if (Vector512.IsHardwareAccelerated && totalElements >= 16)
+            {
+                var vClampMin = Vector512.Create(clampMin);
+                var vFour = Vector512.Create(4.0f);
+                var vInvFour = Vector512.Create(0.25f);
+                int vecLimit = totalElements - 16;
+                for (; j <= vecLimit; j += 16)
+                {
+                    var v = Vector512.Load(pOutMel + j);
+                    var vClamped = Vector512.Max(v, vClampMin);
+                    ((vClamped + vFour) * vInvFour).Store(pOutMel + j);
+                }
+            }
+            if (Vector256.IsHardwareAccelerated && j <= totalElements - 8)
             {
                 var vClampMin = Vector256.Create(clampMin);
                 var vFour = Vector256.Create(4.0f);
@@ -197,16 +228,136 @@ public sealed unsafe class MelSpectrogram : IDisposable
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static float ProcessFrame(
+        float* pFrameAudio,
+        int copyLen,
+        float* pWindow,
+        float* pMelFilters,
+        int* pMelStart,
+        int* pMelEnd,
+        int* pBitRev,
+        float* pStageCos,
+        float* pStageSin,
+        float* fftReal,
+        float* fftImag,
+        float* powerSpectrum,
+        float* pOutCol,
+        int nFrames,
+        int nFft,
+        int nMels,
+        int fftBins)
+    {
+        // 1. Apply Hann window and zero pad to NFft
+        new Span<float>(fftReal, nFft).Clear();
+        new Span<float>(fftImag, nFft).Clear();
+
+        int i = 0;
+        if (Vector512.IsHardwareAccelerated && copyLen >= 16)
+        {
+            int vecLimit = copyLen - 16;
+            for (; i <= vecLimit; i += 16)
+            {
+                (Vector512.Load(pFrameAudio + i) * Vector512.Load(pWindow + i)).Store(fftReal + i);
+            }
+        }
+        if (Vector256.IsHardwareAccelerated && i <= copyLen - 8)
+        {
+            int vecLimit = copyLen - 8;
+            for (; i <= vecLimit; i += 8)
+            {
+                (Vector256.Load(pFrameAudio + i) * Vector256.Load(pWindow + i)).Store(fftReal + i);
+            }
+        }
+        for (; i < copyLen; i++)
+        {
+            fftReal[i] = pFrameAudio[i] * pWindow[i];
+        }
+
+        // 2. Perform in-place Radix-2 FFT
+        ComputeFftPtr(fftReal, fftImag, pBitRev, pStageCos, pStageSin, nFft);
+
+        // 3. Compute Power Spectrum: |X|^2 = real^2 + imag^2
+        int b = 0;
+        if (Vector512.IsHardwareAccelerated && fftBins >= 16)
+        {
+            int vecLimit = fftBins - 16;
+            for (; b <= vecLimit; b += 16)
+            {
+                var vr = Vector512.Load(fftReal + b);
+                var vi = Vector512.Load(fftImag + b);
+                Vector512.FusedMultiplyAdd(vr, vr, vi * vi).Store(powerSpectrum + b);
+            }
+        }
+        if (Vector256.IsHardwareAccelerated && b <= fftBins - 8)
+        {
+            int vecLimit = fftBins - 8;
+            for (; b <= vecLimit; b += 8)
+            {
+                var vr = Vector256.Load(fftReal + b);
+                var vi = Vector256.Load(fftImag + b);
+                Vector256.FusedMultiplyAdd(vr, vr, vi * vi).Store(powerSpectrum + b);
+            }
+        }
+        for (; b < fftBins; b++)
+        {
+            float r = fftReal[b];
+            float im = fftImag[b];
+            powerSpectrum[b] = r * r + im * im;
+        }
+
+        // 4. Sparse Mel filterbank projection using precomputed [melStart, melEnd) bounds
+        float maxLogVal = -1e30f;
+        for (int m = 0; m < nMels; m++)
+        {
+            float* filterRow = pMelFilters + m * fftBins;
+            int k = pMelStart[m];
+            int kEnd = pMelEnd[m];
+            float sum = 0.0f;
+
+            if (Vector512.IsHardwareAccelerated && kEnd - k >= 16)
+            {
+                var vAcc = Vector512<float>.Zero;
+                int vecLimit = kEnd - 16;
+                for (; k <= vecLimit; k += 16)
+                {
+                    vAcc = Vector512.FusedMultiplyAdd(Vector512.Load(filterRow + k), Vector512.Load(powerSpectrum + k), vAcc);
+                }
+                sum += Vector512.Sum(vAcc);
+            }
+            if (Vector256.IsHardwareAccelerated && kEnd - k >= 8)
+            {
+                var vAcc = Vector256<float>.Zero;
+                int vecLimit = kEnd - 8;
+                for (; k <= vecLimit; k += 8)
+                {
+                    vAcc = Vector256.FusedMultiplyAdd(Vector256.Load(filterRow + k), Vector256.Load(powerSpectrum + k), vAcc);
+                }
+                sum += Vector256.Sum(vAcc);
+            }
+            for (; k < kEnd; k++)
+            {
+                sum += filterRow[k] * powerSpectrum[k];
+            }
+
+            float logVal = MathF.Log10(Math.Max(sum, 1e-5f));
+            pOutCol[m * nFrames] = logVal;
+            if (logVal > maxLogVal) maxLogVal = logVal;
+        }
+
+        return maxLogVal;
+    }
+
     /// <summary>
-    /// Computes in-place Radix-2 Cooley-Tukey FFT.
+    /// Computes in-place Radix-2 Cooley-Tukey FFT with vectorized SIMD butterfly stages.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private void ComputeFft(float* real, float* imag, int n)
+    private static void ComputeFftPtr(float* real, float* imag, int* bitRev, float* stageCos, float* stageSin, int n)
     {
         // 1. Bit-reversal permutation
         for (int i = 0; i < n; i++)
         {
-            int j = _bitReverse[i];
+            int j = bitRev[i];
             if (i < j)
             {
                 float tempR = real[i]; real[i] = real[j]; real[j] = tempR;
@@ -218,33 +369,87 @@ public sealed unsafe class MelSpectrogram : IDisposable
         for (int len = 2; len <= n; len <<= 1)
         {
             int half = len >> 1;
-            int step = n / len;
+            float* twCos = stageCos + half;
+            float* twSin = stageSin + half;
 
-            for (int i = 0; i < n; i += len)
+            if (Vector512.IsHardwareAccelerated && half >= 16)
             {
-                for (int k = 0; k < half; k++)
+                for (int i = 0; i < n; i += len)
                 {
-                    int twiddleIdx = k * step;
-                    float c = _twiddleCos[twiddleIdx];
-                    float s = _twiddleSin[twiddleIdx];
+                    for (int k = 0; k < half; k += 16)
+                    {
+                        int uIdx = i + k;
+                        int vIdx = uIdx + half;
+                        var vc = Vector512.Load(twCos + k);
+                        var vs = Vector512.Load(twSin + k);
+                        var vr = Vector512.Load(real + vIdx);
+                        var vi = Vector512.Load(imag + vIdx);
 
-                    int uIdx = i + k;
-                    int vIdx = i + k + half;
+                        var tr = vr * vc - vi * vs;
+                        var ti = vr * vs + vi * vc;
 
-                    float vReal = real[vIdx];
-                    float vImag = imag[vIdx];
+                        var ur = Vector512.Load(real + uIdx);
+                        var ui = Vector512.Load(imag + uIdx);
 
-                    // Complex multiply: t = v * W
-                    float tReal = vReal * c - vImag * s;
-                    float tImag = vReal * s + vImag * c;
+                        (ur + tr).Store(real + uIdx);
+                        (ui + ti).Store(imag + uIdx);
+                        (ur - tr).Store(real + vIdx);
+                        (ui - ti).Store(imag + vIdx);
+                    }
+                }
+            }
+            else if (Vector256.IsHardwareAccelerated && half >= 8)
+            {
+                for (int i = 0; i < n; i += len)
+                {
+                    for (int k = 0; k < half; k += 8)
+                    {
+                        int uIdx = i + k;
+                        int vIdx = uIdx + half;
+                        var vc = Vector256.Load(twCos + k);
+                        var vs = Vector256.Load(twSin + k);
+                        var vr = Vector256.Load(real + vIdx);
+                        var vi = Vector256.Load(imag + vIdx);
 
-                    float uReal = real[uIdx];
-                    float uImag = imag[uIdx];
+                        var tr = vr * vc - vi * vs;
+                        var ti = vr * vs + vi * vc;
 
-                    real[uIdx] = uReal + tReal;
-                    imag[uIdx] = uImag + tImag;
-                    real[vIdx] = uReal - tReal;
-                    imag[vIdx] = uImag - tImag;
+                        var ur = Vector256.Load(real + uIdx);
+                        var ui = Vector256.Load(imag + uIdx);
+
+                        (ur + tr).Store(real + uIdx);
+                        (ui + ti).Store(imag + uIdx);
+                        (ur - tr).Store(real + vIdx);
+                        (ui - ti).Store(imag + vIdx);
+                    }
+                }
+            }
+            else
+            {
+                for (int i = 0; i < n; i += len)
+                {
+                    for (int k = 0; k < half; k++)
+                    {
+                        float c = twCos[k];
+                        float s = twSin[k];
+
+                        int uIdx = i + k;
+                        int vIdx = uIdx + half;
+
+                        float vReal = real[vIdx];
+                        float vImag = imag[vIdx];
+
+                        float tReal = vReal * c - vImag * s;
+                        float tImag = vReal * s + vImag * c;
+
+                        float uReal = real[uIdx];
+                        float uImag = imag[uIdx];
+
+                        real[uIdx] = uReal + tReal;
+                        imag[uIdx] = uImag + tImag;
+                        real[vIdx] = uReal - tReal;
+                        imag[vIdx] = uImag - tImag;
+                    }
                 }
             }
         }

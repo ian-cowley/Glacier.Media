@@ -148,29 +148,29 @@ public unsafe sealed partial class Wan3DVaeDecoder
             for (int c = 0; c < channels; c++)
             {
                 float* pSrcC = src + (long)c * spatial + sStart;
-                if (Vector256.IsHardwareAccelerated)
+                int i = 0;
+                if (Vector512.IsHardwareAccelerated && curTile >= 16)
                 {
-                    int i = 0;
+                    for (; i <= curTile - 16; i += 16)
+                    {
+                        var vSrc = Vector512.Load(pSrcC + i);
+                        var vSum = Vector512.Load(sumSq + i);
+                        Vector512.FusedMultiplyAdd(vSrc, vSrc, vSum).Store(sumSq + i);
+                    }
+                }
+                if (Vector256.IsHardwareAccelerated && i <= curTile - 8)
+                {
                     for (; i <= curTile - 8; i += 8)
                     {
                         var vSrc = Vector256.Load(pSrcC + i);
                         var vSum = Vector256.Load(sumSq + i);
-                        vSum = Vector256.FusedMultiplyAdd(vSrc, vSrc, vSum);
-                        vSum.Store(sumSq + i);
-                    }
-                    for (; i < curTile; i++)
-                    {
-                        float v = pSrcC[i];
-                        sumSq[i] += v * v;
+                        Vector256.FusedMultiplyAdd(vSrc, vSrc, vSum).Store(sumSq + i);
                     }
                 }
-                else
+                for (; i < curTile; i++)
                 {
-                    for (int i = 0; i < curTile; i++)
-                    {
-                        float v = pSrcC[i];
-                        sumSq[i] += v * v;
-                    }
+                    float v = pSrcC[i];
+                    sumSq[i] += v * v;
                 }
             }
 
@@ -186,16 +186,28 @@ public unsafe sealed partial class Wan3DVaeDecoder
                 float* pSrcC = src + (long)c * spatial + sStart;
                 float* pDstC = dst + (long)c * spatial + sStart;
 
-                if (Vector256.IsHardwareAccelerated && !applySilu)
+                if (!applySilu)
                 {
-                    var vG = Vector256.Create(g);
                     int i = 0;
-                    for (; i <= curTile - 8; i += 8)
+                    if (Vector512.IsHardwareAccelerated && curTile >= 16)
                     {
-                        var vSrc = Vector256.Load(pSrcC + i);
-                        var vInv = Vector256.Load(invRms + i);
-                        var vNorm = Vector256.Multiply(Vector256.Multiply(vSrc, vInv), vG);
-                        vNorm.Store(pDstC + i);
+                        var vG = Vector512.Create(g);
+                        for (; i <= curTile - 16; i += 16)
+                        {
+                            var vSrc = Vector512.Load(pSrcC + i);
+                            var vInv = Vector512.Load(invRms + i);
+                            (vSrc * vInv * vG).Store(pDstC + i);
+                        }
+                    }
+                    if (Vector256.IsHardwareAccelerated && i <= curTile - 8)
+                    {
+                        var vG = Vector256.Create(g);
+                        for (; i <= curTile - 8; i += 8)
+                        {
+                            var vSrc = Vector256.Load(pSrcC + i);
+                            var vInv = Vector256.Load(invRms + i);
+                            (vSrc * vInv * vG).Store(pDstC + i);
+                        }
                     }
                     for (; i < curTile; i++)
                     {
@@ -207,10 +219,7 @@ public unsafe sealed partial class Wan3DVaeDecoder
                     for (int i = 0; i < curTile; i++)
                     {
                         float norm = pSrcC[i] * invRms[i] * g;
-                        if (applySilu)
-                        {
-                            norm /= (1.0f + MathF.Exp(-norm));
-                        }
+                        norm /= (1.0f + MathF.Exp(-norm));
                         pDstC[i] = norm;
                     }
                 }
@@ -235,28 +244,40 @@ public unsafe sealed partial class Wan3DVaeDecoder
 
             if (w0 == 0f && w1 == 0f && w2 == 0f) continue;
 
-            if (Vector256.IsHardwareAccelerated && W >= 16)
+            if ((Vector512.IsHardwareAccelerated && W >= 18) || (Vector256.IsHardwareAccelerated && W >= 16))
             {
-                var vW0 = Vector256.Create(w0);
-                var vW1 = Vector256.Create(w1);
-                var vW2 = Vector256.Create(w2);
-
                 pDstRow[0] += pSrcRow[0] * w1 + pSrcRow[1] * w2;
 
                 int x = 1;
-                int xEnd = W - 9;
-                for (; x <= xEnd; x += 8)
+                if (Vector512.IsHardwareAccelerated && W >= 18)
                 {
-                    var vDst = Vector256.Load(pDstRow + x);
-                    var vLeft = Vector256.Load(pSrcRow + x - 1);
-                    var vMid  = Vector256.Load(pSrcRow + x);
-                    var vRight = Vector256.Load(pSrcRow + x + 1);
-
-                    vDst = Vector256.FusedMultiplyAdd(vLeft, vW0, vDst);
-                    vDst = Vector256.FusedMultiplyAdd(vMid, vW1, vDst);
-                    vDst = Vector256.FusedMultiplyAdd(vRight, vW2, vDst);
-
-                    vDst.Store(pDstRow + x);
+                    var vW0 = Vector512.Create(w0);
+                    var vW1 = Vector512.Create(w1);
+                    var vW2 = Vector512.Create(w2);
+                    int xEnd512 = W - 17;
+                    for (; x <= xEnd512; x += 16)
+                    {
+                        var vDst = Vector512.Load(pDstRow + x);
+                        vDst = Vector512.FusedMultiplyAdd(Vector512.Load(pSrcRow + x - 1), vW0, vDst);
+                        vDst = Vector512.FusedMultiplyAdd(Vector512.Load(pSrcRow + x), vW1, vDst);
+                        vDst = Vector512.FusedMultiplyAdd(Vector512.Load(pSrcRow + x + 1), vW2, vDst);
+                        vDst.Store(pDstRow + x);
+                    }
+                }
+                if (Vector256.IsHardwareAccelerated && x <= W - 9)
+                {
+                    var vW0 = Vector256.Create(w0);
+                    var vW1 = Vector256.Create(w1);
+                    var vW2 = Vector256.Create(w2);
+                    int xEnd = W - 9;
+                    for (; x <= xEnd; x += 8)
+                    {
+                        var vDst = Vector256.Load(pDstRow + x);
+                        vDst = Vector256.FusedMultiplyAdd(Vector256.Load(pSrcRow + x - 1), vW0, vDst);
+                        vDst = Vector256.FusedMultiplyAdd(Vector256.Load(pSrcRow + x), vW1, vDst);
+                        vDst = Vector256.FusedMultiplyAdd(Vector256.Load(pSrcRow + x + 1), vW2, vDst);
+                        vDst.Store(pDstRow + x);
+                    }
                 }
 
                 for (; x < W - 1; x++)
@@ -294,17 +315,7 @@ public unsafe sealed partial class Wan3DVaeDecoder
             for (int y = 0; y < H; y++)
             {
                 float* pDstRow = pDstOc + (long)y * W;
-                if (Vector256.IsHardwareAccelerated)
-                {
-                    var vB = Vector256.Create(b);
-                    int x = 0;
-                    for (; x <= W - 8; x += 8) vB.Store(pDstRow + x);
-                    for (; x < W; x++) pDstRow[x] = b;
-                }
-                else
-                {
-                    for (int x = 0; x < W; x++) pDstRow[x] = b;
-                }
+                FillRow(pDstRow, W, b);
 
                 for (int ic = 0; ic < inC; ic++)
                 {
@@ -344,17 +355,7 @@ public unsafe sealed partial class Wan3DVaeDecoder
             float* pWOc = pW + (long)oc * inC * 3;
             float* pDstOc = pDst + (long)oc * spatial;
 
-            if (Vector256.IsHardwareAccelerated)
-            {
-                var vB = Vector256.Create(b);
-                int s = 0;
-                for (; s <= spatial - 8; s += 8) vB.Store(pDstOc + s);
-                for (; s < spatial; s++) pDstOc[s] = b;
-            }
-            else
-            {
-                for (int s = 0; s < spatial; s++) pDstOc[s] = b;
-            }
+            FillRow(pDstOc, spatial, b);
 
             for (int ic = 0; ic < inC; ic++)
             {
@@ -369,52 +370,76 @@ public unsafe sealed partial class Wan3DVaeDecoder
                 float* pSrcT1 = pT1 != null ? pT1 + icSpatial : null;
                 float* pSrcT2 = pT2 + icSpatial;
 
-                if (Vector256.IsHardwareAccelerated)
+                int s = 0;
+                if (Vector512.IsHardwareAccelerated && spatial >= 16)
+                {
+                    var vW0 = pSrcT0 != null ? Vector512.Create(w0) : Vector512<float>.Zero;
+                    var vW1 = pSrcT1 != null ? Vector512.Create(w1) : Vector512<float>.Zero;
+                    var vW2 = Vector512.Create(w2);
+
+                    for (; s <= spatial - 16; s += 16)
+                    {
+                        var vDst = Vector512.Load(pDstOc + s);
+                        if (pSrcT0 != null)
+                        {
+                            vDst = Vector512.FusedMultiplyAdd(Vector512.Load(pSrcT0 + s), vW0, vDst);
+                        }
+                        if (pSrcT1 != null)
+                        {
+                            vDst = Vector512.FusedMultiplyAdd(Vector512.Load(pSrcT1 + s), vW1, vDst);
+                        }
+                        vDst = Vector512.FusedMultiplyAdd(Vector512.Load(pSrcT2 + s), vW2, vDst);
+                        vDst.Store(pDstOc + s);
+                    }
+                }
+                if (Vector256.IsHardwareAccelerated && s <= spatial - 8)
                 {
                     var vW0 = pSrcT0 != null ? Vector256.Create(w0) : Vector256<float>.Zero;
                     var vW1 = pSrcT1 != null ? Vector256.Create(w1) : Vector256<float>.Zero;
                     var vW2 = Vector256.Create(w2);
 
-                    int s = 0;
                     for (; s <= spatial - 8; s += 8)
                     {
                         var vDst = Vector256.Load(pDstOc + s);
                         if (pSrcT0 != null)
                         {
-                            var v0 = Vector256.Load(pSrcT0 + s);
-                            vDst = Vector256.FusedMultiplyAdd(v0, vW0, vDst);
+                            vDst = Vector256.FusedMultiplyAdd(Vector256.Load(pSrcT0 + s), vW0, vDst);
                         }
                         if (pSrcT1 != null)
                         {
-                            var v1 = Vector256.Load(pSrcT1 + s);
-                            vDst = Vector256.FusedMultiplyAdd(v1, vW1, vDst);
+                            vDst = Vector256.FusedMultiplyAdd(Vector256.Load(pSrcT1 + s), vW1, vDst);
                         }
-                        var v2 = Vector256.Load(pSrcT2 + s);
-                        vDst = Vector256.FusedMultiplyAdd(v2, vW2, vDst);
+                        vDst = Vector256.FusedMultiplyAdd(Vector256.Load(pSrcT2 + s), vW2, vDst);
                         vDst.Store(pDstOc + s);
                     }
-                    for (; s < spatial; s++)
-                    {
-                        float sum = 0f;
-                        if (pSrcT0 != null) sum += pSrcT0[s] * w0;
-                        if (pSrcT1 != null) sum += pSrcT1[s] * w1;
-                        sum += pSrcT2[s] * w2;
-                        pDstOc[s] += sum;
-                    }
                 }
-                else
+                for (; s < spatial; s++)
                 {
-                    for (int s = 0; s < spatial; s++)
-                    {
-                        float sum = 0f;
-                        if (pSrcT0 != null) sum += pSrcT0[s] * w0;
-                        if (pSrcT1 != null) sum += pSrcT1[s] * w1;
-                        sum += pSrcT2[s] * w2;
-                        pDstOc[s] += sum;
-                    }
+                    float sum = 0f;
+                    if (pSrcT0 != null) sum += pSrcT0[s] * w0;
+                    if (pSrcT1 != null) sum += pSrcT1[s] * w1;
+                    sum += pSrcT2[s] * w2;
+                    pDstOc[s] += sum;
                 }
             }
         });
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void FillRow(float* dst, int len, float value)
+    {
+        int i = 0;
+        if (Vector512.IsHardwareAccelerated && len >= 16)
+        {
+            var vB = Vector512.Create(value);
+            for (; i <= len - 16; i += 16) vB.Store(dst + i);
+        }
+        if (Vector256.IsHardwareAccelerated && i <= len - 8)
+        {
+            var vB = Vector256.Create(value);
+            for (; i <= len - 8; i += 8) vB.Store(dst + i);
+        }
+        for (; i < len; i++) dst[i] = value;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -428,17 +453,7 @@ public unsafe sealed partial class Wan3DVaeDecoder
             float* pWOc = pW + (long)oc * inC;
             float* pDstOc = pDst + (long)oc * spatial;
 
-            if (Vector256.IsHardwareAccelerated)
-            {
-                var vB = Vector256.Create(b);
-                int s = 0;
-                for (; s <= spatial - 8; s += 8) vB.Store(pDstOc + s);
-                for (; s < spatial; s++) pDstOc[s] = b;
-            }
-            else
-            {
-                for (int s = 0; s < spatial; s++) pDstOc[s] = b;
-            }
+            FillRow(pDstOc, spatial, b);
 
             for (int ic = 0; ic < inC; ic++)
             {
@@ -446,28 +461,28 @@ public unsafe sealed partial class Wan3DVaeDecoder
                 if (w == 0f) continue;
                 float* pSrcIc = pSrc + (long)ic * spatial;
 
-                if (Vector256.IsHardwareAccelerated)
+                int s = 0;
+                if (Vector512.IsHardwareAccelerated && spatial >= 16)
+                {
+                    var vW = Vector512.Create(w);
+                    for (; s <= spatial - 16; s += 16)
+                    {
+                        var vDst = Vector512.Load(pDstOc + s);
+                        Vector512.FusedMultiplyAdd(Vector512.Load(pSrcIc + s), vW, vDst).Store(pDstOc + s);
+                    }
+                }
+                if (Vector256.IsHardwareAccelerated && s <= spatial - 8)
                 {
                     var vW = Vector256.Create(w);
-                    int s = 0;
                     for (; s <= spatial - 8; s += 8)
                     {
                         var vDst = Vector256.Load(pDstOc + s);
-                        var vSrc = Vector256.Load(pSrcIc + s);
-                        vDst = Vector256.FusedMultiplyAdd(vSrc, vW, vDst);
-                        vDst.Store(pDstOc + s);
-                    }
-                    for (; s < spatial; s++)
-                    {
-                        pDstOc[s] += pSrcIc[s] * w;
+                        Vector256.FusedMultiplyAdd(Vector256.Load(pSrcIc + s), vW, vDst).Store(pDstOc + s);
                     }
                 }
-                else
+                for (; s < spatial; s++)
                 {
-                    for (int s = 0; s < spatial; s++)
-                    {
-                        pDstOc[s] += pSrcIc[s] * w;
-                    }
+                    pDstOc[s] += pSrcIc[s] * w;
                 }
             }
         });
@@ -489,17 +504,7 @@ public unsafe sealed partial class Wan3DVaeDecoder
             for (int y = 0; y < H; y++)
             {
                 float* pDstRow = pDstOc + (long)y * W;
-                if (Vector256.IsHardwareAccelerated)
-                {
-                    var vB = Vector256.Create(b);
-                    int x = 0;
-                    for (; x <= W - 8; x += 8) vB.Store(pDstRow + x);
-                    for (; x < W; x++) pDstRow[x] = b;
-                }
-                else
-                {
-                    for (int x = 0; x < W; x++) pDstRow[x] = b;
-                }
+                FillRow(pDstRow, W, b);
 
                 for (int ic = 0; ic < inC; ic++)
                 {

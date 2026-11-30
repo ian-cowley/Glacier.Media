@@ -1,9 +1,11 @@
 namespace Glacier.Media.Vision;
 
 using System;
+using System.Buffers;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
+using System.Threading.Tasks;
 
 /// <summary>
 /// High-performance SIMD image preprocessor for Vision-Language Models (Qwen 2-VL, SigLIP, CLIP, Llama-Vision).
@@ -53,55 +55,71 @@ public static unsafe class VisionPreprocessor
         float[] mean = useSigLipNorm ? SigLipMean : ClipMean;
         float[] std = useSigLipNorm ? SigLipStd : ClipStd;
         float invStd0 = 1.0f / std[0], invStd1 = 1.0f / std[1], invStd2 = 1.0f / std[2];
+        float s0 = invStd0 / 255.0f, s1 = invStd1 / 255.0f, s2 = invStd2 / 255.0f;
+        float b0 = -mean[0] * invStd0, b1 = -mean[1] * invStd1, b2 = -mean[2] * invStd2;
 
         // Temporary resized normalized image buffer: [targetHeight, targetWidth, 3]
         int resizedLen = targetWidth * targetHeight * 3;
         float* pResized = (float*)NativeMemory.AlignedAlloc((nuint)(resizedLen * sizeof(float)), 64);
 
+        const int StackWidthLimit = 1024;
+        int[]? rentedX = targetWidth > StackWidthLimit ? ArrayPool<int>.Shared.Rent(targetWidth * 2) : null;
+        float[]? rentedLerp = targetWidth > StackWidthLimit ? ArrayPool<float>.Shared.Rent(targetWidth) : null;
+        Span<int> stackX = targetWidth <= StackWidthLimit ? stackalloc int[targetWidth * 2] : Span<int>.Empty;
+        Span<float> stackLerp = targetWidth <= StackWidthLimit ? stackalloc float[targetWidth] : Span<float>.Empty;
+
         try
         {
-            // 1. Bilinear resize and normalize into float buffer
             float scaleX = (float)srcWidth / targetWidth;
             float scaleY = (float)srcHeight / targetHeight;
 
-            fixed (byte* pSrc = pixelData)
+            fixed (int* pRentedX = rentedX)
+            fixed (float* pRentedLerp = rentedLerp)
             {
-                for (int ty = 0; ty < targetHeight; ty++)
+                int* pX0 = pRentedX != null ? pRentedX : (int*)Unsafe.AsPointer(ref stackX[0]);
+                int* pX1 = pX0 + targetWidth;
+                float* pXLerp = pRentedLerp != null ? pRentedLerp : (float*)Unsafe.AsPointer(ref stackLerp[0]);
+
+                for (int tx = 0; tx < targetWidth; tx++)
                 {
-                    float sy = (ty + 0.5f) * scaleY - 0.5f;
-                    int y0 = Math.Clamp((int)MathF.Floor(sy), 0, srcHeight - 1);
-                    int y1 = Math.Clamp(y0 + 1, 0, srcHeight - 1);
-                    float yLerp = sy - y0;
+                    float sx = (tx + 0.5f) * scaleX - 0.5f;
+                    int x0 = Math.Clamp((int)MathF.Floor(sx), 0, srcWidth - 1);
+                    pX0[tx] = x0;
+                    pX1[tx] = Math.Clamp(x0 + 1, 0, srcWidth - 1);
+                    pXLerp[tx] = sx - x0;
+                }
 
-                    for (int tx = 0; tx < targetWidth; tx++)
+                // 1. Bilinear resize and normalize into float buffer
+                fixed (byte* pSrc = pixelData)
+                {
+                    if (targetHeight >= 64 && targetWidth * targetHeight >= 16_384)
                     {
-                        float sx = (tx + 0.5f) * scaleX - 0.5f;
-                        int x0 = Math.Clamp((int)MathF.Floor(sx), 0, srcWidth - 1);
-                        int x1 = Math.Clamp(x0 + 1, 0, srcWidth - 1);
-                        float xLerp = sx - x0;
+                        byte* srcPtr = pSrc;
+                        int workers = Math.Min(Environment.ProcessorCount, targetHeight);
+                        int chunk = (targetHeight + workers - 1) / workers;
+                        int numChunks = (targetHeight + chunk - 1) / chunk;
 
-                        int idx00 = (y0 * srcWidth + x0) * channels;
-                        int idx10 = (y0 * srcWidth + x1) * channels;
-                        int idx01 = (y1 * srcWidth + x0) * channels;
-                        int idx11 = (y1 * srcWidth + x1) * channels;
-
-                        int dstPixel = (ty * targetWidth + tx) * 3;
-
-                        // Sample RGB
-                        for (int c = 0; c < 3; c++)
+                        Parallel.For(0, numChunks, c =>
                         {
-                            float top = pSrc[idx00 + c] + (pSrc[idx10 + c] - pSrc[idx00 + c]) * xLerp;
-                            float bottom = pSrc[idx01 + c] + (pSrc[idx11 + c] - pSrc[idx01 + c]) * xLerp;
-                            float val = (top + (bottom - top) * yLerp) / 255.0f;
-
-                            float normVal = c switch
+                            int yStart = c * chunk;
+                            int yEnd = Math.Min(yStart + chunk, targetHeight);
+                            for (int ty = yStart; ty < yEnd; ty++)
                             {
-                                0 => (val - mean[0]) * invStd0,
-                                1 => (val - mean[1]) * invStd1,
-                                _ => (val - mean[2]) * invStd2
-                            };
-
-                            pResized[dstPixel + c] = normVal;
+                                ResampleNormalizeRow(
+                                    srcPtr, pResized, ty, srcWidth, srcHeight, channels,
+                                    targetWidth, scaleY, pX0, pX1, pXLerp,
+                                    s0, s1, s2, b0, b1, b2);
+                            }
+                        });
+                    }
+                    else
+                    {
+                        for (int ty = 0; ty < targetHeight; ty++)
+                        {
+                            ResampleNormalizeRow(
+                                pSrc, pResized, ty, srcWidth, srcHeight, channels,
+                                targetWidth, scaleY, pX0, pX1, pXLerp,
+                                s0, s1, s2, b0, b1, b2);
                         }
                     }
                 }
@@ -110,26 +128,25 @@ public static unsafe class VisionPreprocessor
             // 2. Spatial patchification: arrange into [numPatches, patchSize * patchSize * 3]
             fixed (float* pDst = outPatches)
             {
+                long rowCopyBytes = (long)patchSize * 3 * sizeof(float);
+                int patchRowStride = targetWidth * 3;
                 int patchIdx = 0;
+
                 for (int gy = 0; gy < gridH; gy++)
                 {
+                    int baseY = gy * patchSize;
                     for (int gx = 0; gx < gridW; gx++)
                     {
-                        float* patchOut = pDst + patchIdx * patchDim;
-                        int pPixel = 0;
+                        float* patchOut = pDst + (nint)patchIdx * patchDim;
+                        int baseX = gx * patchSize * 3;
 
                         for (int py = 0; py < patchSize; py++)
                         {
-                            int iy = gy * patchSize + py;
-                            for (int px = 0; px < patchSize; px++)
-                            {
-                                int ix = gx * patchSize + px;
-                                int srcOffset = (iy * targetWidth + ix) * 3;
-
-                                patchOut[pPixel++] = pResized[srcOffset];
-                                patchOut[pPixel++] = pResized[srcOffset + 1];
-                                patchOut[pPixel++] = pResized[srcOffset + 2];
-                            }
+                            Buffer.MemoryCopy(
+                                pResized + (nint)(baseY + py) * patchRowStride + baseX,
+                                patchOut + (nint)py * (patchSize * 3),
+                                rowCopyBytes,
+                                rowCopyBytes);
                         }
                         patchIdx++;
                     }
@@ -140,7 +157,67 @@ public static unsafe class VisionPreprocessor
         }
         finally
         {
+            if (rentedX != null) ArrayPool<int>.Shared.Return(rentedX);
+            if (rentedLerp != null) ArrayPool<float>.Shared.Return(rentedLerp);
             NativeMemory.AlignedFree(pResized);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
+    private static void ResampleNormalizeRow(
+        byte* pSrc,
+        float* pResized,
+        int ty,
+        int srcWidth,
+        int srcHeight,
+        int channels,
+        int targetWidth,
+        float scaleY,
+        int* pX0,
+        int* pX1,
+        float* pXLerp,
+        float s0,
+        float s1,
+        float s2,
+        float b0,
+        float b1,
+        float b2)
+    {
+        float sy = (ty + 0.5f) * scaleY - 0.5f;
+        int y0 = Math.Clamp((int)MathF.Floor(sy), 0, srcHeight - 1);
+        int y1 = Math.Clamp(y0 + 1, 0, srcHeight - 1);
+        float yLerp = sy - y0;
+
+        byte* row0 = pSrc + (nint)y0 * srcWidth * channels;
+        byte* row1 = pSrc + (nint)y1 * srcWidth * channels;
+        float* dstRow = pResized + (nint)ty * targetWidth * 3;
+
+        for (int tx = 0; tx < targetWidth; tx++)
+        {
+            int x0Off = pX0[tx] * channels;
+            int x1Off = pX1[tx] * channels;
+            float xLerp = pXLerp[tx];
+
+            byte* p00 = row0 + x0Off;
+            byte* p10 = row0 + x1Off;
+            byte* p01 = row1 + x0Off;
+            byte* p11 = row1 + x1Off;
+
+            float top0 = p00[0] + (p10[0] - p00[0]) * xLerp;
+            float bot0 = p01[0] + (p11[0] - p01[0]) * xLerp;
+            float v0 = top0 + (bot0 - top0) * yLerp;
+
+            float top1 = p00[1] + (p10[1] - p00[1]) * xLerp;
+            float bot1 = p01[1] + (p11[1] - p01[1]) * xLerp;
+            float v1 = top1 + (bot1 - top1) * yLerp;
+
+            float top2 = p00[2] + (p10[2] - p00[2]) * xLerp;
+            float bot2 = p01[2] + (p11[2] - p01[2]) * xLerp;
+            float v2 = top2 + (bot2 - top2) * yLerp;
+
+            dstRow[tx * 3] = v0 * s0 + b0;
+            dstRow[tx * 3 + 1] = v1 * s1 + b1;
+            dstRow[tx * 3 + 2] = v2 * s2 + b2;
         }
     }
 }
