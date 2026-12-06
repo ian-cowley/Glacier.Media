@@ -2,6 +2,10 @@
 
 All notable changes to `Glacier.Media` are documented here.
 
+## v1.1.5
+
+- Aligned `Glacier.Inference` package dependency to `1.11.0`.
+
 ## v1.1.3
 
 - Hardened image dimension and buffer bounds validation in `ImageDecoder`.
