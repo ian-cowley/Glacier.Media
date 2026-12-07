@@ -13,8 +13,8 @@
 
     <!-- NuGet Package Properties -->
     <PackageId>Glacier.Media</PackageId>
-    <Version>1.1.5</Version>
-    <PackageReleaseNotes>v1.1.5: Aligned Glacier.Inference 1.11.0 dependency.</PackageReleaseNotes>
+    <Version>1.1.6</Version>
+    <PackageReleaseNotes>v1.1.6: Aligned Glacier.Inference 1.12.0 dependency.</PackageReleaseNotes>
     <Authors>Ian Cowley</Authors>
     <Company>Glacier High-Performance Ecosystem</Company>
     <Description>Pure C# .NET 10 Generative Multimodal Media engine featuring FLUX.1 Flow-Matching DiT (CLIP-L BPE &amp; T5-XXL), Wan 2.1 3D Spatio-Temporal Video DiT &amp; CUDA/SIMD 3D Causal VAE, KittenTTS neural speech synthesis, procedural glottal formant TTS (ProceduralFormantTtsEngine / KokoroTtsEngine presets), OpenAI-compatible HTTP Whisper STT client proxy, and 2D/3D spatial multimodal projectors.</Description>
