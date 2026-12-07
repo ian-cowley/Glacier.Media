@@ -98,7 +98,7 @@ Measured in Release on **AMD Ryzen AI 9 HX 370 (12C/24T Zen 5, AVX-512), 31 GB R
   - [Vision & Frame Sampling](docs/manual/vision.md)
 - [Benchmarks](docs/benchmarks.md) — Complete audio, vision, and container kernel timings
 - [Architecture](docs/architecture.md) — FLUX.1 / Wan 2.1 DiT flow-matching pipelines, KittenTTS, and audio/video containers
-- [Changelog](CHANGELOG.md) — Release history (`v1.1.3`)
+- [Changelog](CHANGELOG.md) — Release history (`v1.1.6`)
 
 ---
 
