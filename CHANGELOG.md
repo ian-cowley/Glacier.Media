@@ -2,6 +2,10 @@
 
 All notable changes to `Glacier.Media` are documented here.
 
+## v1.1.7 (2026-12-09)
+
+- Aligned `Glacier.Inference` package dependency to `1.13.1`.
+
 ## v1.1.6 (2026-12-07)
 
 - Aligned `Glacier.Inference` package dependency to `1.12.0`.
