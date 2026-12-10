@@ -1,11 +1,14 @@
+![Glacier.Media Banner](assets/banner.jpg)
+
 # Glacier.Media
 
 [![NuGet CI](https://github.com/ian-cowley/Glacier.Media/actions/workflows/publish-nuget.yml/badge.svg)](https://github.com/ian-cowley/Glacier.Media/actions/workflows/publish-nuget.yml)
-![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
-![.NET 10](https://img.shields.io/badge/.NET-10.0-purple.svg)
+![License: MIT](https://img.shields.io/badge/License-MIT-0891b2.svg)
+![.NET 10+](https://img.shields.io/badge/.NET-10%2B-512bd4.svg)
 ![NativeAOT](https://img.shields.io/badge/NativeAOT-Compatible-brightgreen.svg)
+[![Website](https://img.shields.io/badge/Website-glaciersoftware.dev-06b6d4.svg)](https://glaciersoftware.dev/)
 
-`Glacier.Media` is a pure C# generative audio, image, video, and vision library for .NET 10 built on `Glacier.Inference`. It runs local neural speech synthesis (`KittenTtsEngine`), procedural vocal-tract synthesis, FLUX.1 image generation, Wan 2.1 video generation, OpenAI-compatible speech transcription, and zero-dependency media container encoding (WAV, PNG, BMP, APNG, GIF, AVI).
+`Glacier.Media` is a pure C# generative audio, image, video, and vision library for .NET 10+ built on `Glacier.Inference`. It runs local neural speech synthesis (`KittenTtsEngine`), procedural vocal-tract synthesis, FLUX.1 image generation, Wan 2.1 video generation, OpenAI-compatible speech transcription, and zero-dependency media container encoding (WAV, PNG, BMP, APNG, GIF, AVI).
 
 ---
 
