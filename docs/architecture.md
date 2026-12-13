@@ -7,6 +7,16 @@
 ## Subsystem Overview
 
 ```mermaid
+%%{init: {'theme': 'base', 'themeVariables': {
+  'background': '#0f1014',
+  'primaryColor': '#181a20',
+  'primaryTextColor': '#e5e7eb',
+  'primaryBorderColor': '#06b6d4',
+  'lineColor': '#8b93a3',
+  'secondaryColor': '#131419',
+  'tertiaryColor': '#1e2028',
+  'fontFamily': 'Inter, Segoe UI, sans-serif'
+}}}%%
 flowchart TB
     Kernels["MediaKernels + Glacier.Inference (GGUF / SafeTensors / CUDA / AVX-512)"]
     Kernels --> Audio["Audio: KittenTtsEngine, ProceduralFormantTtsEngine, WhisperEngine, WavWriter"]
