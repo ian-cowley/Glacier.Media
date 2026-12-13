@@ -86,7 +86,7 @@ Measured in Release on `AMD Ryzen AI 9 HX 370` (Zen 5 AVX-512), Windows 11, `.NE
 - [Glacier.Inference](https://github.com/ian-cowley/Glacier.Inference) — underlying GGUF loader, tensor ops, and CUDA execution backend
 - [Glacier.Vision](https://github.com/ian-cowley/Glacier.Vision) — classical zero-allocation computer vision filters, features, and optical flow
 - [Glacier.Agent](https://github.com/ian-cowley/Glacier.Agent) — autonomous agent runtime pairing tools with local audio and vision
-- [Glacier.Video](https://github.com/ian-cowley/Glacier.Video) — programmatic Remotion video studio for Glacier releases
+- [Glacier.Graphics](https://github.com/ian-cowley/Glacier.Graphics) — pure managed 2D vector engine, typography, and PNG/JPEG/PDF export
 
 ## Credits & Support
 
