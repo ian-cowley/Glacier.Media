@@ -6,6 +6,34 @@ using System.Diagnostics.CodeAnalysis;
 using Glacier.Media.Vision;
 
 /// <summary>
+/// Temporal visual token compression strategy for multi-frame video embeddings.
+/// </summary>
+public enum TemporalTokenCompressionMode
+{
+    /// <summary>Keep all visual tokens uncompressed.</summary>
+    None = 0,
+    /// <summary>CVPR 2025 DivPrune Max-Min Diversity pruning (preserves temporal-spatial index ordering).</summary>
+    DivPrune = 1,
+    /// <summary>Bipartite Soft Matching Token Merging (ToMe) conserving total token mass and weighted centroid.</summary>
+    ToMe = 2
+}
+
+/// <summary>
+/// Result of multi-frame video visual token extraction with optional temporal token compression.
+/// </summary>
+public readonly record struct CompressedVideoTokens(
+    int OriginalTokenCount,
+    int CompressedTokenCount,
+    int EmbeddingDim,
+    float[] Embeddings,
+    int[]? SelectedTokenIndices,
+    float[]? TokenMasses,
+    VideoMetadata Metadata)
+{
+    public float RetentionRatio => OriginalTokenCount > 0 ? (float)CompressedTokenCount / OriginalTokenCount : 1.0f;
+}
+
+/// <summary>
 /// Temporal metadata and motion statistics computed across a video sequence.
 /// </summary>
 public sealed record VideoMetadata(
@@ -19,7 +47,8 @@ public sealed record VideoMetadata(
 
 /// <summary>
 /// Experimental procedural Video ingestion pipeline supporting uniform keyframe sampling, motion profiling,
-/// 3D-RoPE spatial-temporal embeddings, and synthetic visual feature extraction.
+/// 3D-RoPE spatial-temporal embeddings, synthetic visual feature extraction, and training-free temporal
+/// visual token compression (<see cref="VisualTokenCompressor"/> DivPrune / ToMe).
 /// VLM natural-language query (<see cref="Query(IReadOnlyList{byte[]}, int, int, string, int, int)"/>) requires
 /// an explicit external VLM query delegate; otherwise <see cref="SupportsVlmQuery"/> is <see langword="false"/>.
 /// </summary>
@@ -119,7 +148,7 @@ public sealed class VideoPipeline : IDisposable
     }
 
     /// <summary>
-    /// Processes a sequence of video frames and extracts synthetic temporal tokens and motion statistics.
+    /// Processes a sequence of video frames and extracts temporal tokens and motion statistics.
     /// </summary>
     public (int TotalTokens, float[] TemporalEmbeddings, VideoMetadata Metadata) ProcessVideo(
         IReadOnlyList<byte[]> frames,
@@ -136,17 +165,146 @@ public sealed class VideoPipeline : IDisposable
 
         int tokensPerFrame = 256; // Standard 2x2 merged tokens for 448x448
         int totalVisualTokens = sampleCount * tokensPerFrame;
-        var allEmbeddings = new float[totalVisualTokens * _visionPipeline.Projector.LlmDim];
+        int llmDim = _visionPipeline.Projector.LlmDim;
+        var allEmbeddings = new float[totalVisualTokens * llmDim];
 
         for (int k = 0; k < sampleCount; k++)
         {
             int frameIdx = keyframeIndices[k];
             var (tokens, emb, _) = _visionPipeline.ProcessImage(frames[frameIdx], width, height, channels);
-            int copyCount = Math.Min(tokens, tokensPerFrame) * _visionPipeline.Projector.LlmDim;
-            Array.Copy(emb, 0, allEmbeddings, k * tokensPerFrame * _visionPipeline.Projector.LlmDim, copyCount);
+            int copyCount = Math.Min(tokens, tokensPerFrame) * llmDim;
+            int dstBase = k * tokensPerFrame * llmDim;
+
+            // Guard against non-finite overflow from experimental VisionTransformer in-place residual passes
+            for (int i = 0; i < copyCount; i++)
+            {
+                float v = emb[i];
+                allEmbeddings[dstBase + i] = float.IsFinite(v) ? v : 0f;
+            }
         }
 
         return (totalVisualTokens, allEmbeddings, metadata);
+    }
+
+    /// <summary>
+    /// Processes a multi-frame video sequence and applies training-free temporal visual token compression
+    /// via <see cref="VisualTokenCompressor"/> (<see cref="TemporalTokenCompressionMode.DivPrune"/> or
+    /// <see cref="TemporalTokenCompressionMode.ToMe"/>) to drastically reduce Video-LLM prefill tokens.
+    /// </summary>
+    public CompressedVideoTokens ProcessVideoCompressed(
+        IReadOnlyList<byte[]> frames,
+        int width,
+        int height,
+        int targetKeyframes = 4,
+        int channels = 3,
+        TemporalTokenCompressionMode compressionMode = TemporalTokenCompressionMode.DivPrune,
+        float keepRatio = 0.25f,
+        int? maxOutputTokens = null)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        var (totalTokens, allEmbeddings, metadata) = ProcessVideo(frames, width, height, targetKeyframes, channels);
+        return CompressTemporalTokens(
+            allEmbeddings,
+            totalTokens,
+            _visionPipeline.Projector.LlmDim,
+            metadata,
+            compressionMode,
+            keepRatio,
+            maxOutputTokens);
+    }
+
+    /// <summary>
+    /// Applies temporal visual token compression (<see cref="TemporalTokenCompressionMode.DivPrune"/> or
+    /// iterative mass-conserving <see cref="TemporalTokenCompressionMode.ToMe"/>) to a pre-extracted
+    /// multi-frame embedding tensor <c>[totalTokens, embeddingDim]</c>.
+    /// </summary>
+    public static CompressedVideoTokens CompressTemporalTokens(
+        ReadOnlySpan<float> temporalEmbeddings,
+        int totalTokens,
+        int embeddingDim,
+        VideoMetadata metadata,
+        TemporalTokenCompressionMode compressionMode = TemporalTokenCompressionMode.DivPrune,
+        float keepRatio = 0.25f,
+        int? maxOutputTokens = null)
+    {
+        ArgumentNullException.ThrowIfNull(metadata);
+        if (totalTokens <= 0) throw new ArgumentOutOfRangeException(nameof(totalTokens));
+        if (embeddingDim <= 0) throw new ArgumentOutOfRangeException(nameof(embeddingDim));
+        if (temporalEmbeddings.Length < checked(totalTokens * embeddingDim))
+            throw new ArgumentException("temporalEmbeddings length < totalTokens * embeddingDim.", nameof(temporalEmbeddings));
+        if (!float.IsFinite(keepRatio) || keepRatio <= 0f || keepRatio > 1f)
+            throw new ArgumentOutOfRangeException(nameof(keepRatio), "keepRatio must be in (0, 1].");
+
+        int targetCount = maxOutputTokens.HasValue
+            ? Math.Clamp(maxOutputTokens.Value, 1, totalTokens)
+            : Math.Clamp((int)MathF.Round(totalTokens * keepRatio), 1, totalTokens);
+
+        if (compressionMode == TemporalTokenCompressionMode.None || targetCount >= totalTokens)
+        {
+            return new CompressedVideoTokens(
+                OriginalTokenCount: totalTokens,
+                CompressedTokenCount: totalTokens,
+                EmbeddingDim: embeddingDim,
+                Embeddings: temporalEmbeddings.Slice(0, totalTokens * embeddingDim).ToArray(),
+                SelectedTokenIndices: null,
+                TokenMasses: null,
+                Metadata: metadata);
+        }
+
+        if (compressionMode == TemporalTokenCompressionMode.DivPrune)
+        {
+            var compressed = new float[checked(targetCount * embeddingDim)];
+            var selectedIndices = new int[targetCount];
+            int actualCount = VisualTokenCompressor.CompressDivPrune(
+                temporalEmbeddings,
+                totalTokens,
+                embeddingDim,
+                targetCount,
+                compressed,
+                selectedIndices);
+
+            return new CompressedVideoTokens(
+                OriginalTokenCount: totalTokens,
+                CompressedTokenCount: actualCount,
+                EmbeddingDim: embeddingDim,
+                Embeddings: compressed,
+                SelectedTokenIndices: selectedIndices,
+                TokenMasses: null,
+                Metadata: metadata);
+        }
+
+        // Iterative Bipartite Soft Matching Token Merging (ToMe) until exact targetCount is reached
+        float[] curTokens = temporalEmbeddings.Slice(0, totalTokens * embeddingDim).ToArray();
+        float[]? curMasses = null;
+        int curCount = totalTokens;
+
+        while (curCount > targetCount)
+        {
+            int maxMergeThisPass = curCount / 2;
+            if (maxMergeThisPass <= 0) break;
+            int mergeNow = Math.Min(curCount - targetCount, maxMergeThisPass);
+
+            ToMeResult res = VisualTokenCompressor.MergeTokensBipartite(
+                curTokens,
+                curCount,
+                embeddingDim,
+                mergeNow,
+                tokenMasses: curMasses != null ? curMasses.AsSpan() : default);
+
+            curTokens = res.MergedTokens;
+            curMasses = res.TokenMasses;
+            curCount = res.OutputTokenCount;
+        }
+
+        return new CompressedVideoTokens(
+            OriginalTokenCount: totalTokens,
+            CompressedTokenCount: curCount,
+            EmbeddingDim: embeddingDim,
+            Embeddings: curTokens,
+            SelectedTokenIndices: null,
+            TokenMasses: curMasses,
+            Metadata: metadata);
     }
 #pragma warning restore GLACIER_EXP001
 

@@ -7,9 +7,12 @@ using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
 using Glacier.Inference.Hardware;
+using Glacier.Media.Audio.Whisper;
 
 /// <summary>
-/// Configuration options for <see cref="WhisperEngine"/> HTTP <c>/v1/audio/transcriptions</c> STT client routing.
+/// Configuration options for <see cref="WhisperEngine"/> supporting both local in-process
+/// <see cref="WhisperModel"/> (<c>.safetensors</c> / <c>.gguf</c>) decoding and remote HTTP
+/// <c>/v1/audio/transcriptions</c> STT client routing.
 /// </summary>
 public sealed class WhisperEngineOptions
 {
@@ -17,6 +20,10 @@ public sealed class WhisperEngineOptions
     public int DecoderLayers { get; init; } = 4;
     public int SampleRate { get; init; } = 16000;
     public string? Endpoint { get; init; }
+    public string? ModelPath { get; init; }
+    public string? TokenizerPath { get; init; }
+    public WhisperConfig? LocalConfig { get; init; }
+    public WhisperDecodeOptions? DecodeOptions { get; init; }
     public string? ModelId { get; init; }
     public string? ApiKey { get; init; }
     public string? DefaultLanguage { get; init; }
@@ -27,13 +34,13 @@ public sealed class WhisperEngineOptions
 }
 
 /// <summary>
-/// Experimental Speech-to-Text (STT) HTTP client/proxy targeting OpenAI-compatible transcription endpoints
-/// (<c>POST /v1/audio/transcriptions</c>) or auto-discovered local NPU sidecars.
-/// Local in-process GGUF Whisper decoding is not implemented (<see cref="SupportsLocalDecoding"/> is <see langword="false"/>);
-/// throws <see cref="NotSupportedException"/> when no remote/sidecar endpoint is reachable.
+/// Speech-to-Text (STT) engine supporting local in-process pure-C# <see cref="WhisperModel"/> decoding
+/// (<c>.safetensors</c> and quantized <c>.gguf</c>) as well as OpenAI-compatible HTTP
+/// <c>POST /v1/audio/transcriptions</c> endpoints and auto-discovered local NPU sidecars.
+/// Implements <see cref="ISpeechRecognizer"/> with structured <see cref="TranscriptionResult"/> support.
 /// </summary>
 [Experimental("GLACIER_EXP001")]
-public sealed class WhisperEngine : IDisposable
+public sealed class WhisperEngine : ISpeechRecognizer
 {
     public const int DefaultSampleRate = 16000;
     public const int MelBins = 80;
@@ -41,9 +48,8 @@ public sealed class WhisperEngine : IDisposable
     public const int DecoderDim = 512;
     public const int EncoderHeads = 8;
     public const int DecoderHeads = 8;
-    public const int HeadDim = EncoderDim / EncoderHeads; // 64
+    public const int HeadDim = EncoderDim / EncoderHeads;
 
-    // Special Whisper tokens
     public const int TokenStartOfTranscript = 50258;
     public const int TokenEnglish = 50259;
     public const int TokenTranscribe = 50359;
@@ -68,17 +74,26 @@ public sealed class WhisperEngine : IDisposable
     private readonly SemaphoreSlim _discoveryLock = new(1, 1);
     private readonly CancellationTokenSource _disposeCts = new();
 
+    private readonly WhisperDecodeOptions? _localDecodeOptions;
+    private WhisperModel? _localModel;
+    private bool _ownsLocalModel;
     private OpenAiWhisperClient? _client;
     private bool _ownsClient;
     private bool _discoveryAttempted;
     private int _disposed;
+    private int _activeDiscoveryUsers;
+    private int _lockDisposed;
 
-    public int EncoderLayers => _encoderLayers;
-    public int DecoderLayers => _decoderLayers;
+    public int SampleRate => _defaultSampleRate;
+    public int EncoderLayers => Volatile.Read(ref _localModel)?.Config.EncoderLayers ?? _encoderLayers;
+    public int DecoderLayers => Volatile.Read(ref _localModel)?.Config.DecoderLayers ?? _decoderLayers;
+    public WhisperModel? LocalModel => Volatile.Read(ref _localModel);
     public bool HasRemoteClient => Volatile.Read(ref _client) != null;
-    public bool SupportsLocalDecoding => false;
-    public bool RequiresRemoteEndpoint => true;
-    public string ActiveBackend => HasRemoteClient ? "RemoteOpenAiHttp" : "Unconfigured";
+    public bool SupportsLocalDecoding => Volatile.Read(ref _localModel) != null;
+    public bool RequiresRemoteEndpoint => Volatile.Read(ref _localModel) == null;
+    public string ActiveBackend => Volatile.Read(ref _localModel) is { } local
+        ? local.ActiveBackend
+        : (HasRemoteClient ? "RemoteOpenAiHttp" : "Unconfigured");
 
     public WhisperEngine(int encoderLayers = 4, int decoderLayers = 4)
         : this(new WhisperEngineOptions
@@ -87,6 +102,31 @@ public sealed class WhisperEngine : IDisposable
             DecoderLayers = decoderLayers
         })
     {
+    }
+
+    public WhisperEngine(WhisperModel localModel, bool ownsModel = false, WhisperDecodeOptions? decodeOptions = null)
+    {
+        ArgumentNullException.ThrowIfNull(localModel);
+        _localModel = localModel;
+        _ownsLocalModel = ownsModel;
+        _localDecodeOptions = decodeOptions;
+        _encoderLayers = localModel.Config.EncoderLayers;
+        _decoderLayers = localModel.Config.DecoderLayers;
+        _defaultSampleRate = localModel.Config.SampleRate;
+        _autoDiscoverNpu = false;
+    }
+
+    /// <summary>
+    /// Opens a local <see cref="WhisperModel"/> (<c>.safetensors</c> or <c>.gguf</c>) wrapped in a <see cref="WhisperEngine"/>.
+    /// </summary>
+    public static WhisperEngine OpenLocal(
+        string modelPath,
+        WhisperConfig? config = null,
+        string? tokenizerPath = null,
+        WhisperDecodeOptions? decodeOptions = null)
+    {
+        var model = WhisperModel.Open(modelPath, config, tokenizer: null, tokenizerPath);
+        return new WhisperEngine(model, ownsModel: true, decodeOptions);
     }
 
     public WhisperEngine(
@@ -119,7 +159,16 @@ public sealed class WhisperEngine : IDisposable
         _decoderLayers = decoderLayers;
         _defaultSampleRate = DefaultSampleRate;
 
-        if (OpenAiWhisperClient.IsAutoNpuEndpoint(endpointUrl))
+        if (IsLocalModelPath(endpointUrl))
+        {
+            _localModel = WhisperModel.Open(endpointUrl);
+            _ownsLocalModel = true;
+            _encoderLayers = _localModel.Config.EncoderLayers;
+            _decoderLayers = _localModel.Config.DecoderLayers;
+            _defaultSampleRate = _localModel.Config.SampleRate;
+            _autoDiscoverNpu = false;
+        }
+        else if (OpenAiWhisperClient.IsAutoNpuEndpoint(endpointUrl))
         {
             _autoDiscoverNpu = true;
             _modelId = modelId;
@@ -143,18 +192,40 @@ public sealed class WhisperEngine : IDisposable
         _decoderLayers = options.DecoderLayers;
         _defaultSampleRate = options.SampleRate;
         _defaultLanguage = options.DefaultLanguage;
+        _localDecodeOptions = options.DecodeOptions;
+
+        if (!string.IsNullOrWhiteSpace(options.ModelPath))
+        {
+            _localModel = WhisperModel.Open(options.ModelPath, options.LocalConfig, tokenizer: null, options.TokenizerPath);
+            _ownsLocalModel = true;
+            _encoderLayers = _localModel.Config.EncoderLayers;
+            _decoderLayers = _localModel.Config.DecoderLayers;
+            _autoDiscoverNpu = false;
+            return;
+        }
 
         bool isAutoNpu = OpenAiWhisperClient.IsAutoNpuEndpoint(options.Endpoint);
         if (!string.IsNullOrWhiteSpace(options.Endpoint) && !isAutoNpu)
         {
-            _client = new OpenAiWhisperClient(
-                baseUrl: options.Endpoint,
-                modelId: options.ModelId,
-                apiKey: options.ApiKey,
-                httpClient: options.HttpClient,
-                timeout: options.Timeout);
-            _ownsClient = true;
-            _autoDiscoverNpu = false;
+            if (IsLocalModelPath(options.Endpoint))
+            {
+                _localModel = WhisperModel.Open(options.Endpoint, options.LocalConfig, tokenizer: null, options.TokenizerPath);
+                _ownsLocalModel = true;
+                _encoderLayers = _localModel.Config.EncoderLayers;
+                _decoderLayers = _localModel.Config.DecoderLayers;
+                _autoDiscoverNpu = false;
+            }
+            else
+            {
+                _client = new OpenAiWhisperClient(
+                    baseUrl: options.Endpoint,
+                    modelId: options.ModelId,
+                    apiKey: options.ApiKey,
+                    httpClient: options.HttpClient,
+                    timeout: options.Timeout);
+                _ownsClient = true;
+                _autoDiscoverNpu = false;
+            }
         }
         else
         {
@@ -192,19 +263,9 @@ public sealed class WhisperEngine : IDisposable
         _timeout = timeout;
     }
 
-    /// <summary>
-    /// Transcribes 16kHz mono audio samples into text via a configured or auto-discovered HTTP STT endpoint.
-    /// Throws <see cref="NotSupportedException"/> if no remote endpoint or sidecar is reachable.
-    /// </summary>
     public string Transcribe(ReadOnlySpan<float> audio)
-    {
-        return Transcribe(audio, _defaultSampleRate, language: null);
-    }
+        => Transcribe(audio, _defaultSampleRate, language: null);
 
-    /// <summary>
-    /// Transcribes mono audio samples at the specified sample rate into text via a configured or auto-discovered HTTP STT endpoint.
-    /// Throws <see cref="NotSupportedException"/> if no remote endpoint or sidecar is reachable.
-    /// </summary>
     public string Transcribe(ReadOnlySpan<float> audio, int sampleRate, string? language = null)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
@@ -223,20 +284,23 @@ public sealed class WhisperEngine : IDisposable
             .GetResult();
     }
 
-    /// <summary>
-    /// Asynchronously transcribes 16kHz mono audio samples into text via a configured or auto-discovered local STT sidecar.
-    /// </summary>
     public Task<string> TranscribeAsync(
         ReadOnlyMemory<float> audio,
         CancellationToken cancellationToken = default)
+        => TranscribeAsync(audio, _defaultSampleRate, language: null, cancellationToken);
+
+    public async Task<string> TranscribeAsync(
+        ReadOnlyMemory<float> audio,
+        int sampleRate,
+        string? language = null,
+        CancellationToken cancellationToken = default)
     {
-        return TranscribeAsync(audio, _defaultSampleRate, language: null, cancellationToken);
+        TranscriptionResult result = await TranscribeDetailedAsync(
+            audio, sampleRate, language, cancellationToken).ConfigureAwait(false);
+        return result.Text;
     }
 
-    /// <summary>
-    /// Asynchronously transcribes mono audio samples at the specified sample rate into text via a configured or auto-discovered local STT sidecar.
-    /// </summary>
-    public async Task<string> TranscribeAsync(
+    public async Task<TranscriptionResult> TranscribeDetailedAsync(
         ReadOnlyMemory<float> audio,
         int sampleRate,
         string? language = null,
@@ -245,16 +309,51 @@ public sealed class WhisperEngine : IDisposable
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(sampleRate);
 
+        WhisperModel? localModel = Volatile.Read(ref _localModel);
+        if (localModel != null)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var baseOpts = _localDecodeOptions ?? new WhisperDecodeOptions();
+            var effectiveOpts = new WhisperDecodeOptions
+            {
+                Language = language ?? _defaultLanguage ?? baseOpts.Language,
+                Translate = baseOpts.Translate,
+                IncludeTimestamps = baseOpts.IncludeTimestamps,
+                BeamSize = baseOpts.BeamSize,
+                LengthPenalty = baseOpts.LengthPenalty,
+                MaxNewTokens = baseOpts.MaxNewTokens,
+                RepetitionNgramSize = baseOpts.RepetitionNgramSize,
+                MaxRepetitionCount = baseOpts.MaxRepetitionCount,
+                NoSpeechThreshold = baseOpts.NoSpeechThreshold,
+                PadToWindowLength = baseOpts.PadToWindowLength,
+                CaptureCrossAttention = baseOpts.CaptureCrossAttention,
+                AlignAttLayer = baseOpts.AlignAttLayer
+            };
+
+            return await Task.Run(() => localModel.Transcribe(audio.Span, sampleRate, effectiveOpts), cancellationToken).ConfigureAwait(false);
+        }
+
         OpenAiWhisperClient? client = await ResolveClientAsync(cancellationToken).ConfigureAwait(false);
         if (client == null)
             throw new NotSupportedException(UnsupportedFallbackMessage);
 
-        return await client.TranscribeAsync(
+        return await client.TranscribeDetailedAsync(
             samples: audio,
             sampleRate: sampleRate,
             language: language ?? _defaultLanguage,
             responseFormat: null,
             cancellationToken: cancellationToken).ConfigureAwait(false);
+    }
+
+    private static bool IsLocalModelPath(string value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return false;
+        if (value.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+            value.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        return value.EndsWith(".safetensors", StringComparison.OrdinalIgnoreCase) ||
+               value.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase);
     }
 
     private async Task<OpenAiWhisperClient?> ResolveClientAsync(CancellationToken cancellationToken)
@@ -267,17 +366,22 @@ public sealed class WhisperEngine : IDisposable
         if (!_autoDiscoverNpu || _discoveryAttempted)
             return null;
 
+        Interlocked.Increment(ref _activeDiscoveryUsers);
+        bool acquired = false;
         try
         {
-            await _discoveryLock.WaitAsync(cancellationToken).ConfigureAwait(false);
-        }
-        catch (ObjectDisposedException)
-        {
-            throw new ObjectDisposedException(nameof(WhisperEngine));
-        }
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
-        try
-        {
+            try
+            {
+                await _discoveryLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+                acquired = true;
+            }
+            catch (ObjectDisposedException)
+            {
+                throw new ObjectDisposedException(nameof(WhisperEngine));
+            }
+
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
             if (_client != null)
                 return _client;
@@ -332,13 +436,24 @@ public sealed class WhisperEngine : IDisposable
         }
         finally
         {
-            try
+            if (acquired)
             {
-                _discoveryLock.Release();
+                try { _discoveryLock.Release(); } catch (ObjectDisposedException) { }
             }
-            catch (ObjectDisposedException)
+
+            if (Interlocked.Decrement(ref _activeDiscoveryUsers) == 0 && Volatile.Read(ref _disposed) != 0)
             {
+                TryDisposeDiscoveryResources();
             }
+        }
+    }
+
+    private void TryDisposeDiscoveryResources()
+    {
+        if (Interlocked.CompareExchange(ref _lockDisposed, 1, 0) == 0)
+        {
+            _discoveryLock.Dispose();
+            _disposeCts.Dispose();
         }
     }
 
@@ -351,13 +466,14 @@ public sealed class WhisperEngine : IDisposable
 
         if (_ownsClient)
             Interlocked.Exchange(ref _client, null)?.Dispose();
+        if (_ownsLocalModel)
+            Interlocked.Exchange(ref _localModel, null)?.Dispose();
 
-        if (_discoveryLock.Wait(0))
+        // Only dispose _discoveryLock / _disposeCts immediately if no ResolveClientAsync caller is active;
+        // otherwise the final exiting caller disposes them deterministically without leak or race.
+        if (Volatile.Read(ref _activeDiscoveryUsers) == 0)
         {
-            _discoveryLock.Release();
-            _discoveryLock.Dispose();
+            TryDisposeDiscoveryResources();
         }
-
-        _disposeCts.Dispose();
     }
 }

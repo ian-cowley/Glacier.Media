@@ -776,7 +776,9 @@ public static class PhonemeEngine
             bool isPer = t.EndsWith('.');
             bool isCom = t.EndsWith(',') || t.EndsWith(';') || t.EndsWith(':');
 
-            string clean = t.TrimEnd('.', ',', '!', '?', ';', ':', '-', '"', '(', ')');
+            string clean = t
+                .TrimStart('"', '(', '[', '\u201c', '\'')
+                .TrimEnd('.', ',', '!', '?', ';', ':', '-', '"', ')', ']', '\u201d', '\'');
             if (string.IsNullOrEmpty(clean)) continue;
 
             result.Add(new WordEntry

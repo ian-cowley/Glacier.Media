@@ -1,95 +1,119 @@
 namespace Glacier.Media.Audio.Kitten;
 
 using System;
+using System.Collections.Generic;
 using Glacier.Inference.Format;
+using Glacier.Media.Audio.Dsp;
 
 /// <summary>
-/// StyleTTS 2 / KittenTTS Text Encoder.
-/// Combines CNN feature extraction path (for Decoder) and AdaIN BiLSTM chain path (for Predictor).
+/// StyleTTS 2 / KittenTTS / Kokoro-82M Text Encoder.
+/// Config- and shape-driven CNN feature extraction path (for Decoder) and AdaIN BiLSTM chain path (for Predictor),
+/// with pooled scratch buffers to eliminate LOH churn.
 /// </summary>
 public sealed class KittenTextEncoder
 {
-    private readonly float[] _embedding; // [178 * 128]
-
-    // CNN path
-    private readonly float[] _cnn0Weight; // [128, 128, 5]
-    private readonly float[] _cnn0Bias;   // [128]
-    private readonly float[] _cnn0Gamma;  // [128]
-    private readonly float[] _cnn0Beta;   // [128]
-
-    private readonly float[] _cnn1Weight; // [128, 128, 5]
-    private readonly float[] _cnn1Bias;   // [128]
-    private readonly float[] _cnn1Gamma;  // [128]
-    private readonly float[] _cnn1Beta;   // [128]
-
-    private readonly KittenBiLstm _cnnLstm;
-
-    // LSTM chain path
-    private readonly KittenBiLstm _lstm0;
-    private readonly float[] _adain1FcWeight; // [256, 128]
-    private readonly float[] _adain1FcBias;   // [256]
-
-    private readonly KittenBiLstm _lstm2;
-    private readonly float[] _adain3FcWeight; // [256, 128]
-    private readonly float[] _adain3FcBias;   // [256]
-
-    private const int HiddenDim = 128;
-    private const int LstmHidden = 64;
-    private const int StyleHalf = 128;
-
-    public KittenTextEncoder(SafetensorsFile file)
+    private sealed class CnnLayer
     {
-        _embedding = LoadArray(file, "text_encoder.embedding.weight");
-
-        _cnn0Weight = LoadArray(file, "text_encoder.cnn.0.0.weight");
-        _cnn0Bias = LoadArray(file, "text_encoder.cnn.0.0.bias");
-        _cnn0Gamma = LoadArray(file, "text_encoder.cnn.0.1.gamma");
-        _cnn0Beta = LoadArray(file, "text_encoder.cnn.0.1.beta");
-
-        _cnn1Weight = LoadArray(file, "text_encoder.cnn.1.0.weight");
-        _cnn1Bias = LoadArray(file, "text_encoder.cnn.1.0.bias");
-        _cnn1Gamma = LoadArray(file, "text_encoder.cnn.1.1.gamma");
-        _cnn1Beta = LoadArray(file, "text_encoder.cnn.1.1.beta");
-
-        _cnnLstm = new KittenBiLstm(
-            file,
-            "predictor.text_encoder.lstm.W",
-            "predictor.text_encoder.lstm.R",
-            "predictor.text_encoder.lstm.B",
-            inputSize: HiddenDim,
-            hiddenSize: LstmHidden);
-
-        _lstm0 = new KittenBiLstm(
-            file,
-            "predictor.text_encoder.lstms.0.W",
-            "predictor.text_encoder.lstms.0.R",
-            "predictor.text_encoder.lstms.0.B",
-            inputSize: HiddenDim + StyleHalf,
-            hiddenSize: LstmHidden);
-
-        _adain1FcWeight = LoadArray(file, "predictor.text_encoder.lstms.1.fc.weight");
-        _adain1FcBias = LoadArray(file, "predictor.text_encoder.lstms.1.fc.bias");
-
-        _lstm2 = new KittenBiLstm(
-            file,
-            "predictor.text_encoder.lstms.2.W",
-            "predictor.text_encoder.lstms.2.R",
-            "predictor.text_encoder.lstms.2.B",
-            inputSize: HiddenDim + StyleHalf,
-            hiddenSize: LstmHidden);
-
-        _adain3FcWeight = LoadArray(file, "predictor.text_encoder.lstms.3.fc.weight");
-        _adain3FcBias = LoadArray(file, "predictor.text_encoder.lstms.3.fc.bias");
+        public required float[] Weight; // [HiddenDim, HiddenDim, KernelSize]
+        public required float[] Bias;   // [HiddenDim]
+        public required float[] Gamma;  // [HiddenDim]
+        public required float[] Beta;   // [HiddenDim]
+        public required int KernelSize;
     }
 
-    private static float[] LoadArray(SafetensorsFile file, string tensorName)
-        => KittenSafetensorsLoader.LoadFloat32Array(file, tensorName);
+    private sealed class LstmAdaInBlock
+    {
+        public required KittenBiLstm Lstm;
+        public required float[] AdaInFcWeight; // [2 * HiddenDim, StyleHalf]
+        public required float[] AdaInFcBias;   // [2 * HiddenDim]
+    }
+
+    private readonly float[] _embedding; // [VocabSize * HiddenDim]
+    private readonly CnnLayer[] _cnnLayers;
+    private readonly KittenBiLstm _cnnLstm;
+    private readonly LstmAdaInBlock[] _lstmChain;
+
+    public int VocabSize { get; }
+    public int HiddenDim { get; }
+    public int LstmHidden { get; }
+    public int StyleHalf { get; }
+
+    public KittenTextEncoder(SafetensorsFile file)
+        : this(file, config: null)
+    {
+    }
+
+    public KittenTextEncoder(SafetensorsFile file, KittenConfig? config)
+    {
+        bool allowHalf = config?.AllowHalfPrecisionWeights ?? false;
+
+        _embedding = KittenSafetensorsLoader.LoadFloatArray(file, "text_encoder.embedding.weight", allowHalfPrecision: allowHalf);
+        var embShape = file.Tensors["text_encoder.embedding.weight"].Shape;
+        VocabSize = checked((int)embShape[0]);
+        HiddenDim = checked((int)embShape[1]);
+        LstmHidden = HiddenDim / 2;
+
+        // Auto-discover CNN layers: text_encoder.cnn.{i}.0.(weight|weight_v)
+        var cnnList = new List<CnnLayer>();
+        for (int i = 0; i < 16; i++)
+        {
+            string convPrefix = $"text_encoder.cnn.{i}.0";
+            if (!file.ContainsTensor($"{convPrefix}.weight") && !file.ContainsTensor($"{convPrefix}.weight_v"))
+                break;
+
+            var wShape = KittenSafetensorsLoader.GetWeightShape(file, convPrefix);
+            int kSize = wShape.Length >= 3 ? checked((int)wShape[2]) : 5;
+            cnnList.Add(new CnnLayer
+            {
+                Weight = KittenSafetensorsLoader.LoadWeightOrFusedWeightNorm(file, convPrefix, allowHalf),
+                Bias = KittenSafetensorsLoader.LoadFloatArray(file, $"{convPrefix}.bias", allowHalfPrecision: allowHalf),
+                Gamma = KittenSafetensorsLoader.LoadFloatArray(file, $"text_encoder.cnn.{i}.1.gamma", allowHalfPrecision: allowHalf),
+                Beta = KittenSafetensorsLoader.LoadFloatArray(file, $"text_encoder.cnn.{i}.1.beta", allowHalfPrecision: allowHalf),
+                KernelSize = kSize
+            });
+        }
+
+        if (cnnList.Count == 0)
+            throw new KeyNotFoundException("No 'text_encoder.cnn.0.0' weights found in Safetensors file.");
+        _cnnLayers = cnnList.ToArray();
+
+        // CNN BiLSTM may be stored under predictor.text_encoder.lstm (Kitten-Nano) or text_encoder.lstm (Kokoro-82M)
+        string cnnLstmPrefix = (file.ContainsTensor("text_encoder.lstm.W") || file.ContainsTensor("text_encoder.lstm.weight_ih_l0"))
+            ? "text_encoder.lstm"
+            : "predictor.text_encoder.lstm";
+        _cnnLstm = KittenBiLstm.LoadAuto(file, cnnLstmPrefix, inputSize: HiddenDim, hiddenSize: LstmHidden, allowHalf);
+
+        // Infer StyleHalf from first AdaIN fc weight: [2 * HiddenDim, StyleHalf]
+        var fc0Shape = KittenSafetensorsLoader.GetWeightShape(file, "predictor.text_encoder.lstms.1.fc");
+        StyleHalf = checked((int)fc0Shape[1]);
+
+        // Auto-discover AdaIN BiLSTM chain blocks: pairs (0,1), (2,3), (4,5), ...
+        var chainList = new List<LstmAdaInBlock>();
+        for (int pair = 0; pair < 16; pair++)
+        {
+            string lstmPrefix = $"predictor.text_encoder.lstms.{pair * 2}";
+            string adainPrefix = $"predictor.text_encoder.lstms.{pair * 2 + 1}.fc";
+            if (!file.ContainsTensor($"{adainPrefix}.weight") && !file.ContainsTensor($"{adainPrefix}.weight_v"))
+                break;
+
+            chainList.Add(new LstmAdaInBlock
+            {
+                Lstm = KittenBiLstm.LoadAuto(file, lstmPrefix, inputSize: HiddenDim + StyleHalf, hiddenSize: LstmHidden, allowHalf),
+                AdaInFcWeight = KittenSafetensorsLoader.LoadWeightOrFusedWeightNorm(file, adainPrefix, allowHalf),
+                AdaInFcBias = KittenSafetensorsLoader.LoadFloatArray(file, $"{adainPrefix}.bias", allowHalfPrecision: allowHalf)
+            });
+        }
+
+        if (chainList.Count == 0)
+            throw new KeyNotFoundException("No 'predictor.text_encoder.lstms.0/1' blocks found in Safetensors file.");
+        _lstmChain = chainList.ToArray();
+    }
 
     /// <summary>
     /// Executes Text Encoder forward pass.
     /// Returns:
-    /// - lstmFeatures: [seqLen, 256] for Predictor
-    /// - cnnFeatures:  [128, seqLen] for Decoder
+    /// - lstmFeatures: <c>[seqLen, HiddenDim + StyleHalf]</c> for Predictor
+    /// - cnnFeatures:  <c>[HiddenDim, seqLen]</c> for Decoder
     /// </summary>
     public (float[] lstmFeatures, float[] cnnFeatures) Forward(
         ReadOnlySpan<float> bertOutput,
@@ -99,94 +123,85 @@ public sealed class KittenTextEncoder
         int seqLen = inputIds.Length;
         if (seqLen == 0) return (Array.Empty<float>(), Array.Empty<float>());
 
-        // Style for LSTM chain is the second half: style[128..255]
         var styleForLstm = style.Slice(StyleHalf, StyleHalf);
+        int maxToken = VocabSize - 1;
 
-        // ══════════════════════════════════════════════════════════════════════
         // 1. CNN PATH (for Decoder)
-        // ══════════════════════════════════════════════════════════════════════
-        // a) Embedding [128, seqLen] in channel-first order
-        float[] cnnIn = new float[HiddenDim * seqLen];
+        using var cnnBufA = AudioScratchPool.Rent(HiddenDim * seqLen);
+        using var cnnBufB = AudioScratchPool.Rent(HiddenDim * seqLen);
+        Span<float> curCnn = cnnBufA.Span;
+        Span<float> nextCnn = cnnBufB.Span;
+
         for (int i = 0; i < seqLen; i++)
         {
-            int token = Math.Clamp(inputIds[i], 0, 177);
+            int token = Math.Clamp(inputIds[i], 0, maxToken);
+            int embBase = token * HiddenDim;
             for (int c = 0; c < HiddenDim; c++)
+                curCnn[c * seqLen + i] = _embedding[embBase + c];
+        }
+
+        using var cnnTimeFirstBuf = AudioScratchPool.Rent(seqLen * HiddenDim);
+        for (int l = 0; l < _cnnLayers.Length; l++)
+        {
+            var layer = _cnnLayers[l];
+            int pad = layer.KernelSize / 2;
+            KittenTensorOps.Conv1D(curCnn, layer.Weight, layer.Bias, nextCnn, HiddenDim, HiddenDim, seqLen, layer.KernelSize, padding: pad);
+
+            if (l == _cnnLayers.Length - 1)
             {
-                cnnIn[c * seqLen + i] = _embedding[token * HiddenDim + c];
+                ApplyCnnNormAndActTransposed(nextCnn, layer.Gamma, layer.Beta, cnnTimeFirstBuf.Span, seqLen, HiddenDim);
+            }
+            else
+            {
+                ApplyCnnNormAndAct(nextCnn, layer.Gamma, layer.Beta, seqLen, HiddenDim);
+                var tmp = curCnn;
+                curCnn = nextCnn;
+                nextCnn = tmp;
             }
         }
 
-        // b) CNN 0: Conv1D(k=5, p=2) -> LayerNorm over channels -> LeakyReLU(0.2)
-        // Output stays [128, seqLen]
-        float[] cnn0Out = new float[HiddenDim * seqLen];
-        KittenTensorOps.Conv1D(cnnIn, _cnn0Weight, _cnn0Bias, cnn0Out, HiddenDim, HiddenDim, seqLen, 5, padding: 2);
-        ApplyCnnNormAndAct(cnn0Out, _cnn0Gamma, _cnn0Beta, seqLen, transposeBack: true);
+        using var cnnLstmOutBuf = AudioScratchPool.Rent(seqLen * HiddenDim);
+        _cnnLstm.Forward(cnnTimeFirstBuf.ReadOnlySpan, cnnLstmOutBuf.Span, seqLen);
 
-        // c) CNN 1: Conv1D(k=5, p=2) -> LayerNorm over channels -> LeakyReLU(0.2)
-        // Output is transposed to [seqLen, 128] for LSTM
-        float[] cnn1Out = new float[HiddenDim * seqLen];
-        KittenTensorOps.Conv1D(cnn0Out, _cnn1Weight, _cnn1Bias, cnn1Out, HiddenDim, HiddenDim, seqLen, 5, padding: 2);
-        float[] cnnTimeFirst = new float[seqLen * HiddenDim];
-        ApplyCnnNormAndActTransposed(cnn1Out, _cnn1Gamma, _cnn1Beta, cnnTimeFirst, seqLen);
-
-        // d) CNN BiLSTM: [seqLen, 128] -> [seqLen, 128]
-        float[] cnnLstmOut = new float[seqLen * HiddenDim];
-        _cnnLstm.Forward(cnnTimeFirst, cnnLstmOut, seqLen);
-
-        // e) Transpose to channel-first [128, seqLen] for Decoder
         float[] cnnFeatures = new float[HiddenDim * seqLen];
+        Span<float> cnnLstmSpan = cnnLstmOutBuf.Span;
         for (int t = 0; t < seqLen; t++)
         {
+            int rowBase = t * HiddenDim;
             for (int c = 0; c < HiddenDim; c++)
-            {
-                cnnFeatures[c * seqLen + t] = cnnLstmOut[t * HiddenDim + c];
-            }
+                cnnFeatures[c * seqLen + t] = cnnLstmSpan[rowBase + c];
         }
 
-        // ══════════════════════════════════════════════════════════════════════
         // 2. LSTM CHAIN PATH (for Predictor)
-        // ══════════════════════════════════════════════════════════════════════
-        // a) lstm0 input: concat(bertOutput [seqLen, 128], broadcast styleForLstm [128]) -> [seqLen, 256]
-        float[] lstm0In = new float[seqLen * (HiddenDim + StyleHalf)];
-        for (int t = 0; t < seqLen; t++)
+        int featTotal = HiddenDim + StyleHalf;
+        using var lstmInBuf = AudioScratchPool.Rent(seqLen * featTotal);
+        using var lstmOutBuf = AudioScratchPool.Rent(seqLen * HiddenDim);
+        using var adainOutBuf = AudioScratchPool.Rent(seqLen * HiddenDim);
+
+        ReadOnlySpan<float> curFeat = bertOutput;
+        for (int b = 0; b < _lstmChain.Length; b++)
         {
-            var bertSlice = bertOutput.Slice(t * HiddenDim, HiddenDim);
-            var dstSlice = lstm0In.AsSpan(t * (HiddenDim + StyleHalf), HiddenDim + StyleHalf);
-            bertSlice.CopyTo(dstSlice.Slice(0, HiddenDim));
-            styleForLstm.CopyTo(dstSlice.Slice(HiddenDim, StyleHalf));
+            var blk = _lstmChain[b];
+            Span<float> lstmIn = lstmInBuf.Span;
+            for (int t = 0; t < seqLen; t++)
+            {
+                var srcSlice = curFeat.Slice(t * HiddenDim, HiddenDim);
+                var dstSlice = lstmIn.Slice(t * featTotal, featTotal);
+                srcSlice.CopyTo(dstSlice.Slice(0, HiddenDim));
+                styleForLstm.CopyTo(dstSlice.Slice(HiddenDim, StyleHalf));
+            }
+
+            blk.Lstm.Forward(lstmIn, lstmOutBuf.Span, seqLen);
+            ApplyLstmChainAdaIn(lstmOutBuf.ReadOnlySpan, styleForLstm, blk.AdaInFcWeight, blk.AdaInFcBias, adainOutBuf.Span, seqLen, HiddenDim);
+            curFeat = adainOutBuf.ReadOnlySpan;
         }
 
-        float[] lstm0Out = new float[seqLen * HiddenDim];
-        _lstm0.Forward(lstm0In, lstm0Out, seqLen);
-
-        // b) AdaIN 1 over lstm0Out
-        float[] adain1Out = new float[seqLen * HiddenDim];
-        ApplyLstmChainAdaIn(lstm0Out, styleForLstm, _adain1FcWeight, _adain1FcBias, adain1Out, seqLen, HiddenDim);
-
-        // c) lstm2 input: concat(adain1Out [seqLen, 128], broadcast styleForLstm [128]) -> [seqLen, 256]
-        float[] lstm2In = new float[seqLen * (HiddenDim + StyleHalf)];
+        float[] lstmFeatures = new float[seqLen * featTotal];
         for (int t = 0; t < seqLen; t++)
         {
-            var adainSlice = new ReadOnlySpan<float>(adain1Out, t * HiddenDim, HiddenDim);
-            var dstSlice = lstm2In.AsSpan(t * (HiddenDim + StyleHalf), HiddenDim + StyleHalf);
-            adainSlice.CopyTo(dstSlice.Slice(0, HiddenDim));
-            styleForLstm.CopyTo(dstSlice.Slice(HiddenDim, StyleHalf));
-        }
-
-        float[] lstm2Out = new float[seqLen * HiddenDim];
-        _lstm2.Forward(lstm2In, lstm2Out, seqLen);
-
-        // d) AdaIN 3 over lstm2Out
-        float[] adain3Out = new float[seqLen * HiddenDim];
-        ApplyLstmChainAdaIn(lstm2Out, styleForLstm, _adain3FcWeight, _adain3FcBias, adain3Out, seqLen, HiddenDim);
-
-        // e) Final concatenation with style: concat(adain3Out [seqLen, 128], broadcast styleForLstm [128]) -> [seqLen, 256]
-        float[] lstmFeatures = new float[seqLen * (HiddenDim + StyleHalf)];
-        for (int t = 0; t < seqLen; t++)
-        {
-            var adainSlice = new ReadOnlySpan<float>(adain3Out, t * HiddenDim, HiddenDim);
-            var dstSlice = lstmFeatures.AsSpan(t * (HiddenDim + StyleHalf), HiddenDim + StyleHalf);
-            adainSlice.CopyTo(dstSlice.Slice(0, HiddenDim));
+            var srcSlice = curFeat.Slice(t * HiddenDim, HiddenDim);
+            var dstSlice = lstmFeatures.AsSpan(t * featTotal, featTotal);
+            srcSlice.CopyTo(dstSlice.Slice(0, HiddenDim));
             styleForLstm.CopyTo(dstSlice.Slice(HiddenDim, StyleHalf));
         }
 
@@ -198,27 +213,19 @@ public sealed class KittenTextEncoder
         ReadOnlySpan<float> gamma,
         ReadOnlySpan<float> beta,
         int length,
-        bool transposeBack)
+        int hiddenDim)
     {
-        // cnnData is [128, length]
-        // LayerNorm is applied over the 128 channels for each time step
-        Span<float> stepFeatures = stackalloc float[HiddenDim];
-        Span<float> normedFeatures = stackalloc float[HiddenDim];
+        using var stepBuf = AudioScratchPool.Rent(hiddenDim);
+        using var normBuf = AudioScratchPool.Rent(hiddenDim);
+        Span<float> stepFeatures = stepBuf.Span;
+        Span<float> normedFeatures = normBuf.Span;
 
         for (int t = 0; t < length; t++)
         {
-            for (int c = 0; c < HiddenDim; c++)
-            {
-                stepFeatures[c] = cnnData[c * length + t];
-            }
-
-            KittenTensorOps.LayerNorm(stepFeatures, gamma, beta, normedFeatures, 1, HiddenDim);
+            for (int c = 0; c < hiddenDim; c++) stepFeatures[c] = cnnData[c * length + t];
+            KittenTensorOps.LayerNorm(stepFeatures, gamma, beta, normedFeatures, 1, hiddenDim);
             KittenTensorOps.LeakyRelu(normedFeatures, 0.2f);
-
-            for (int c = 0; c < HiddenDim; c++)
-            {
-                cnnData[c * length + t] = normedFeatures[c];
-            }
+            for (int c = 0; c < hiddenDim; c++) cnnData[c * length + t] = normedFeatures[c];
         }
     }
 
@@ -227,24 +234,20 @@ public sealed class KittenTextEncoder
         ReadOnlySpan<float> gamma,
         ReadOnlySpan<float> beta,
         Span<float> dstTimeFirst,
-        int length)
+        int length,
+        int hiddenDim)
     {
-        // cnnData is [128, length], dstTimeFirst is [length, 128]
-        Span<float> stepFeatures = stackalloc float[HiddenDim];
-        Span<float> normedFeatures = stackalloc float[HiddenDim];
+        using var stepBuf = AudioScratchPool.Rent(hiddenDim);
+        using var normBuf = AudioScratchPool.Rent(hiddenDim);
+        Span<float> stepFeatures = stepBuf.Span;
+        Span<float> normedFeatures = normBuf.Span;
 
         for (int t = 0; t < length; t++)
         {
-            for (int c = 0; c < HiddenDim; c++)
-            {
-                stepFeatures[c] = cnnData[c * length + t];
-            }
-
-            KittenTensorOps.LayerNorm(stepFeatures, gamma, beta, normedFeatures, 1, HiddenDim);
+            for (int c = 0; c < hiddenDim; c++) stepFeatures[c] = cnnData[c * length + t];
+            KittenTensorOps.LayerNorm(stepFeatures, gamma, beta, normedFeatures, 1, hiddenDim);
             KittenTensorOps.LeakyRelu(normedFeatures, 0.2f);
-
-            var dstSlice = dstTimeFirst.Slice(t * HiddenDim, HiddenDim);
-            normedFeatures.CopyTo(dstSlice);
+            normedFeatures.CopyTo(dstTimeFirst.Slice(t * hiddenDim, hiddenDim));
         }
     }
 
@@ -257,31 +260,23 @@ public sealed class KittenTextEncoder
         int seqLen,
         int featDim)
     {
-        // In text_encoder.rs AdaIn:
-        // 1. LayerNorm over featDim for each step t
-        // 2. style projection: proj = style * fcW^T + fcB (length 2 * featDim)
-        // 3. scale = proj[0..featDim] + 1, bias = proj[featDim..2*featDim]
-        // 4. out[t] = normed[t] * scale + bias
-        Span<float> proj = stackalloc float[2 * featDim];
-        KittenTensorOps.Linear(style, fcW, fcB, proj, featDim, 2 * featDim);
+        using var projBuf = AudioScratchPool.Rent(2 * featDim);
+        using var normBuf = AudioScratchPool.Rent(featDim);
+        Span<float> proj = projBuf.Span;
+        KittenTensorOps.Linear(style, fcW, fcB, proj, style.Length, 2 * featDim);
 
         var scale = proj.Slice(0, featDim);
         var bias = proj.Slice(featDim, featDim);
-
-        Span<float> normed = stackalloc float[featDim];
+        Span<float> normed = normBuf.Span;
 
         for (int t = 0; t < seqLen; t++)
         {
             var xt = x.Slice(t * featDim, featDim);
             var outT = output.Slice(t * featDim, featDim);
-
-            // LayerNorm with gamma=1, beta=0
             KittenTensorOps.LayerNorm(xt, ReadOnlySpan<float>.Empty, ReadOnlySpan<float>.Empty, normed, 1, featDim);
 
             for (int i = 0; i < featDim; i++)
-            {
                 outT[i] = normed[i] * (scale[i] + 1.0f) + bias[i];
-            }
         }
     }
 }

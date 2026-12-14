@@ -4,7 +4,6 @@ using System;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
-using System.Runtime.Intrinsics.X86;
 using System.Threading.Tasks;
 using Glacier.Inference.Gguf;
 using Glacier.Inference.Quant;
@@ -25,22 +24,18 @@ public sealed unsafe partial class WanDiT
         float* timeModAll)
     {
         float* modBase = (float*)_gguf.GetTensorPointer(blk.Modulation);
-        float* shift_msa   = stackalloc float[HiddenDim];
-        float* scale_msa   = stackalloc float[HiddenDim];
-        float* gate_msa    = stackalloc float[HiddenDim];
-        float* c_shift_msa = stackalloc float[HiddenDim];
-        float* c_scale_msa = stackalloc float[HiddenDim];
-        float* c_gate_msa  = stackalloc float[HiddenDim];
-
-        for (int d = 0; d < HiddenDim; d++)
+        int totalModElems = 6 * HiddenDim;
+        for (int i = 0; i < totalModElems; i++)
         {
-            shift_msa[d]   = modBase[0 * HiddenDim + d] + timeModAll[0 * HiddenDim + d];
-            scale_msa[d]   = modBase[1 * HiddenDim + d] + timeModAll[1 * HiddenDim + d];
-            gate_msa[d]    = modBase[2 * HiddenDim + d] + timeModAll[2 * HiddenDim + d];
-            c_shift_msa[d] = modBase[3 * HiddenDim + d] + timeModAll[3 * HiddenDim + d];
-            c_scale_msa[d] = modBase[4 * HiddenDim + d] + timeModAll[4 * HiddenDim + d];
-            c_gate_msa[d]  = modBase[5 * HiddenDim + d] + timeModAll[5 * HiddenDim + d];
+            _blockModHost[i] = modBase[i] + timeModAll[i];
         }
+
+        float* shift_msa   = _blockModHost + 0 * HiddenDim;
+        float* scale_msa   = _blockModHost + 1 * HiddenDim;
+        float* gate_msa    = _blockModHost + 2 * HiddenDim;
+        float* c_shift_msa = _blockModHost + 3 * HiddenDim;
+        float* c_scale_msa = _blockModHost + 4 * HiddenDim;
+        float* c_gate_msa  = _blockModHost + 5 * HiddenDim;
 
         // 1. Self-Attention
         // 1a. AdaLN LayerNorm: _tokenBufferB = LayerNorm(currentTokens) * (1 + scale_msa) + shift_msa
@@ -88,13 +83,11 @@ public sealed unsafe partial class WanDiT
                 for (int tw = 0; tw < tokenW; tw++)
                 {
                     int tokIdx = f * (tokenH * tokenW) + th * tokenW + tw;
-                    float* cosT = ropeCos + tokIdx * 64;
-                    float* sinT = ropeSin + tokIdx * 64;
+                    float* cosT = ropeCos + (long)tokIdx * 64;
+                    float* sinT = ropeSin + (long)tokIdx * 64;
 
                     // Wan 2.1 3D-RoPE: HeadDim = 128 (64 frequency pairs)
                     // Split sizes: t_dim = 44 (22 pairs), h_dim = 42 (21 pairs), w_dim = 42 (21 pairs)
-                    // Base theta = 10000.0f
-                    // 1. Temporal: 22 pairs (t_dim = 44)
                     for (int k = 0; k < 22; k++)
                     {
                         float freq = 1.0f / MathF.Pow(10000.0f, (2.0f * k) / 44.0f);
@@ -103,7 +96,6 @@ public sealed unsafe partial class WanDiT
                         sinT[k] = MathF.Sin(theta);
                     }
 
-                    // 2. Height: 21 pairs (h_dim = 42)
                     for (int k = 0; k < 21; k++)
                     {
                         float freq = 1.0f / MathF.Pow(10000.0f, (2.0f * k) / 42.0f);
@@ -112,7 +104,6 @@ public sealed unsafe partial class WanDiT
                         sinT[22 + k] = MathF.Sin(theta);
                     }
 
-                    // 3. Width: 21 pairs (w_dim = 42)
                     for (int k = 0; k < 21; k++)
                     {
                         float freq = 1.0f / MathF.Pow(10000.0f, (2.0f * k) / 42.0f);
@@ -129,8 +120,8 @@ public sealed unsafe partial class WanDiT
     {
         Parallel.For(0, totalTokens, t =>
         {
-            float* cosT = ropeCos + t * 64;
-            float* sinT = ropeSin + t * 64;
+            float* cosT = ropeCos + (long)t * 64;
+            float* sinT = ropeSin + (long)t * 64;
 
             for (int h = 0; h < NumHeads; h++)
             {
@@ -189,8 +180,8 @@ public sealed unsafe partial class WanDiT
             Parallel.For(0, numTxtTokens, t =>
             {
                 float* intermediate = stackalloc float[HiddenDim];
-                float* src = (float*)pTxtNint + t * 4096;
-                float* dst = (float*)projTxtNint + t * HiddenDim;
+                float* src = (float*)pTxtNint + (long)t * 4096;
+                float* dst = (float*)projTxtNint + (long)t * HiddenDim;
 
                 DispatchLinearVec(_textEmbed0W, _textEmbed0B, src, intermediate);
                 ApplyGelu(intermediate, HiddenDim);
@@ -206,7 +197,7 @@ public sealed unsafe partial class WanDiT
         int spatialTokens = tokenH * tokenW;
         int totalTokens = frames * spatialTokens;
 
-        float* allPatches = (float*)NativeMemory.AlignedAlloc((nuint)(totalTokens * PatchDim * sizeof(float)), 64);
+        float* allPatches = (float*)NativeMemory.AlignedAlloc((nuint)((long)totalTokens * PatchDim * sizeof(float)), 64);
 
         try
         {
@@ -263,6 +254,7 @@ public sealed unsafe partial class WanDiT
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void ApplyAdaLnCpu(
         float* src, float* dst, float* shift, float* scale, int totalTokens, int dim)
     {
@@ -273,7 +265,34 @@ public sealed unsafe partial class WanDiT
 
             float sum = 0f;
             float sumSq = 0f;
-            for (int i = 0; i < dim; i++)
+            int i = 0;
+            if (Vector512.IsHardwareAccelerated && dim >= 16)
+            {
+                var vSum = Vector512<float>.Zero;
+                var vSq = Vector512<float>.Zero;
+                for (; i <= dim - 16; i += 16)
+                {
+                    var v = Vector512.Load(s + i);
+                    vSum += v;
+                    vSq = Vector512.FusedMultiplyAdd(v, v, vSq);
+                }
+                sum = Vector512.Sum(vSum);
+                sumSq = Vector512.Sum(vSq);
+            }
+            else if (Vector256.IsHardwareAccelerated && dim >= 8)
+            {
+                var vSum = Vector256<float>.Zero;
+                var vSq = Vector256<float>.Zero;
+                for (; i <= dim - 8; i += 8)
+                {
+                    var v = Vector256.Load(s + i);
+                    vSum += v;
+                    vSq = Vector256.FusedMultiplyAdd(v, v, vSq);
+                }
+                sum = Vector256.Sum(vSum);
+                sumSq = Vector256.Sum(vSq);
+            }
+            for (; i < dim; i++)
             {
                 float v = s[i];
                 sum += v;
@@ -284,13 +303,39 @@ public sealed unsafe partial class WanDiT
             float var = MathF.Max(0f, (sumSq / dim) - (mean * mean));
             float invStd = 1.0f / MathF.Sqrt(var + 1e-6f);
 
-            for (int i = 0; i < dim; i++)
+            i = 0;
+            if (Vector512.IsHardwareAccelerated && dim >= 16)
+            {
+                var vMean = Vector512.Create(mean);
+                var vInv = Vector512.Create(invStd);
+                var vOne = Vector512.Create(1.0f);
+                for (; i <= dim - 16; i += 16)
+                {
+                    var norm = (Vector512.Load(s + i) - vMean) * vInv;
+                    var sc = vOne + Vector512.Load(scale + i);
+                    Vector512.FusedMultiplyAdd(norm, sc, Vector512.Load(shift + i)).Store(d + i);
+                }
+            }
+            else if (Vector256.IsHardwareAccelerated && dim >= 8)
+            {
+                var vMean = Vector256.Create(mean);
+                var vInv = Vector256.Create(invStd);
+                var vOne = Vector256.Create(1.0f);
+                for (; i <= dim - 8; i += 8)
+                {
+                    var norm = (Vector256.Load(s + i) - vMean) * vInv;
+                    var sc = vOne + Vector256.Load(scale + i);
+                    Vector256.FusedMultiplyAdd(norm, sc, Vector256.Load(shift + i)).Store(d + i);
+                }
+            }
+            for (; i < dim; i++)
             {
                 d[i] = ((s[i] - mean) * invStd) * (1.0f + scale[i]) + shift[i];
             }
         });
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void ApplyAffineLayerNormCpu(
         float* src, float* dst, float* weight, float* bias, int totalTokens, int dim)
     {
@@ -301,7 +346,34 @@ public sealed unsafe partial class WanDiT
 
             float sum = 0f;
             float sumSq = 0f;
-            for (int i = 0; i < dim; i++)
+            int i = 0;
+            if (Vector512.IsHardwareAccelerated && dim >= 16)
+            {
+                var vSum = Vector512<float>.Zero;
+                var vSq = Vector512<float>.Zero;
+                for (; i <= dim - 16; i += 16)
+                {
+                    var v = Vector512.Load(s + i);
+                    vSum += v;
+                    vSq = Vector512.FusedMultiplyAdd(v, v, vSq);
+                }
+                sum = Vector512.Sum(vSum);
+                sumSq = Vector512.Sum(vSq);
+            }
+            else if (Vector256.IsHardwareAccelerated && dim >= 8)
+            {
+                var vSum = Vector256<float>.Zero;
+                var vSq = Vector256<float>.Zero;
+                for (; i <= dim - 8; i += 8)
+                {
+                    var v = Vector256.Load(s + i);
+                    vSum += v;
+                    vSq = Vector256.FusedMultiplyAdd(v, v, vSq);
+                }
+                sum = Vector256.Sum(vSum);
+                sumSq = Vector256.Sum(vSq);
+            }
+            for (; i < dim; i++)
             {
                 float v = s[i];
                 sum += v;
@@ -312,7 +384,28 @@ public sealed unsafe partial class WanDiT
             float var = MathF.Max(0f, (sumSq / dim) - (mean * mean));
             float invStd = 1.0f / MathF.Sqrt(var + 1e-6f);
 
-            for (int i = 0; i < dim; i++)
+            i = 0;
+            if (weight != null && bias != null && Vector512.IsHardwareAccelerated && dim >= 16)
+            {
+                var vMean = Vector512.Create(mean);
+                var vInv = Vector512.Create(invStd);
+                for (; i <= dim - 16; i += 16)
+                {
+                    var norm = (Vector512.Load(s + i) - vMean) * vInv;
+                    Vector512.FusedMultiplyAdd(norm, Vector512.Load(weight + i), Vector512.Load(bias + i)).Store(d + i);
+                }
+            }
+            else if (weight != null && bias != null && Vector256.IsHardwareAccelerated && dim >= 8)
+            {
+                var vMean = Vector256.Create(mean);
+                var vInv = Vector256.Create(invStd);
+                for (; i <= dim - 8; i += 8)
+                {
+                    var norm = (Vector256.Load(s + i) - vMean) * vInv;
+                    Vector256.FusedMultiplyAdd(norm, Vector256.Load(weight + i), Vector256.Load(bias + i)).Store(d + i);
+                }
+            }
+            for (; i < dim; i++)
             {
                 float w = weight != null ? weight[i] : 1.0f;
                 float b = bias != null ? bias[i] : 0.0f;
@@ -321,6 +414,7 @@ public sealed unsafe partial class WanDiT
         });
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void ApplyGatedResidualCpu(
         float* target, float* update, float* gate, int totalTokens, int dim)
     {
@@ -328,14 +422,31 @@ public sealed unsafe partial class WanDiT
         {
             float* tgt = target + (long)t * dim;
             float* upd = update + (long)t * dim;
-
-            for (int i = 0; i < dim; i++)
+            int i = 0;
+            if (Vector512.IsHardwareAccelerated && dim >= 16)
+            {
+                for (; i <= dim - 16; i += 16)
+                {
+                    Vector512.FusedMultiplyAdd(Vector512.Load(upd + i), Vector512.Load(gate + i), Vector512.Load(tgt + i))
+                        .Store(tgt + i);
+                }
+            }
+            else if (Vector256.IsHardwareAccelerated && dim >= 8)
+            {
+                for (; i <= dim - 8; i += 8)
+                {
+                    Vector256.FusedMultiplyAdd(Vector256.Load(upd + i), Vector256.Load(gate + i), Vector256.Load(tgt + i))
+                        .Store(tgt + i);
+                }
+            }
+            for (; i < dim; i++)
             {
                 tgt[i] += upd[i] * gate[i];
             }
         });
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void ApplyResidualCpu(
         float* target, float* update, int totalTokens, int dim)
     {
@@ -343,8 +454,18 @@ public sealed unsafe partial class WanDiT
         {
             float* tgt = target + (long)t * dim;
             float* upd = update + (long)t * dim;
-
-            for (int i = 0; i < dim; i++)
+            int i = 0;
+            if (Vector512.IsHardwareAccelerated && dim >= 16)
+            {
+                for (; i <= dim - 16; i += 16)
+                    (Vector512.Load(tgt + i) + Vector512.Load(upd + i)).Store(tgt + i);
+            }
+            else if (Vector256.IsHardwareAccelerated && dim >= 8)
+            {
+                for (; i <= dim - 8; i += 8)
+                    (Vector256.Load(tgt + i) + Vector256.Load(upd + i)).Store(tgt + i);
+            }
+            for (; i < dim; i++)
             {
                 tgt[i] += upd[i];
             }
@@ -405,45 +526,9 @@ public sealed unsafe partial class WanDiT
         Apply3DRoPEToTokens(_qBuffer, totalTokens, ropeCos, ropeSin);
         Apply3DRoPEToTokens(_kBuffer, totalTokens, ropeCos, ropeSin);
 
+        // Zero-alloc tiled online-softmax FlashAttention (safe at arbitrary sequence lengths)
         float scale = 1.0f / MathF.Sqrt(HeadDim);
-
-        Parallel.For(0, NumHeads, h =>
-        {
-            float* scores = stackalloc float[totalTokens];
-
-            for (int i = 0; i < totalTokens; i++)
-            {
-                float* qRow = _qBuffer + (long)i * HiddenDim + h * HeadDim;
-
-                float maxScore = float.NegativeInfinity;
-                for (int j = 0; j < totalTokens; j++)
-                {
-                    float* kRow = _kBuffer + (long)j * HiddenDim + h * HeadDim;
-                    float dot = DotHead(qRow, kRow) * scale;
-                    scores[j] = dot;
-                    if (dot > maxScore) maxScore = dot;
-                }
-
-                float sumExp = 0f;
-                for (int j = 0; j < totalTokens; j++)
-                {
-                    float exp = MathF.Exp(scores[j] - maxScore);
-                    scores[j] = exp;
-                    sumExp += exp;
-                }
-                float invSum = 1.0f / MathF.Max(sumExp, 1e-12f);
-
-                float* outHead = dstTokens + (long)i * HiddenDim + h * HeadDim;
-                for (int d = 0; d < HeadDim; d++) outHead[d] = 0f;
-
-                for (int j = 0; j < totalTokens; j++)
-                {
-                    float w = scores[j] * invSum;
-                    float* vRow = _vBuffer + (long)j * HiddenDim + h * HeadDim;
-                    AccumulateHead(outHead, vRow, w);
-                }
-            }
-        });
+        RunTiledOnlineAttentionCpu(_qBuffer, _kBuffer, _vBuffer, dstTokens, totalTokens, totalTokens, scale);
 
         var (oCols, oRows) = GetMatrixDims(blk.SelfO_W);
         byte* oW = _gguf.GetTensorPointer(blk.SelfO_W);
@@ -512,44 +597,9 @@ public sealed unsafe partial class WanDiT
             for (int d = 0; d < HiddenDim; d++) k[d] = (k[d] * invRms) * normKScale[d];
         });
 
+        // Zero-alloc tiled online-softmax Cross-Attention
         float scale = 1.0f / MathF.Sqrt(HeadDim);
-        Parallel.For(0, NumHeads, h =>
-        {
-            float* scores = stackalloc float[numTxtTokens];
-
-            for (int i = 0; i < totalImgTokens; i++)
-            {
-                float* qRow = _qBuffer + (long)i * HiddenDim + h * HeadDim;
-
-                float maxScore = float.NegativeInfinity;
-                for (int j = 0; j < numTxtTokens; j++)
-                {
-                    float* kRow = _kBuffer + (long)j * HiddenDim + h * HeadDim;
-                    float dot = DotHead(qRow, kRow) * scale;
-                    scores[j] = dot;
-                    if (dot > maxScore) maxScore = dot;
-                }
-
-                float sumExp = 0f;
-                for (int j = 0; j < numTxtTokens; j++)
-                {
-                    float exp = MathF.Exp(scores[j] - maxScore);
-                    scores[j] = exp;
-                    sumExp += exp;
-                }
-                float invSum = 1.0f / MathF.Max(sumExp, 1e-12f);
-
-                float* outHead = dstTokens + (long)i * HiddenDim + h * HeadDim;
-                for (int d = 0; d < HeadDim; d++) outHead[d] = 0f;
-
-                for (int j = 0; j < numTxtTokens; j++)
-                {
-                    float w = scores[j] * invSum;
-                    float* vRow = _vBuffer + (long)j * HiddenDim + h * HeadDim;
-                    AccumulateHead(outHead, vRow, w);
-                }
-            }
-        });
+        RunTiledOnlineAttentionCpu(_qBuffer, _kBuffer, _vBuffer, dstTokens, totalImgTokens, numTxtTokens, scale);
 
         var (oCols, oRows) = GetMatrixDims(blk.CrossO_W);
         byte* oW = _gguf.GetTensorPointer(blk.CrossO_W);
@@ -566,6 +616,73 @@ public sealed unsafe partial class WanDiT
             {
                 float bVal = oB != null ? oB[d] : 0f;
                 outFinal[d] = intermediate[d] + bVal;
+            }
+        });
+    }
+
+    private static void RunTiledOnlineAttentionCpu(
+        float* qBuf, float* kBuf, float* vBuf, float* dstBuf,
+        int numQTokens, int numKvTokens, float scale)
+    {
+        const int blockCols = 64;
+        nint qPtr = (nint)qBuf;
+        nint kPtr = (nint)kBuf;
+        nint vPtr = (nint)vBuf;
+        nint outPtr = (nint)dstBuf;
+
+        Parallel.For(0, NumHeads, h =>
+        {
+            float* pQ = (float*)qPtr;
+            float* pK = (float*)kPtr;
+            float* pV = (float*)vPtr;
+            float* pOut = (float*)outPtr;
+
+            int headOffset = h * HeadDim;
+            float* blockScores = stackalloc float[blockCols];
+
+            for (int i = 0; i < numQTokens; i++)
+            {
+                float* qRow = pQ + (long)i * HiddenDim + headOffset;
+                float* outHead = pOut + (long)i * HiddenDim + headOffset;
+                for (int d = 0; d < HeadDim; d++) outHead[d] = 0f;
+
+                float m = float.NegativeInfinity;
+                float l = 0f;
+
+                for (int j0 = 0; j0 < numKvTokens; j0 += blockCols)
+                {
+                    int jEnd = Math.Min(j0 + blockCols, numKvTokens);
+                    int len = jEnd - j0;
+
+                    float blockMax = float.NegativeInfinity;
+                    for (int jj = 0; jj < len; jj++)
+                    {
+                        float* kRow = pK + (long)(j0 + jj) * HiddenDim + headOffset;
+                        float sc = DotHead(qRow, kRow) * scale;
+                        blockScores[jj] = sc;
+                        if (sc > blockMax) blockMax = sc;
+                    }
+
+                    float mNew = MathF.Max(m, blockMax);
+                    float alpha = m == float.NegativeInfinity ? 0f : MathF.Exp(m - mNew);
+                    if (alpha != 1f && l > 0f)
+                    {
+                        ScaleHead(outHead, alpha);
+                    }
+                    l *= alpha;
+                    m = mNew;
+
+                    for (int jj = 0; jj < len; jj++)
+                    {
+                        float w = MathF.Exp(blockScores[jj] - m);
+                        l += w;
+                        float* vRow = pV + (long)(j0 + jj) * HiddenDim + headOffset;
+                        AccumulateHead(outHead, vRow, w);
+                    }
+                }
+
+                float invL = 1.0f / MathF.Max(l, 1e-12f);
+                ScaleHead(outHead, invL);
             }
         });
     }
@@ -617,8 +734,8 @@ public sealed unsafe partial class WanDiT
         float* bPtr = (float*)_gguf.GetTensorPointer(_headB);
         float* modPtr = (float*)_gguf.GetTensorPointer(_headMod);
 
-        float* patchBufAll = (float*)NativeMemory.AlignedAlloc((nuint)(totalTokens * PatchDim * sizeof(float)), 64);
-        float* normTokens = (float*)NativeMemory.AlignedAlloc((nuint)(totalTokens * HiddenDim * sizeof(float)), 64);
+        float* patchBufAll = (float*)NativeMemory.AlignedAlloc((nuint)((long)totalTokens * PatchDim * sizeof(float)), 64);
+        float* normTokens = (float*)NativeMemory.AlignedAlloc((nuint)((long)totalTokens * HiddenDim * sizeof(float)), 64);
 
         try
         {
@@ -719,14 +836,25 @@ public sealed unsafe partial class WanDiT
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static float DotHead(float* a, float* b)
     {
+        if (Vector512.IsHardwareAccelerated)
+        {
+            var vSum0 = Vector512<float>.Zero;
+            var vSum1 = Vector512<float>.Zero;
+            for (int d = 0; d < HeadDim; d += 32)
+            {
+                vSum0 = Vector512.FusedMultiplyAdd(Vector512.Load(a + d), Vector512.Load(b + d), vSum0);
+                vSum1 = Vector512.FusedMultiplyAdd(Vector512.Load(a + d + 16), Vector512.Load(b + d + 16), vSum1);
+            }
+            return Vector512.Sum(vSum0 + vSum1);
+        }
         if (Vector256.IsHardwareAccelerated)
         {
             var vSum0 = Vector256<float>.Zero;
             var vSum1 = Vector256<float>.Zero;
             for (int d = 0; d < HeadDim; d += 16)
             {
-                vSum0 += Vector256.Load(a + d) * Vector256.Load(b + d);
-                vSum1 += Vector256.Load(a + d + 8) * Vector256.Load(b + d + 8);
+                vSum0 = Vector256.FusedMultiplyAdd(Vector256.Load(a + d), Vector256.Load(b + d), vSum0);
+                vSum1 = Vector256.FusedMultiplyAdd(Vector256.Load(a + d + 8), Vector256.Load(b + d + 8), vSum1);
             }
             return Vector256.Sum(vSum0 + vSum1);
         }
@@ -738,17 +866,41 @@ public sealed unsafe partial class WanDiT
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void AccumulateHead(float* dst, float* v, float w)
     {
+        if (Vector512.IsHardwareAccelerated)
+        {
+            var vw = Vector512.Create(w);
+            for (int d = 0; d < HeadDim; d += 16)
+                Vector512.FusedMultiplyAdd(vw, Vector512.Load(v + d), Vector512.Load(dst + d)).Store(dst + d);
+            return;
+        }
         if (Vector256.IsHardwareAccelerated)
         {
             var vw = Vector256.Create(w);
             for (int d = 0; d < HeadDim; d += 8)
-            {
-                var res = Vector256.Load(dst + d) + vw * Vector256.Load(v + d);
-                res.Store(dst + d);
-            }
+                Vector256.FusedMultiplyAdd(vw, Vector256.Load(v + d), Vector256.Load(dst + d)).Store(dst + d);
             return;
         }
         for (int d = 0; d < HeadDim; d++) dst[d] += w * v[d];
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void ScaleHead(float* dst, float s)
+    {
+        if (Vector512.IsHardwareAccelerated)
+        {
+            var vs = Vector512.Create(s);
+            for (int d = 0; d < HeadDim; d += 16)
+                (Vector512.Load(dst + d) * vs).Store(dst + d);
+            return;
+        }
+        if (Vector256.IsHardwareAccelerated)
+        {
+            var vs = Vector256.Create(s);
+            for (int d = 0; d < HeadDim; d += 8)
+                (Vector256.Load(dst + d) * vs).Store(dst + d);
+            return;
+        }
+        for (int d = 0; d < HeadDim; d++) dst[d] *= s;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -763,12 +915,21 @@ public sealed unsafe partial class WanDiT
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void ApplyGelu(float* x, int count)
     {
-        const float sqrt2OverPi = 0.79788456f;
+        const float invSqrt2 = 0.7071067811865475f;
         for (int i = 0; i < count; i++)
         {
             float val = x[i];
-            x[i] = 0.5f * val * (1.0f + MathF.Tanh(sqrt2OverPi * (val + 0.044715f * val * val * val)));
+            x[i] = 0.5f * val * (1.0f + FastErf(val * invSqrt2));
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static float FastErf(float x)
+    {
+        float ax = MathF.Abs(x);
+        float t = 1.0f / (1.0f + 0.3275911f * ax);
+        float poly = t * (0.254829592f + t * (-0.284496736f + t * (1.421413741f + t * (-1.453152027f + t * 1.061405429f))));
+        float erf = 1.0f - poly * MathF.Exp(-ax * ax);
+        return x >= 0f ? erf : -erf;
+    }
 }

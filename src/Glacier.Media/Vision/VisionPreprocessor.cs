@@ -3,17 +3,26 @@ namespace Glacier.Media.Vision;
 using System;
 using System.Buffers;
 using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
-using System.Runtime.Intrinsics;
-using System.Threading.Tasks;
 
 /// <summary>
-/// High-performance SIMD image preprocessor for Vision-Language Models (Qwen 2-VL, SigLIP, CLIP, Llama-Vision).
-/// Handles bilinear resampling, SigLIP/ImageNet normalization, and 2D spatial patchification with zero GC allocations.
+/// Dynamic aspect-ratio-preserving patch grid layout computed for NaViT / Qwen2.5-VL / SigLIP-2 NaFlex encoders.
+/// </summary>
+public readonly record struct DynamicVisionGrid(
+    int TargetWidth,
+    int TargetHeight,
+    int GridW,
+    int GridH,
+    int PatchCount,
+    int MergedTokenCount);
+
+/// <summary>
+/// High-performance SIMD image preprocessor for Vision-Language Models (Qwen2.5-VL, Qwen3-VL, SigLIP-2 NaFlex, CLIP).
+/// Supports dynamic aspect-preserving NaViT grid calculation, antialiased SIMD bicubic/bilinear/Lanczos resampling
+/// via <see cref="MediaKernels"/>, SigLIP/CLIP normalization, and pooled 2D spatial patchification.
 /// </summary>
 public static unsafe class VisionPreprocessor
 {
-    // Standard SigLIP normalization constants
+    // Standard SigLIP / SigLIP-2 normalization constants
     public static readonly float[] SigLipMean = [0.5f, 0.5f, 0.5f];
     public static readonly float[] SigLipStd = [0.5f, 0.5f, 0.5f];
 
@@ -22,7 +31,107 @@ public static unsafe class VisionPreprocessor
     public static readonly float[] ClipStd = [0.26862954f, 0.26130258f, 0.27577711f];
 
     /// <summary>
-    /// Converts a raw RGB/RGBA image into normalized 14x14 or 16x16 flattened patches [numPatches, patchDim].
+    /// Computes an aspect-ratio-preserving dynamic target resolution rounded to multiples of
+    /// <c>patchSize * spatialMergeFactor</c> within a pixel budget <c>[minPixels, maxPixels]</c>
+    /// (NaViT / Qwen2.5-VL / SigLIP-2 NaFlex smart-resize).
+    /// </summary>
+    public static DynamicVisionGrid ComputeDynamicGrid(
+        int srcWidth,
+        int srcHeight,
+        int patchSize = 14,
+        int spatialMergeFactor = 2,
+        int minPixels = 256 * 28 * 28,
+        int maxPixels = 1280 * 28 * 28)
+    {
+        if (srcWidth <= 0 || srcHeight <= 0)
+            throw new ArgumentOutOfRangeException(nameof(srcWidth), "Source dimensions must be positive.");
+        if (patchSize <= 0 || spatialMergeFactor <= 0)
+            throw new ArgumentOutOfRangeException(nameof(patchSize), "Patch size and spatial merge factor must be positive.");
+        if (minPixels <= 0 || maxPixels < minPixels)
+            throw new ArgumentOutOfRangeException(nameof(maxPixels), "maxPixels must be >= minPixels > 0.");
+
+        int factor = checked(patchSize * spatialMergeFactor);
+        int hBar = Math.Max(factor, (int)Math.Round((double)srcHeight / factor) * factor);
+        int wBar = Math.Max(factor, (int)Math.Round((double)srcWidth / factor) * factor);
+
+        if ((long)hBar * wBar > maxPixels)
+        {
+            double beta = Math.Sqrt((double)srcHeight * srcWidth / maxPixels);
+            hBar = Math.Max(factor, (int)Math.Floor(srcHeight / beta / factor) * factor);
+            wBar = Math.Max(factor, (int)Math.Floor(srcWidth / beta / factor) * factor);
+
+            // Guarantee strict upper bound when rounding hits boundary
+            while ((long)hBar * wBar > maxPixels && (hBar > factor || wBar > factor))
+            {
+                if (wBar >= hBar && wBar > factor) wBar -= factor;
+                else if (hBar > factor) hBar -= factor;
+                else break;
+            }
+        }
+        else if ((long)hBar * wBar < minPixels)
+        {
+            double beta = Math.Sqrt((double)minPixels / ((double)srcHeight * srcWidth));
+            hBar = Math.Max(factor, (int)Math.Ceiling(srcHeight * beta / factor) * factor);
+            wBar = Math.Max(factor, (int)Math.Ceiling(srcWidth * beta / factor) * factor);
+
+            // Prevent overshoot above maxPixels on extreme aspect ratios
+            while ((long)hBar * wBar > maxPixels && (hBar > factor || wBar > factor))
+            {
+                if (wBar >= hBar && wBar > factor) wBar -= factor;
+                else if (hBar > factor) hBar -= factor;
+                else break;
+            }
+        }
+
+        int gridW = wBar / patchSize;
+        int gridH = hBar / patchSize;
+        int patchCount = gridW * gridH;
+        int mergedTokens = (gridW / spatialMergeFactor) * (gridH / spatialMergeFactor);
+
+        return new DynamicVisionGrid(wBar, hBar, gridW, gridH, patchCount, mergedTokens);
+    }
+
+    /// <summary>
+    /// Extracts aspect-preserving dynamic-resolution patches for NaViT / Qwen2.5-VL / SigLIP-2 NaFlex encoders.
+    /// </summary>
+    public static (float[] Patches, DynamicVisionGrid Grid) ExtractDynamicPatches(
+        ReadOnlySpan<byte> pixelData,
+        int srcWidth,
+        int srcHeight,
+        int channels = 3,
+        int patchSize = 14,
+        int spatialMergeFactor = 2,
+        int minPixels = 256 * 28 * 28,
+        int maxPixels = 1280 * 28 * 28,
+        bool useSigLipNorm = true,
+        ResizeKernel kernel = ResizeKernel.Bicubic)
+    {
+        var grid = ComputeDynamicGrid(srcWidth, srcHeight, patchSize, spatialMergeFactor, minPixels, maxPixels);
+        int patchDim = patchSize * patchSize * 3;
+        var patches = new float[checked(grid.PatchCount * patchDim)];
+        ExtractPatches(pixelData, srcWidth, srcHeight, channels, grid.TargetWidth, grid.TargetHeight, patchSize, patches, useSigLipNorm, kernel);
+        return (patches, grid);
+    }
+
+    /// <summary>
+    /// Converts a raw RGB/RGBA image into normalized flattened patches [numPatches, patchDim]
+    /// using SIMD antialiased bicubic resampling.
+    /// </summary>
+    public static int ExtractPatches(
+        ReadOnlySpan<byte> pixelData,
+        int srcWidth,
+        int srcHeight,
+        int channels,
+        int targetWidth,
+        int targetHeight,
+        int patchSize,
+        Span<float> outPatches,
+        bool useSigLipNorm = true)
+        => ExtractPatches(pixelData, srcWidth, srcHeight, channels, targetWidth, targetHeight, patchSize, outPatches, useSigLipNorm, ResizeKernel.Bicubic);
+
+    /// <summary>
+    /// Converts a raw RGB/RGBA image into normalized flattened patches [numPatches, patchDim]
+    /// with configurable SIMD resampling kernel (<see cref="ResizeKernel"/>).
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static int ExtractPatches(
@@ -34,7 +143,8 @@ public static unsafe class VisionPreprocessor
         int targetHeight,
         int patchSize,
         Span<float> outPatches,
-        bool useSigLipNorm = true)
+        bool useSigLipNorm,
+        ResizeKernel kernel)
     {
         if (targetWidth % patchSize != 0 || targetHeight % patchSize != 0)
         {
@@ -44,8 +154,8 @@ public static unsafe class VisionPreprocessor
         int gridW = targetWidth / patchSize;
         int gridH = targetHeight / patchSize;
         int numPatches = gridW * gridH;
-        int patchDim = patchSize * patchSize * 3; // RGB channels
-        int requiredSize = numPatches * patchDim;
+        int patchDim = patchSize * patchSize * 3;
+        int requiredSize = checked(numPatches * patchDim);
 
         if (outPatches.Length < requiredSize)
         {
@@ -58,74 +168,22 @@ public static unsafe class VisionPreprocessor
         float s0 = invStd0 / 255.0f, s1 = invStd1 / 255.0f, s2 = invStd2 / 255.0f;
         float b0 = -mean[0] * invStd0, b1 = -mean[1] * invStd1, b2 = -mean[2] * invStd2;
 
-        // Temporary resized normalized image buffer: [targetHeight, targetWidth, 3]
-        int resizedLen = targetWidth * targetHeight * 3;
-        float* pResized = (float*)NativeMemory.AlignedAlloc((nuint)(resizedLen * sizeof(float)), 64);
-
-        const int StackWidthLimit = 1024;
-        int[]? rentedX = targetWidth > StackWidthLimit ? ArrayPool<int>.Shared.Rent(targetWidth * 2) : null;
-        float[]? rentedLerp = targetWidth > StackWidthLimit ? ArrayPool<float>.Shared.Rent(targetWidth) : null;
-        Span<int> stackX = targetWidth <= StackWidthLimit ? stackalloc int[targetWidth * 2] : Span<int>.Empty;
-        Span<float> stackLerp = targetWidth <= StackWidthLimit ? stackalloc float[targetWidth] : Span<float>.Empty;
+        int resizedLen = checked(targetWidth * targetHeight * 3);
+        float[] rentedResized = ArrayPool<float>.Shared.Rent(resizedLen);
 
         try
         {
-            float scaleX = (float)srcWidth / targetWidth;
-            float scaleY = (float)srcHeight / targetHeight;
+            Span<float> resizedSpan = rentedResized.AsSpan(0, resizedLen);
 
-            fixed (int* pRentedX = rentedX)
-            fixed (float* pRentedLerp = rentedLerp)
-            {
-                int* pX0 = pRentedX != null ? pRentedX : (int*)Unsafe.AsPointer(ref stackX[0]);
-                int* pX1 = pX0 + targetWidth;
-                float* pXLerp = pRentedLerp != null ? pRentedLerp : (float*)Unsafe.AsPointer(ref stackLerp[0]);
-
-                for (int tx = 0; tx < targetWidth; tx++)
-                {
-                    float sx = (tx + 0.5f) * scaleX - 0.5f;
-                    int x0 = Math.Clamp((int)MathF.Floor(sx), 0, srcWidth - 1);
-                    pX0[tx] = x0;
-                    pX1[tx] = Math.Clamp(x0 + 1, 0, srcWidth - 1);
-                    pXLerp[tx] = sx - x0;
-                }
-
-                // 1. Bilinear resize and normalize into float buffer
-                fixed (byte* pSrc = pixelData)
-                {
-                    if (targetHeight >= 64 && targetWidth * targetHeight >= 16_384)
-                    {
-                        byte* srcPtr = pSrc;
-                        int workers = Math.Min(Environment.ProcessorCount, targetHeight);
-                        int chunk = (targetHeight + workers - 1) / workers;
-                        int numChunks = (targetHeight + chunk - 1) / chunk;
-
-                        Parallel.For(0, numChunks, c =>
-                        {
-                            int yStart = c * chunk;
-                            int yEnd = Math.Min(yStart + chunk, targetHeight);
-                            for (int ty = yStart; ty < yEnd; ty++)
-                            {
-                                ResampleNormalizeRow(
-                                    srcPtr, pResized, ty, srcWidth, srcHeight, channels,
-                                    targetWidth, scaleY, pX0, pX1, pXLerp,
-                                    s0, s1, s2, b0, b1, b2);
-                            }
-                        });
-                    }
-                    else
-                    {
-                        for (int ty = 0; ty < targetHeight; ty++)
-                        {
-                            ResampleNormalizeRow(
-                                pSrc, pResized, ty, srcWidth, srcHeight, channels,
-                                targetWidth, scaleY, pX0, pX1, pXLerp,
-                                s0, s1, s2, b0, b1, b2);
-                        }
-                    }
-                }
-            }
+            // 1. SIMD separable antialiased resample + normalize into float32 HWC buffer
+            MediaKernels.ResizeAndNormalizeRgbToFloatHwc(
+                pixelData, srcWidth, srcHeight, channels,
+                resizedSpan, targetWidth, targetHeight,
+                s0, s1, s2, b0, b1, b2,
+                kernel);
 
             // 2. Spatial patchification: arrange into [numPatches, patchSize * patchSize * 3]
+            fixed (float* pResized = resizedSpan)
             fixed (float* pDst = outPatches)
             {
                 long rowCopyBytes = (long)patchSize * 3 * sizeof(float);
@@ -157,67 +215,7 @@ public static unsafe class VisionPreprocessor
         }
         finally
         {
-            if (rentedX != null) ArrayPool<int>.Shared.Return(rentedX);
-            if (rentedLerp != null) ArrayPool<float>.Shared.Return(rentedLerp);
-            NativeMemory.AlignedFree(pResized);
-        }
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
-    private static void ResampleNormalizeRow(
-        byte* pSrc,
-        float* pResized,
-        int ty,
-        int srcWidth,
-        int srcHeight,
-        int channels,
-        int targetWidth,
-        float scaleY,
-        int* pX0,
-        int* pX1,
-        float* pXLerp,
-        float s0,
-        float s1,
-        float s2,
-        float b0,
-        float b1,
-        float b2)
-    {
-        float sy = (ty + 0.5f) * scaleY - 0.5f;
-        int y0 = Math.Clamp((int)MathF.Floor(sy), 0, srcHeight - 1);
-        int y1 = Math.Clamp(y0 + 1, 0, srcHeight - 1);
-        float yLerp = sy - y0;
-
-        byte* row0 = pSrc + (nint)y0 * srcWidth * channels;
-        byte* row1 = pSrc + (nint)y1 * srcWidth * channels;
-        float* dstRow = pResized + (nint)ty * targetWidth * 3;
-
-        for (int tx = 0; tx < targetWidth; tx++)
-        {
-            int x0Off = pX0[tx] * channels;
-            int x1Off = pX1[tx] * channels;
-            float xLerp = pXLerp[tx];
-
-            byte* p00 = row0 + x0Off;
-            byte* p10 = row0 + x1Off;
-            byte* p01 = row1 + x0Off;
-            byte* p11 = row1 + x1Off;
-
-            float top0 = p00[0] + (p10[0] - p00[0]) * xLerp;
-            float bot0 = p01[0] + (p11[0] - p01[0]) * xLerp;
-            float v0 = top0 + (bot0 - top0) * yLerp;
-
-            float top1 = p00[1] + (p10[1] - p00[1]) * xLerp;
-            float bot1 = p01[1] + (p11[1] - p01[1]) * xLerp;
-            float v1 = top1 + (bot1 - top1) * yLerp;
-
-            float top2 = p00[2] + (p10[2] - p00[2]) * xLerp;
-            float bot2 = p01[2] + (p11[2] - p01[2]) * xLerp;
-            float v2 = top2 + (bot2 - top2) * yLerp;
-
-            dstRow[tx * 3] = v0 * s0 + b0;
-            dstRow[tx * 3 + 1] = v1 * s1 + b1;
-            dstRow[tx * 3 + 2] = v2 * s2 + b2;
+            ArrayPool<float>.Shared.Return(rentedResized);
         }
     }
 }

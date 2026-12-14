@@ -13,6 +13,7 @@ using Glacier.Inference.Hardware;
 /// <summary>
 /// NativeAOT-compatible OpenAI Whisper HTTP client targeting <c>POST /v1/audio/transcriptions</c>
 /// on local NPU sidecars (FastFlowLM <c>flm serve</c>, AMD Lemonade Server) or custom OpenAI-compatible STT servers.
+/// Automatically bypasses system HTTP proxies for loopback endpoints (<c>127.0.0.1</c>, <c>localhost</c>, <c>::1</c>).
 /// </summary>
 public sealed class OpenAiWhisperClient : IDisposable
 {
@@ -54,12 +55,28 @@ public sealed class OpenAiWhisperClient : IDisposable
         }
         else
         {
-            _http = new HttpClient
+            var handler = new SocketsHttpHandler
+            {
+                UseProxy = !IsLoopbackUri(BaseUrl)
+            };
+            _http = new HttpClient(handler, disposeHandler: true)
             {
                 Timeout = timeout ?? TimeSpan.FromSeconds(60)
             };
             _ownsHttpClient = true;
         }
+    }
+
+    public static bool IsLoopbackUri(string? url)
+    {
+        if (string.IsNullOrWhiteSpace(url))
+            return false;
+        if (!Uri.TryCreate(url, UriKind.Absolute, out Uri? uri))
+            return false;
+        return uri.IsLoopback
+            || uri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase)
+            || uri.Host.Equals("127.0.0.1", StringComparison.Ordinal)
+            || uri.Host.Equals("::1", StringComparison.Ordinal);
     }
 
     public static bool IsAutoNpuEndpoint(string? endpoint)
@@ -151,7 +168,19 @@ public sealed class OpenAiWhisperClient : IDisposable
             timeout: requestTimeout);
     }
 
-    public Task<string> TranscribeAsync(
+    public async Task<string> TranscribeAsync(
+        ReadOnlyMemory<float> samples,
+        int sampleRate = DefaultSampleRate,
+        string? language = null,
+        string? responseFormat = null,
+        CancellationToken cancellationToken = default)
+    {
+        TranscriptionResult result = await TranscribeDetailedAsync(
+            samples, sampleRate, language, responseFormat, cancellationToken).ConfigureAwait(false);
+        return result.Text;
+    }
+
+    public Task<TranscriptionResult> TranscribeDetailedAsync(
         ReadOnlyMemory<float> samples,
         int sampleRate = DefaultSampleRate,
         string? language = null,
@@ -162,13 +191,25 @@ public sealed class OpenAiWhisperClient : IDisposable
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(sampleRate);
 
         if (samples.IsEmpty)
-            return Task.FromResult(string.Empty);
+            return Task.FromResult(new TranscriptionResult(string.Empty));
 
         byte[] wavBytes = WavWriter.ToPcm16Bytes(samples.Span, sampleRate, channels: 1);
-        return TranscribeWavAsync(wavBytes, language, responseFormat, "audio.wav", cancellationToken);
+        return TranscribeWavDetailedAsync(wavBytes, language, responseFormat, "audio.wav", cancellationToken);
     }
 
     public async Task<string> TranscribeWavAsync(
+        ReadOnlyMemory<byte> wavBytes,
+        string? language = null,
+        string? responseFormat = null,
+        string fileName = "audio.wav",
+        CancellationToken cancellationToken = default)
+    {
+        TranscriptionResult result = await TranscribeWavDetailedAsync(
+            wavBytes, language, responseFormat, fileName, cancellationToken).ConfigureAwait(false);
+        return result.Text;
+    }
+
+    public async Task<TranscriptionResult> TranscribeWavDetailedAsync(
         ReadOnlyMemory<byte> wavBytes,
         string? language = null,
         string? responseFormat = null,
@@ -229,7 +270,7 @@ public sealed class OpenAiWhisperClient : IDisposable
              || normalizedFormat.Equals("srt", StringComparison.OrdinalIgnoreCase)
              || normalizedFormat.Equals("vtt", StringComparison.OrdinalIgnoreCase)))
         {
-            return body.Trim();
+            return new TranscriptionResult(body.Trim(), Language: language);
         }
 
         if (string.IsNullOrWhiteSpace(body))
@@ -255,7 +296,32 @@ public sealed class OpenAiWhisperClient : IDisposable
                 $"Whisper transcription endpoint '{TranscriptionsUrl}' returned JSON without a 'text' property.");
         }
 
-        return parsed.Text;
+        List<TranscriptionSegment>? segments = null;
+        if (parsed.Segments is { Count: > 0 })
+        {
+            segments = new List<TranscriptionSegment>(parsed.Segments.Count);
+            foreach (var seg in parsed.Segments)
+            {
+                segments.Add(new TranscriptionSegment(seg.Id, seg.Start, seg.End, seg.Text ?? string.Empty));
+            }
+        }
+
+        List<TranscriptionWord>? words = null;
+        if (parsed.Words is { Count: > 0 })
+        {
+            words = new List<TranscriptionWord>(parsed.Words.Count);
+            foreach (var w in parsed.Words)
+            {
+                words.Add(new TranscriptionWord(w.Word, w.Start, w.End));
+            }
+        }
+
+        return new TranscriptionResult(
+            Text: parsed.Text,
+            Language: parsed.Language ?? language,
+            DurationSeconds: parsed.Duration,
+            Segments: segments,
+            Words: words);
     }
 
     private static string ResolveModelId(NpuSidecarEndpoint endpoint, string? explicitModelId)

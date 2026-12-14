@@ -52,18 +52,17 @@ public class VideoProductionTests
         Assert.True(hasDifference, "Different camera motions must produce distinct velocity fields.");
     }
 
-    [Fact]
+    [LocalModelFact("t5xxl.gguf")]
     public void FluxT5Encoder_TestOutput()
     {
-        string t5Path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-            "source", "repos", "PolarsPlus", "Glacier.Inference", "models", "t5xxl.gguf");
-        if (!File.Exists(t5Path)) return;
+        string t5Path = LocalModelFactAttribute.ResolveRequired("t5xxl.gguf");
 
         using var t5 = Glacier.Media.Image.Flux.FluxT5Encoder.Open(t5Path);
         var (embeds, validCount) = t5.EncodeWithCount("A man walking along a city street");
-        string binPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-            "source", "repos", "PolarsPlus", "Glacier.Inference", "woman_prompt_embeds.bin");
-        if (File.Exists(binPath))
+        Assert.NotEmpty(embeds);
+        Assert.True(validCount > 0);
+
+        if (LocalModelFactAttribute.TryResolve("woman_prompt_embeds.bin", out string binPath))
         {
             using var br = new BinaryReader(File.OpenRead(binPath));
             int seq = br.ReadInt32();
@@ -429,19 +428,10 @@ public class VideoProductionTests
         Assert.Equal(128 * 128 * 3, result.Frames[0].Length);
     }
 
-    [Fact]
+    [LocalModelFact("wan_2.1_vae.safetensors")]
     public void Wan3DVaeDecoder_DecodesLatentsToRGBFrames()
     {
-        string? modelDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "models");
-        string vaePath = Path.Combine(modelDir, "wan_2.1_vae.safetensors");
-        if (!File.Exists(vaePath))
-        {
-            string altPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-                "source", "repos", "PolarsPlus", "Glacier.Inference", "models", "wan_2.1_vae.safetensors");
-            if (File.Exists(altPath)) vaePath = altPath;
-        }
-
-        if (!File.Exists(vaePath)) return; // Skip if weights not present
+        string vaePath = LocalModelFactAttribute.ResolveRequired("wan_2.1_vae.safetensors");
 
         using var decoder = Glacier.Media.Video.Wan.Wan3DVaeDecoder.Open(vaePath, enableGpu: false);
         int temporalLatents = 2; // Produces 5 frames (1 on chunk 0, 4 on chunk 1)
@@ -459,28 +449,11 @@ public class VideoProductionTests
         Assert.Equal(expectedBytes, frames[0].Length);
     }
 
-    [Fact]
+    [LocalModelFact("Wan2.1-T2V-1.3B-Q4_K_M.gguf", "test_input.bin")]
     public void WanDiT_PredictVelocity_MatchesPyTorchReference()
     {
-        string? modelDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "models");
-        string ggufPath = Path.Combine(modelDir, "Wan2.1-T2V-1.3B-Q4_K_M.gguf");
-        if (!File.Exists(ggufPath))
-        {
-            string altPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-                "source", "repos", "PolarsPlus", "Glacier.Inference", "models", "Wan2.1-T2V-1.3B-Q4_K_M.gguf");
-            if (File.Exists(altPath)) ggufPath = altPath;
-        }
-
-        if (!File.Exists(ggufPath)) return;
-
-        string binPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "test_input.bin");
-        if (!File.Exists(binPath))
-        {
-            string altBin = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-                "source", "repos", "PolarsPlus", "Glacier.Inference", "test_input.bin");
-            if (File.Exists(altBin)) binPath = altBin;
-        }
-        if (!File.Exists(binPath)) return;
+        string ggufPath = LocalModelFactAttribute.ResolveRequired("Wan2.1-T2V-1.3B-Q4_K_M.gguf");
+        string binPath = LocalModelFactAttribute.ResolveRequired("test_input.bin");
 
         byte[] bytes = File.ReadAllBytes(binPath);
         float[] latents = new float[bytes.Length / 4];
@@ -506,6 +479,8 @@ public class VideoProductionTests
             vVar += d * d;
         }
         float vStd = MathF.Sqrt(vVar / velocity.Length);
+        Assert.False(float.IsNaN(vMean));
+        Assert.True(vStd > 0f);
 
         Console.WriteLine($"[WanDiT CPU] Min: {vMin:F4}, Max: {vMax:F4}, Mean: {vMean:F6}, Std: {vStd:F4}");
         for (int c = 0; c < 3; c++)
@@ -515,36 +490,12 @@ public class VideoProductionTests
         }
     }
 
-    [Fact]
+    [LocalModelFact("Wan2.1-T2V-1.3B-Q4_K_M.gguf", "test_input.bin", "test_text.bin")]
     public void WanDiT_PredictVelocity_WithTextContext_MatchesPyTorchReference()
     {
-        string? modelDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "models");
-        string ggufPath = Path.Combine(modelDir, "Wan2.1-T2V-1.3B-Q4_K_M.gguf");
-        if (!File.Exists(ggufPath))
-        {
-            string altPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-                "source", "repos", "PolarsPlus", "Glacier.Inference", "models", "Wan2.1-T2V-1.3B-Q4_K_M.gguf");
-            if (File.Exists(altPath)) ggufPath = altPath;
-        }
-        if (!File.Exists(ggufPath)) return;
-
-        string binPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "test_input.bin");
-        if (!File.Exists(binPath))
-        {
-            string altBin = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-                "source", "repos", "PolarsPlus", "Glacier.Inference", "test_input.bin");
-            if (File.Exists(altBin)) binPath = altBin;
-        }
-        if (!File.Exists(binPath)) return;
-
-        string txtBinPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "test_text.bin");
-        if (!File.Exists(txtBinPath))
-        {
-            string altTxt = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-                "source", "repos", "PolarsPlus", "Glacier.Inference", "test_text.bin");
-            if (File.Exists(altTxt)) txtBinPath = altTxt;
-        }
-        if (!File.Exists(txtBinPath)) return;
+        string ggufPath = LocalModelFactAttribute.ResolveRequired("Wan2.1-T2V-1.3B-Q4_K_M.gguf");
+        string binPath = LocalModelFactAttribute.ResolveRequired("test_input.bin");
+        string txtBinPath = LocalModelFactAttribute.ResolveRequired("test_text.bin");
 
         byte[] bytes = File.ReadAllBytes(binPath);
         float[] latents = new float[bytes.Length / 4];
@@ -589,39 +540,13 @@ public class VideoProductionTests
         Assert.InRange(vStd, 0.55f, 0.75f);
     }
 
-    [Fact]
+    [LocalModelFact("Wan2.1-T2V-1.3B-Q4_K_M.gguf", "test_input.bin", "test_text.bin", RequireCuda = true)]
     [Trait("Hardware", "Gpu")]
     public void WanDiT_PredictVelocity_Gpu_WithTextContext_MatchesPyTorchReference()
     {
-        if (!Glacier.Inference.Gpu.GpuContext.IsSupported) return;
-
-        string? modelDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "models");
-        string ggufPath = Path.Combine(modelDir, "Wan2.1-T2V-1.3B-Q4_K_M.gguf");
-        if (!File.Exists(ggufPath))
-        {
-            string altPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-                "source", "repos", "PolarsPlus", "Glacier.Inference", "models", "Wan2.1-T2V-1.3B-Q4_K_M.gguf");
-            if (File.Exists(altPath)) ggufPath = altPath;
-        }
-        if (!File.Exists(ggufPath)) return;
-
-        string binPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "test_input.bin");
-        if (!File.Exists(binPath))
-        {
-            string altBin = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-                "source", "repos", "PolarsPlus", "Glacier.Inference", "test_input.bin");
-            if (File.Exists(altBin)) binPath = altBin;
-        }
-        if (!File.Exists(binPath)) return;
-
-        string txtBinPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "test_text.bin");
-        if (!File.Exists(txtBinPath))
-        {
-            string altTxt = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-                "source", "repos", "PolarsPlus", "Glacier.Inference", "test_text.bin");
-            if (File.Exists(altTxt)) txtBinPath = altTxt;
-        }
-        if (!File.Exists(txtBinPath)) return;
+        string ggufPath = LocalModelFactAttribute.ResolveRequired("Wan2.1-T2V-1.3B-Q4_K_M.gguf");
+        string binPath = LocalModelFactAttribute.ResolveRequired("test_input.bin");
+        string txtBinPath = LocalModelFactAttribute.ResolveRequired("test_text.bin");
 
         byte[] bytes = File.ReadAllBytes(binPath);
         float[] latents = new float[bytes.Length / 4];
@@ -632,7 +557,7 @@ public class VideoProductionTests
         Buffer.BlockCopy(txtBytes, 0, txtContext, 0, txtBytes.Length);
 
         using var dit = Glacier.Media.Video.Wan.WanDiT.Open(ggufPath, enableGpu: true);
-        if (!dit.IsGpuAccelerated) return;
+        Assert.True(dit.IsGpuAccelerated, "Expected CUDA acceleration to initialize on CUDA-enabled host.");
 
         float[] velocity = new float[latents.Length];
         var sw = System.Diagnostics.Stopwatch.StartNew();
@@ -671,39 +596,13 @@ public class VideoProductionTests
         Assert.InRange(vStd, 0.55f, 0.75f);
     }
 
-    [Fact]
+    [LocalModelFact("Wan2.1-T2V-1.3B-Q4_K_M.gguf", "test_input.bin", "test_text.bin", RequireCuda = true)]
     [Trait("Hardware", "Gpu")]
     public void WanDiT_TestCFG_WithPaddedTokens()
     {
-        if (!Glacier.Inference.Gpu.GpuContext.IsSupported) return;
-
-        string? modelDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "models");
-        string ggufPath = Path.Combine(modelDir, "Wan2.1-T2V-1.3B-Q4_K_M.gguf");
-        if (!File.Exists(ggufPath))
-        {
-            string altPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-                "source", "repos", "PolarsPlus", "Glacier.Inference", "models", "Wan2.1-T2V-1.3B-Q4_K_M.gguf");
-            if (File.Exists(altPath)) ggufPath = altPath;
-        }
-        if (!File.Exists(ggufPath)) return;
-
-        string binPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "test_input.bin");
-        if (!File.Exists(binPath))
-        {
-            string altBin = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-                "source", "repos", "PolarsPlus", "Glacier.Inference", "test_input.bin");
-            if (File.Exists(altBin)) binPath = altBin;
-        }
-        if (!File.Exists(binPath)) return;
-
-        string txtBinPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "test_text.bin");
-        if (!File.Exists(txtBinPath))
-        {
-            string altTxt = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-                "source", "repos", "PolarsPlus", "Glacier.Inference", "test_text.bin");
-            if (File.Exists(altTxt)) txtBinPath = altTxt;
-        }
-        if (!File.Exists(txtBinPath)) return;
+        string ggufPath = LocalModelFactAttribute.ResolveRequired("Wan2.1-T2V-1.3B-Q4_K_M.gguf");
+        string binPath = LocalModelFactAttribute.ResolveRequired("test_input.bin");
+        string txtBinPath = LocalModelFactAttribute.ResolveRequired("test_text.bin");
 
         byte[] bytes = File.ReadAllBytes(binPath);
         float[] latents = new float[bytes.Length / 4];
@@ -719,7 +618,7 @@ public class VideoProductionTests
         float[] uncondTxt1 = new float[1 * 4096];
 
         using var dit = Glacier.Media.Video.Wan.WanDiT.Open(ggufPath, enableGpu: true);
-        if (!dit.IsGpuAccelerated) return;
+        Assert.True(dit.IsGpuAccelerated, "Expected CUDA acceleration to initialize on CUDA-enabled host.");
 
         float[] condVel = new float[latents.Length];
         dit.PredictVelocity(latents, temporalFrames: 2, latentH: 30, latentW: 30, timestep: 1000.0f, textContext: condTxt, numTxtTokens: 64, condVel);
@@ -761,6 +660,7 @@ public class VideoProductionTests
         for (int i = 0; i < latents.Length; i++) { var64 += MathF.Pow(cfg64[i] - mean64, 2); var1 += MathF.Pow(cfg1[i] - mean1, 2); }
         float std64 = MathF.Sqrt(var64 / latents.Length);
         float std1 = MathF.Sqrt(var1 / latents.Length);
+        Assert.True(std64 > 0f && std1 > 0f);
 
         Console.WriteLine($"[CFG-64 tokens] Mean: {mean64:F4}, Std: {std64:F4}");
         Console.WriteLine($"[CFG-1  token ] Mean: {mean1:F4}, Std: {std1:F4}");
@@ -772,18 +672,11 @@ public class VideoProductionTests
         }
     }
 
-    [Fact]
+    [LocalModelFact("diffusers_step1_latents.bin", "wan_2.1_vae.safetensors")]
     public void Wan3DVaeDecoder_DecodesLatentsDump()
     {
-        string binPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-            "source", "repos", "PolarsPlus", "Glacier.Inference", "diffusers_step1_latents.bin");
-        if (!File.Exists(binPath)) binPath = "diffusers_step1_latents.bin";
-        if (!File.Exists(binPath)) binPath = "latents_dump.bin";
-        if (!File.Exists(binPath)) return;
-
-        string vaePath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-            "source", "repos", "PolarsPlus", "Glacier.Inference", "models", "wan_2.1_vae.safetensors");
-        if (!File.Exists(vaePath)) return;
+        string binPath = LocalModelFactAttribute.ResolveRequired("diffusers_step1_latents.bin");
+        string vaePath = LocalModelFactAttribute.ResolveRequired("wan_2.1_vae.safetensors");
 
         using var br = new BinaryReader(File.OpenRead(binPath));
         int frames = br.ReadInt32();
@@ -798,36 +691,39 @@ public class VideoProductionTests
         var decoded = decoder.DecodeVideo(latents, frames, targetFrames: expectedFrames, H, W);
         Assert.Equal(expectedFrames, decoded.Count);
 
-        string repoDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-            "source", "repos", "PolarsPlus", "Glacier.Inference");
-        int finalW = W * 8;
-        int finalH = H * 8;
+        string tmpDir = Path.Combine(Path.GetTempPath(), $"glacier_wan_dump_{Guid.NewGuid():N}");
+        try
+        {
+            Directory.CreateDirectory(tmpDir);
+            int finalW = W * 8;
+            int finalH = H * 8;
 
-        Glacier.Media.Video.ApngWriter.SaveApng(Path.Combine(repoDir, "walk_hd.apng"), decoded, finalW, finalH, fps: 16);
-        Glacier.Media.Video.GifWriter.SaveGif(Path.Combine(repoDir, "walk_hd.gif"), decoded, finalW, finalH, fps: 16);
+            Glacier.Media.Video.ApngWriter.SaveApng(Path.Combine(tmpDir, "walk_hd.apng"), decoded, finalW, finalH, fps: 16);
+            Glacier.Media.Video.GifWriter.SaveGif(Path.Combine(tmpDir, "walk_hd.gif"), decoded, finalW, finalH, fps: 16);
 
-        Glacier.Media.Image.PngWriter.SavePng24(Path.Combine(repoDir, "walk_hd_frame_0.png"), decoded[0], finalW, finalH);
-        if (decoded.Count > expectedFrames / 2)
-            Glacier.Media.Image.PngWriter.SavePng24(Path.Combine(repoDir, "walk_hd_frame_8.png"), decoded[expectedFrames / 2], finalW, finalH);
-        if (decoded.Count > 1)
-            Glacier.Media.Image.PngWriter.SavePng24(Path.Combine(repoDir, "walk_hd_frame_16.png"), decoded[^1], finalW, finalH);
+            Glacier.Media.Image.PngWriter.SavePng24(Path.Combine(tmpDir, "walk_hd_frame_0.png"), decoded[0], finalW, finalH);
+            if (decoded.Count > expectedFrames / 2)
+                Glacier.Media.Image.PngWriter.SavePng24(Path.Combine(tmpDir, "walk_hd_frame_8.png"), decoded[expectedFrames / 2], finalW, finalH);
+            if (decoded.Count > 1)
+                Glacier.Media.Image.PngWriter.SavePng24(Path.Combine(tmpDir, "walk_hd_frame_16.png"), decoded[^1], finalW, finalH);
+
+            Assert.True(File.Exists(Path.Combine(tmpDir, "walk_hd.apng")));
+            Assert.True(File.Exists(Path.Combine(tmpDir, "walk_hd.gif")));
+        }
+        finally
+        {
+            if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, recursive: true);
+        }
     }
 
-    [Fact]
+    [LocalModelFact("Wan2.1-T2V-1.3B-Q4_K_M.gguf", "diffusers_init_latents.bin", "diffusers_prompt_embeds.bin", "diffusers_step0_pred.bin", RequireCuda = true)]
     [Trait("Hardware", "Gpu")]
     public void WanDiT_Step0_ParityWithDiffusers()
     {
-        string repoDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-            "source", "repos", "PolarsPlus", "Glacier.Inference");
-        string initLatPath = Path.Combine(repoDir, "diffusers_init_latents.bin");
-        string promptEmbPath = Path.Combine(repoDir, "diffusers_prompt_embeds.bin");
-        string refPredPath = Path.Combine(repoDir, "diffusers_step0_pred.bin");
-
-        if (!File.Exists(initLatPath) || !File.Exists(promptEmbPath) || !File.Exists(refPredPath))
-        {
-            Console.WriteLine("[TEST SKIP] Diffusers step 0 reference files not found.");
-            return;
-        }
+        string initLatPath = LocalModelFactAttribute.ResolveRequired("diffusers_init_latents.bin");
+        string promptEmbPath = LocalModelFactAttribute.ResolveRequired("diffusers_prompt_embeds.bin");
+        string refPredPath = LocalModelFactAttribute.ResolveRequired("diffusers_step0_pred.bin");
+        string ggufPath = LocalModelFactAttribute.ResolveRequired("Wan2.1-T2V-1.3B-Q4_K_M.gguf");
 
         // 1. Load inputs
         int frames, H, W;
@@ -863,8 +759,6 @@ public class VideoProductionTests
         }
 
         // 2. Run C# WanDiT
-        string ggufPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-            "source", "repos", "PolarsPlus", "Glacier.Inference", "models", "Wan2.1-T2V-1.3B-Q4_K_M.gguf");
         using var dit = Glacier.Media.Video.Wan.WanDiT.Open(ggufPath, enableGpu: true);
 
         float[] csPred = new float[latents.Length];
@@ -905,6 +799,7 @@ public class VideoProductionTests
         }
         float csStd = MathF.Sqrt(csVar / latents.Length);
         float refStd = MathF.Sqrt(refVar / latents.Length);
+        Assert.True(mae < 0.25f, $"WanDiT step 0 MAE too high: {mae}");
 
         Console.WriteLine($"=== WanDiT Step 0 Parity Comparison ===");
         Console.WriteLine($"Diffusers PyTorch : min={refMin:F4}, max={refMax:F4}, mean={refMean:F4}, std={refStd:F4}");
@@ -919,19 +814,15 @@ public class VideoProductionTests
         }
     }
 
-    [Fact]
+    [LocalModelFact("Wan2.1-T2V-1.3B-Q4_K_M.gguf", "wan_2.1_vae.safetensors", "diffusers_init_latents.bin", "diffusers_prompt_embeds.bin", "diffusers_neg_embeds.bin", RequireCuda = true)]
     [Trait("Hardware", "Gpu")]
     public void WanPipeline_5Step_ExactDiffusersEquivalence()
     {
-        string repoDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-            "source", "repos", "PolarsPlus", "Glacier.Inference");
-        string initLatPath = Path.Combine(repoDir, "diffusers_init_latents.bin");
-        string promptEmbPath = Path.Combine(repoDir, "diffusers_prompt_embeds.bin");
-        string negEmbPath = Path.Combine(repoDir, "diffusers_neg_embeds.bin");
-        string vaePath = Path.Combine(repoDir, "models", "wan_2.1_vae.safetensors");
-        string ggufPath = Path.Combine(repoDir, "models", "Wan2.1-T2V-1.3B-Q4_K_M.gguf");
-
-        if (!File.Exists(initLatPath) || !File.Exists(promptEmbPath) || !File.Exists(negEmbPath)) return;
+        string initLatPath = LocalModelFactAttribute.ResolveRequired("diffusers_init_latents.bin");
+        string promptEmbPath = LocalModelFactAttribute.ResolveRequired("diffusers_prompt_embeds.bin");
+        string negEmbPath = LocalModelFactAttribute.ResolveRequired("diffusers_neg_embeds.bin");
+        string vaePath = LocalModelFactAttribute.ResolveRequired("wan_2.1_vae.safetensors");
+        string ggufPath = LocalModelFactAttribute.ResolveRequired("Wan2.1-T2V-1.3B-Q4_K_M.gguf");
 
         // 1. Load inputs
         int frames, H, W;
@@ -995,13 +886,25 @@ public class VideoProductionTests
         var decoded = vae.DecodeVideo(latents, frames, targetFrames: frames * 4 - 3, H, W);
         Assert.Equal(17, decoded.Count);
 
-        int finalW = W * 8;
-        int finalH = H * 8;
-        Glacier.Media.Video.ApngWriter.SaveApng(Path.Combine(repoDir, "walk_cs.apng"), decoded, finalW, finalH, fps: 16);
-        Glacier.Media.Video.GifWriter.SaveGif(Path.Combine(repoDir, "walk_cs.gif"), decoded, finalW, finalH, fps: 16);
-        Glacier.Media.Image.PngWriter.SavePng24(Path.Combine(repoDir, "walk_cs_frame_0.png"), decoded[0], finalW, finalH);
-        Glacier.Media.Image.PngWriter.SavePng24(Path.Combine(repoDir, "walk_cs_frame_8.png"), decoded[8], finalW, finalH);
-        Glacier.Media.Image.PngWriter.SavePng24(Path.Combine(repoDir, "walk_cs_frame_16.png"), decoded[16], finalW, finalH);
+        string tmpDir = Path.Combine(Path.GetTempPath(), $"glacier_wan_5step_{Guid.NewGuid():N}");
+        try
+        {
+            Directory.CreateDirectory(tmpDir);
+            int finalW = W * 8;
+            int finalH = H * 8;
+            Glacier.Media.Video.ApngWriter.SaveApng(Path.Combine(tmpDir, "walk_cs.apng"), decoded, finalW, finalH, fps: 16);
+            Glacier.Media.Video.GifWriter.SaveGif(Path.Combine(tmpDir, "walk_cs.gif"), decoded, finalW, finalH, fps: 16);
+            Glacier.Media.Image.PngWriter.SavePng24(Path.Combine(tmpDir, "walk_cs_frame_0.png"), decoded[0], finalW, finalH);
+            Glacier.Media.Image.PngWriter.SavePng24(Path.Combine(tmpDir, "walk_cs_frame_8.png"), decoded[8], finalW, finalH);
+            Glacier.Media.Image.PngWriter.SavePng24(Path.Combine(tmpDir, "walk_cs_frame_16.png"), decoded[16], finalW, finalH);
+
+            Assert.True(File.Exists(Path.Combine(tmpDir, "walk_cs.apng")));
+            Assert.True(File.Exists(Path.Combine(tmpDir, "walk_cs.gif")));
+        }
+        finally
+        {
+            if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, recursive: true);
+        }
     }
 }
 

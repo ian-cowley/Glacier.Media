@@ -1,26 +1,24 @@
 namespace Glacier.Media.Image.Flux;
 
-using Glacier.Inference.Diagnostics;
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
-using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
-using System.Runtime.Intrinsics;
-using System.Threading.Tasks;
+using Glacier.Inference.Diagnostics;
 using Glacier.Inference.Format;
 
 /// <summary>
 /// Production Pure C# Neural Variational Autoencoder (VAE) Decoder for FLUX.1.
 /// Reconstructs photorealistic RGB images from 16-channel latent fields using
 /// the official 244-tensor convolutional ResNet + Self-Attention network (ae.safetensors).
+/// Supports NVIDIA CUDA, AMD ROCm/HIP (<see cref="MediaGpuRuntime"/>), seamless
+/// <see cref="SpatialTileBlender"/> FP32 raised-cosine tiled decoding, and AVX-512 CPU fallback.
 /// </summary>
 public unsafe sealed partial class FluxVaeDecoder : IDisposable
 {
     private readonly SafetensorsFile _weights;
     private bool _disposed;
 
-    private readonly Glacier.Inference.Gpu.GpuContext? _gpu;
-    private readonly IntPtr _gpuModule;
+    private readonly MediaGpuRuntime? _gpu;
     private readonly IntPtr _fnVaeScaleLatents;
     private readonly IntPtr _fnConv2d3x3;
     private readonly IntPtr _fnConv2d1x1;
@@ -30,6 +28,7 @@ public unsafe sealed partial class FluxVaeDecoder : IDisposable
     private readonly IntPtr _fnVaeSpatialAttn;
     private readonly IntPtr _fnVaeClampRgb;
     private readonly Dictionary<string, IntPtr> _gpuWeights = new(StringComparer.Ordinal);
+
     private IntPtr _dBufA;
     private IntPtr _dBufB;
     private IntPtr _dNorm1Buf;
@@ -37,50 +36,70 @@ public unsafe sealed partial class FluxVaeDecoder : IDisposable
     private IntPtr _dNorm2Buf;
     private IntPtr _dLatents;
     private IntPtr _dRgbDevice;
-    private nuint _allocatedActivationBytes;
+    private nuint _allocatedLargeActivationBytes;
+    private nuint _allocatedMidActivationBytes;
+    private nuint _allocatedLatentBytes;
+    private nuint _allocatedRgbBytes;
 
     // Latent scaling constants from Black Forest Labs FLUX.1 specification:
     // z = (latent / 0.3611) + 0.1159
     public const float ScaleFactor = 0.3611f;
     public const float ShiftFactor = 0.1159f;
-    public string ActiveBackend => _gpu != null ? "Cuda" : "Cpu";
+
+    public bool IsGpuAccelerated => _gpu != null;
+    public string? GpuDeviceName => _gpu?.DeviceName;
+    public string ActiveBackend => _gpu != null ? _gpu.ActiveBackend : "Cpu";
 
     public FluxVaeDecoder(SafetensorsFile weights, bool enableGpu = true)
+        : this(weights, enableGpu ? MediaDevicePreference.Auto : MediaDevicePreference.Cpu)
     {
+    }
+
+    public FluxVaeDecoder(SafetensorsFile weights, MediaDevicePreference devicePreference)
+    {
+        ArgumentNullException.ThrowIfNull(weights);
         _weights = weights;
-        if (enableGpu && Glacier.Inference.Gpu.GpuContext.IsSupported)
+
+        if (devicePreference != MediaDevicePreference.Cpu)
         {
-            try
+            MediaGpuRuntime? runtime = MediaGpuRuntime.TryAcquire(devicePreference);
+            if (runtime != null)
             {
-                _gpu = new Glacier.Inference.Gpu.GpuContext(0);
-                byte[] cubin = Glacier.Inference.Gpu.KernelCompiler.GetOrCompileKernels(_gpu.ArchString);
-                Glacier.Inference.Gpu.CuDriver.Check(Glacier.Inference.Gpu.CuDriver.ModuleLoadData(out _gpuModule, cubin), "ModuleLoadData");
-                Glacier.Inference.Gpu.CuDriver.Check(Glacier.Inference.Gpu.CuDriver.ModuleGetFunction(out _fnVaeScaleLatents, _gpuModule, "vae_scale_latents"), "vae_scale_latents");
-                Glacier.Inference.Gpu.CuDriver.Check(Glacier.Inference.Gpu.CuDriver.ModuleGetFunction(out _fnConv2d3x3, _gpuModule, "conv2d_3x3"), "conv2d_3x3");
-                Glacier.Inference.Gpu.CuDriver.Check(Glacier.Inference.Gpu.CuDriver.ModuleGetFunction(out _fnConv2d1x1, _gpuModule, "conv2d_1x1"), "conv2d_1x1");
-                Glacier.Inference.Gpu.CuDriver.Check(Glacier.Inference.Gpu.CuDriver.ModuleGetFunction(out _fnGroupNormSilu, _gpuModule, "group_norm_silu"), "group_norm_silu");
-                Glacier.Inference.Gpu.CuDriver.Check(Glacier.Inference.Gpu.CuDriver.ModuleGetFunction(out _fnUpsample2x, _gpuModule, "upsample2x_nearest"), "upsample2x_nearest");
-                Glacier.Inference.Gpu.CuDriver.Check(Glacier.Inference.Gpu.CuDriver.ModuleGetFunction(out _fnTensorAdd, _gpuModule, "tensor_add"), "tensor_add");
-                Glacier.Inference.Gpu.CuDriver.Check(Glacier.Inference.Gpu.CuDriver.ModuleGetFunction(out _fnVaeSpatialAttn, _gpuModule, "vae_spatial_attention"), "vae_spatial_attention");
-                Glacier.Inference.Gpu.CuDriver.Check(Glacier.Inference.Gpu.CuDriver.ModuleGetFunction(out _fnVaeClampRgb, _gpuModule, "vae_clamp_rgb"), "vae_clamp_rgb");
-                GlacierDiagnostics.LogInformation($"[FLUX VAE] Initialized Neural VAE GPU backend on {_gpu.DeviceName} ({_gpu.ArchString}).");
-            }
-            catch (Exception ex)
-            {
-                GlacierDiagnostics.LogWarning($"[FLUX VAE] GPU init skipped [{ex.GetType().Name}]: {ex.Message}, falling back to CPU SIMD.", ex);
-                _gpu?.Dispose();
-                _gpu = null;
+                try
+                {
+                    _gpu = runtime;
+                    _fnVaeScaleLatents = _gpu.GetFunction("vae_scale_latents");
+                    _fnConv2d3x3 = _gpu.GetFunction("conv2d_3x3");
+                    _fnConv2d1x1 = _gpu.GetFunction("conv2d_1x1");
+                    _fnGroupNormSilu = _gpu.GetFunction("group_norm_silu");
+                    _fnUpsample2x = _gpu.GetFunction("upsample2x_nearest");
+                    _fnTensorAdd = _gpu.GetFunction("tensor_add");
+                    _fnVaeSpatialAttn = _gpu.GetFunction("vae_spatial_attention");
+                    _fnVaeClampRgb = _gpu.GetFunction("vae_clamp_rgb");
+                    GlacierDiagnostics.LogInformation(
+                        $"[FLUX VAE] Initialized Neural VAE {_gpu.ActiveBackend} backend on {_gpu.DeviceName} ({_gpu.ArchString}).");
+                }
+                catch (Exception ex)
+                {
+                    GlacierDiagnostics.LogWarning(
+                        $"[FLUX VAE] GPU init skipped [{ex.GetType().Name}]: {ex.Message}, falling back to CPU SIMD.", ex);
+                    _gpu?.Dispose();
+                    _gpu = null;
+                }
             }
         }
     }
 
     public static FluxVaeDecoder Open(string safetensorsPath, bool enableGpu = true)
+        => Open(safetensorsPath, enableGpu ? MediaDevicePreference.Auto : MediaDevicePreference.Cpu);
+
+    public static FluxVaeDecoder Open(string safetensorsPath, MediaDevicePreference devicePreference)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(safetensorsPath);
         var sf = SafetensorsFile.Open(safetensorsPath);
         try
         {
-            return new FluxVaeDecoder(sf, enableGpu);
+            return new FluxVaeDecoder(sf, devicePreference);
         }
         catch
         {
@@ -97,6 +116,7 @@ public unsafe sealed partial class FluxVaeDecoder : IDisposable
             throw new NotSupportedException($"FluxVaeDecoder requires F32 Safetensors weights, but tensor '{name}' has dtype '{info.Dtype}'.");
         return (float*)_weights.GetTensorPointer(name);
     }
+
     private bool HasTensor(string name) => _weights.ContainsTensor(name);
 
     private IntPtr GetGpuWeight(string name, int floatCount)
@@ -110,21 +130,56 @@ public unsafe sealed partial class FluxVaeDecoder : IDisposable
         return dMem;
     }
 
-    private void EnsureGpuBuffers(int maxFloats, int targetH, int targetW)
+    private void EnsureGpuBuffers(int latentH, int latentW)
     {
-        nuint featBytes = (nuint)((long)maxFloats * sizeof(float));
-        if (_allocatedActivationBytes >= featBytes && _dBufA != IntPtr.Zero) return;
+        int targetH = latentH * 8;
+        int targetW = latentW * 8;
 
-        FreeGpuBuffers();
+        // Exact worst-case buffer requirements across the FLUX.1 decoder pyramid:
+        // - _dBufA, _dBufB, _dNorm1Buf: peak at up.1 2x upsample + up.0.block.0 norm1 -> 256 * targetH * targetW floats
+        // - _dConv1Buf, _dNorm2Buf: peak at up.0 ResNet blocks (128 * targetH * targetW) and up.2 (512 * (targetH/4)*(targetW/4))
+        // - _dLatents: 16 * latentH * latentW floats
+        // - _dRgbDevice: targetH * targetW * 3 bytes
+        nuint largeBytes = (nuint)(256L * targetH * targetW * sizeof(float));
+        nuint midBytes = (nuint)(128L * targetH * targetW * sizeof(float));
+        nuint latentBytes = (nuint)(16L * latentH * latentW * sizeof(float));
+        nuint rgbBytes = (nuint)((long)targetH * targetW * 3L);
 
-        _dBufA = _gpu!.AllocateDevice(featBytes);
-        _dBufB = _gpu!.AllocateDevice(featBytes);
-        _dNorm1Buf = _gpu!.AllocateDevice(featBytes);
-        _dConv1Buf = _gpu!.AllocateDevice(featBytes);
-        _dNorm2Buf = _gpu!.AllocateDevice(featBytes);
-        _dLatents = _gpu!.AllocateDevice((nuint)(16 * (targetH / 8) * (targetW / 8) * sizeof(float)));
-        _dRgbDevice = _gpu!.AllocateDevice((nuint)(targetH * targetW * 3));
-        _allocatedActivationBytes = featBytes;
+        if (_dBufA == IntPtr.Zero || _allocatedLargeActivationBytes < largeBytes)
+        {
+            if (_dBufA != IntPtr.Zero) { _gpu!.FreeDevice(_dBufA); _dBufA = IntPtr.Zero; }
+            if (_dBufB != IntPtr.Zero) { _gpu!.FreeDevice(_dBufB); _dBufB = IntPtr.Zero; }
+            if (_dNorm1Buf != IntPtr.Zero) { _gpu!.FreeDevice(_dNorm1Buf); _dNorm1Buf = IntPtr.Zero; }
+
+            _dBufA = _gpu!.AllocateDevice(largeBytes);
+            _dBufB = _gpu!.AllocateDevice(largeBytes);
+            _dNorm1Buf = _gpu!.AllocateDevice(largeBytes);
+            _allocatedLargeActivationBytes = largeBytes;
+        }
+
+        if (_dConv1Buf == IntPtr.Zero || _allocatedMidActivationBytes < midBytes)
+        {
+            if (_dConv1Buf != IntPtr.Zero) { _gpu!.FreeDevice(_dConv1Buf); _dConv1Buf = IntPtr.Zero; }
+            if (_dNorm2Buf != IntPtr.Zero) { _gpu!.FreeDevice(_dNorm2Buf); _dNorm2Buf = IntPtr.Zero; }
+
+            _dConv1Buf = _gpu!.AllocateDevice(midBytes);
+            _dNorm2Buf = _gpu!.AllocateDevice(midBytes);
+            _allocatedMidActivationBytes = midBytes;
+        }
+
+        if (_dLatents == IntPtr.Zero || _allocatedLatentBytes < latentBytes)
+        {
+            if (_dLatents != IntPtr.Zero) { _gpu!.FreeDevice(_dLatents); _dLatents = IntPtr.Zero; }
+            _dLatents = _gpu!.AllocateDevice(latentBytes);
+            _allocatedLatentBytes = latentBytes;
+        }
+
+        if (_dRgbDevice == IntPtr.Zero || _allocatedRgbBytes < rgbBytes)
+        {
+            if (_dRgbDevice != IntPtr.Zero) { _gpu!.FreeDevice(_dRgbDevice); _dRgbDevice = IntPtr.Zero; }
+            _dRgbDevice = _gpu!.AllocateDevice(rgbBytes);
+            _allocatedRgbBytes = rgbBytes;
+        }
     }
 
     private void FreeGpuBuffers()
@@ -139,7 +194,10 @@ public unsafe sealed partial class FluxVaeDecoder : IDisposable
             if (_dLatents != IntPtr.Zero) { _gpu.FreeDevice(_dLatents); _dLatents = IntPtr.Zero; }
             if (_dRgbDevice != IntPtr.Zero) { _gpu.FreeDevice(_dRgbDevice); _dRgbDevice = IntPtr.Zero; }
         }
-        _allocatedActivationBytes = 0;
+        _allocatedLargeActivationBytes = 0;
+        _allocatedMidActivationBytes = 0;
+        _allocatedLatentBytes = 0;
+        _allocatedRgbBytes = 0;
     }
 
     private void LaunchConv3x3(IntPtr dSrc, IntPtr dDst, int inC, int outC, int h, int w, IntPtr dW, IntPtr dB)
@@ -147,9 +205,6 @@ public unsafe sealed partial class FluxVaeDecoder : IDisposable
         uint gridX = (uint)((w + 15) / 16);
         uint gridY = (uint)((h + 15) / 16);
         uint gridZ = (uint)outC;
-        uint blockDimX = 16;
-        uint blockDimY = 16;
-        uint blockDimZ = 1;
 
         void** pArgs = stackalloc void*[8];
         pArgs[0] = &dSrc;
@@ -161,19 +216,15 @@ public unsafe sealed partial class FluxVaeDecoder : IDisposable
         pArgs[6] = &h;
         pArgs[7] = &w;
 
-        Glacier.Inference.Gpu.CuDriver.Check(Glacier.Inference.Gpu.CuDriver.LaunchKernel(
-            _fnConv2d3x3, gridX, gridY, gridZ, blockDimX, blockDimY, blockDimZ,
-            0, IntPtr.Zero, (IntPtr)pArgs, IntPtr.Zero), "LaunchKernel(conv2d_3x3)");
+        _gpu!.LaunchKernel(
+            _fnConv2d3x3, gridX, gridY, gridZ, 16, 16, 1,
+            0, IntPtr.Zero, (IntPtr)pArgs, "LaunchKernel(conv2d_3x3)");
     }
 
     private void LaunchConv1x1(IntPtr dSrc, IntPtr dDst, int inC, int outC, int spatial, IntPtr dW, IntPtr dB)
     {
         uint gridX = (uint)((spatial + 15) / 16);
         uint gridY = (uint)((outC + 15) / 16);
-        uint gridZ = 1;
-        uint blockDimX = 16;
-        uint blockDimY = 16;
-        uint blockDimZ = 1;
 
         void** pArgs = stackalloc void*[7];
         pArgs[0] = &dSrc;
@@ -184,17 +235,14 @@ public unsafe sealed partial class FluxVaeDecoder : IDisposable
         pArgs[5] = &outC;
         pArgs[6] = &spatial;
 
-        Glacier.Inference.Gpu.CuDriver.Check(Glacier.Inference.Gpu.CuDriver.LaunchKernel(
-            _fnConv2d1x1, gridX, gridY, gridZ, blockDimX, blockDimY, blockDimZ,
-            0, IntPtr.Zero, (IntPtr)pArgs, IntPtr.Zero), "LaunchKernel(conv2d_1x1)");
+        _gpu!.LaunchKernel(
+            _fnConv2d1x1, gridX, gridY, 1, 16, 16, 1,
+            0, IntPtr.Zero, (IntPtr)pArgs, "LaunchKernel(conv2d_1x1)");
     }
 
     private void LaunchGroupNormSilu(IntPtr dSrc, IntPtr dDst, int channels, int spatial, int groups, IntPtr dW, IntPtr dB, bool applySilu)
     {
         uint gridX = (uint)groups;
-        uint gridY = 1;
-        uint gridZ = 1;
-        uint blockSize = 256;
         int siluFlag = applySilu ? 1 : 0;
 
         void** pArgs = stackalloc void*[8];
@@ -207,9 +255,9 @@ public unsafe sealed partial class FluxVaeDecoder : IDisposable
         pArgs[6] = &groups;
         pArgs[7] = &siluFlag;
 
-        Glacier.Inference.Gpu.CuDriver.Check(Glacier.Inference.Gpu.CuDriver.LaunchKernel(
-            _fnGroupNormSilu, gridX, gridY, gridZ, blockSize, 1, 1,
-            0, IntPtr.Zero, (IntPtr)pArgs, IntPtr.Zero), "LaunchKernel(group_norm_silu)");
+        _gpu!.LaunchKernel(
+            _fnGroupNormSilu, gridX, 1, 1, 256, 1, 1,
+            0, IntPtr.Zero, (IntPtr)pArgs, "LaunchKernel(group_norm_silu)");
     }
 
     private void LaunchUpsample2x(IntPtr dSrc, IntPtr dDst, int channels, int inH, int inW)
@@ -227,14 +275,13 @@ public unsafe sealed partial class FluxVaeDecoder : IDisposable
         pArgs[3] = &inH;
         pArgs[4] = &inW;
 
-        Glacier.Inference.Gpu.CuDriver.Check(Glacier.Inference.Gpu.CuDriver.LaunchKernel(
+        _gpu!.LaunchKernel(
             _fnUpsample2x, gridX, gridY, gridZ, 16, 16, 1,
-            0, IntPtr.Zero, (IntPtr)pArgs, IntPtr.Zero), "LaunchKernel(upsample2x_nearest)");
+            0, IntPtr.Zero, (IntPtr)pArgs, "LaunchKernel(upsample2x_nearest)");
     }
 
     private void LaunchTensorAdd(IntPtr dTarget, IntPtr dSource, int count)
     {
-        uint blockSize = 256;
         uint gridX = (uint)((count + 255) / 256);
 
         void** pArgs = stackalloc void*[3];
@@ -242,15 +289,14 @@ public unsafe sealed partial class FluxVaeDecoder : IDisposable
         pArgs[1] = &dSource;
         pArgs[2] = &count;
 
-        Glacier.Inference.Gpu.CuDriver.Check(Glacier.Inference.Gpu.CuDriver.LaunchKernel(
-            _fnTensorAdd, gridX, 1, 1, blockSize, 1, 1,
-            0, IntPtr.Zero, (IntPtr)pArgs, IntPtr.Zero), "LaunchKernel(tensor_add)");
+        _gpu!.LaunchKernel(
+            _fnTensorAdd, gridX, 1, 1, 256, 1, 1,
+            0, IntPtr.Zero, (IntPtr)pArgs, "LaunchKernel(tensor_add)");
     }
 
     private void LaunchVaeSpatialAttention(IntPtr dQ, IntPtr dK, IntPtr dV, IntPtr dOut, int spatial, int channels)
     {
         uint gridX = (uint)spatial;
-        uint blockSize = 128;
         float scale = 1.0f / MathF.Sqrt(channels);
 
         void** pArgs = stackalloc void*[7];
@@ -262,9 +308,9 @@ public unsafe sealed partial class FluxVaeDecoder : IDisposable
         pArgs[5] = &channels;
         pArgs[6] = &scale;
 
-        Glacier.Inference.Gpu.CuDriver.Check(Glacier.Inference.Gpu.CuDriver.LaunchKernel(
-            _fnVaeSpatialAttn, gridX, 1, 1, blockSize, 1, 1,
-            0, IntPtr.Zero, (IntPtr)pArgs, IntPtr.Zero), "LaunchKernel(vae_spatial_attention)");
+        _gpu!.LaunchKernel(
+            _fnVaeSpatialAttn, gridX, 1, 1, 128, 1, 1,
+            0, IntPtr.Zero, (IntPtr)pArgs, "LaunchKernel(vae_spatial_attention)");
     }
 
     private void LaunchVaeClampRgb(IntPtr dPlanarFloat, IntPtr dPackedRgb, int h, int w)
@@ -278,9 +324,9 @@ public unsafe sealed partial class FluxVaeDecoder : IDisposable
         pArgs[2] = &h;
         pArgs[3] = &w;
 
-        Glacier.Inference.Gpu.CuDriver.Check(Glacier.Inference.Gpu.CuDriver.LaunchKernel(
+        _gpu!.LaunchKernel(
             _fnVaeClampRgb, gridX, gridY, 1, 16, 16, 1,
-            0, IntPtr.Zero, (IntPtr)pArgs, IntPtr.Zero), "LaunchKernel(vae_clamp_rgb)");
+            0, IntPtr.Zero, (IntPtr)pArgs, "LaunchKernel(vae_clamp_rgb)");
     }
 
     /// <summary>
@@ -290,6 +336,8 @@ public unsafe sealed partial class FluxVaeDecoder : IDisposable
     /// </summary>
     public void Decode(ReadOnlySpan<float> latents, int latentH, int latentW, Span<byte> outputRgb)
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
         int targetH = latentH * 8;
         int targetW = latentW * 8;
         int requiredBytes = targetH * targetW * 3;
@@ -298,17 +346,18 @@ public unsafe sealed partial class FluxVaeDecoder : IDisposable
 
         if (_gpu != null)
         {
-            // For resolutions larger than 64x64 latent (> 512x512 image), use high-speed Tiled VAE Decoding!
+            // For resolutions larger than 64x64 latent (> 512x512 image), use FP32 raised-cosine Tiled VAE Decoding.
             if (latentH > 64 || latentW > 64)
             {
                 try
                 {
-                    DecodeTiledGpu(latents, latentH, latentW, outputRgb);
+                    DecodeTiledGpu(latents, latentH, latentW, outputRgb, maxTileLatent: 64, minOverlapLatent: 8);
                     return;
                 }
                 catch (Exception ex)
                 {
-                    GlacierDiagnostics.LogWarning($"[FLUX VAE] Tiled GPU decode encountered [{ex.GetType().Name}]: {ex.Message}. Falling back to single-shot GPU / CPU.", ex);
+                    GlacierDiagnostics.LogWarning(
+                        $"[FLUX VAE] Tiled GPU decode encountered [{ex.GetType().Name}]: {ex.Message}. Falling back to single-shot GPU / CPU.", ex);
                 }
             }
 
@@ -319,40 +368,79 @@ public unsafe sealed partial class FluxVaeDecoder : IDisposable
             }
             catch (Exception ex)
             {
-                GlacierDiagnostics.LogWarning($"[FLUX VAE] GPU decode encountered [{ex.GetType().Name}]: {ex.Message}. Falling back to CPU SIMD.", ex);
+                GlacierDiagnostics.LogWarning(
+                    $"[FLUX VAE] GPU decode encountered [{ex.GetType().Name}]: {ex.Message}. Falling back to CPU SIMD.", ex);
             }
         }
 
         DecodeCpu(latents, latentH, latentW, outputRgb);
     }
 
-    private void DecodeTiledGpu(ReadOnlySpan<float> latents, int latentH, int latentW, Span<byte> outputRgb)
+    /// <summary>
+    /// Explicitly runs FP32 raised-cosine spatial tiled VAE decoding on GPU (or falls back to CPU if GPU is disabled).
+    /// Useful for memory-constrained GPUs or direct tiled-vs-untiled parity verification.
+    /// </summary>
+    public void DecodeTiled(
+        ReadOnlySpan<float> latents,
+        int latentH,
+        int latentW,
+        Span<byte> outputRgb,
+        int maxTileLatent = 64,
+        int minOverlapLatent = 8)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        int targetH = latentH * 8;
+        int targetW = latentW * 8;
+        int requiredBytes = targetH * targetW * 3;
+        if (outputRgb.Length < requiredBytes)
+            throw new ArgumentException($"Output buffer too small: {outputRgb.Length} < {requiredBytes}");
+
+        if (_gpu != null)
+        {
+            DecodeTiledGpu(latents, latentH, latentW, outputRgb, maxTileLatent, minOverlapLatent);
+            return;
+        }
+
+        DecodeCpu(latents, latentH, latentW, outputRgb);
+    }
+
+    private void DecodeTiledGpu(
+        ReadOnlySpan<float> latents,
+        int latentH,
+        int latentW,
+        Span<byte> outputRgb,
+        int maxTileLatent,
+        int minOverlapLatent)
     {
         int targetH = latentH * 8;
         int targetW = latentW * 8;
 
-        var ySlices = ComputeTileSlices(latentH, maxTileLen: 68, minOverlap: 8);
-        var xSlices = ComputeTileSlices(latentW, maxTileLen: 68, minOverlap: 8);
-        int totalTiles = ySlices.Count * xSlices.Count;
+        TileSlice[] ySlices = SpatialTileBlender.ComputeTileSlices(latentH, maxTileLatent, minOverlapLatent);
+        TileSlice[] xSlices = SpatialTileBlender.ComputeTileSlices(latentW, maxTileLatent, minOverlapLatent);
+        int totalTiles = ySlices.Length * xSlices.Length;
 
-        GlacierDiagnostics.LogInformation($"[FLUX VAE] Tiled VAE Decoding active: {xSlices.Count}x{ySlices.Count} ({totalTiles} tiles) for {targetW}x{targetH} canvas...");
+        GlacierDiagnostics.LogInformation(
+            $"[FLUX VAE] Tiled FP32 VAE Decoding active on {_gpu!.ActiveBackend}: {xSlices.Length}x{ySlices.Length} ({totalTiles} tiles) for {targetW}x{targetH} canvas...");
 
-        float[] imageAccum = new float[targetH * targetW * 3];
-        float[] weightAccum = new float[targetH * targetW];
+        float[] canvasPlanarAccum = new float[3 * targetH * targetW];
+        float[] canvasWeightAccum = new float[targetH * targetW];
 
         int tileIdx = 0;
-        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var sw = Stopwatch.StartNew();
 
-        foreach (var (startY, sliceH) in ySlices)
+        for (int yi = 0; yi < ySlices.Length; yi++)
         {
-            foreach (var (startX, sliceW) in xSlices)
+            TileSlice ys = ySlices[yi];
+            for (int xi = 0; xi < xSlices.Length; xi++)
             {
+                TileSlice xs = xSlices[xi];
                 tileIdx++;
-                var tileSw = System.Diagnostics.Stopwatch.StartNew();
+                var tileSw = Stopwatch.StartNew();
 
-                // Extract [16, sliceH, sliceW] sub-latent
-                int subLatentSize = 16 * sliceH * sliceW;
-                float[] subLatent = new float[subLatentSize];
+                int sliceH = ys.Length;
+                int sliceW = xs.Length;
+                float[] subLatent = new float[16 * sliceH * sliceW];
 
                 for (int c = 0; c < 16; c++)
                 {
@@ -360,7 +448,7 @@ public unsafe sealed partial class FluxVaeDecoder : IDisposable
                     int dstChan = c * sliceH * sliceW;
                     for (int y = 0; y < sliceH; y++)
                     {
-                        int srcOffset = srcChan + (startY + y) * latentW + startX;
+                        int srcOffset = srcChan + (ys.Start + y) * latentW + xs.Start;
                         int dstOffset = dstChan + y * sliceW;
                         latents.Slice(srcOffset, sliceW).CopyTo(subLatent.AsSpan(dstOffset, sliceW));
                     }
@@ -368,111 +456,57 @@ public unsafe sealed partial class FluxVaeDecoder : IDisposable
 
                 int tilePixelH = sliceH * 8;
                 int tilePixelW = sliceW * 8;
-                byte[] tileRgb = new byte[tilePixelH * tilePixelW * 3];
+                float[] tilePlanarFloat = new float[3 * tilePixelH * tilePixelW];
 
-                DecodeGpu(subLatent, sliceH, sliceW, tileRgb);
+                DecodeGpuPlanarFloat(subLatent, sliceH, sliceW, tilePlanarFloat);
                 tileSw.Stop();
 
-                // Blend into image accumulator with linear feathering
-                int py0 = startY * 8;
-                int px0 = startX * 8;
-                int blendRadius = 64; // 64 pixels (8 latent cells)
+                SpatialTileBlender.AccumulatePlanarFloatTile(
+                    tilePlanarRgb: tilePlanarFloat,
+                    tileY: ys.Start * 8,
+                    tileX: xs.Start * 8,
+                    tileH: tilePixelH,
+                    tileW: tilePixelW,
+                    overlapTop: ys.OverlapStart * 8,
+                    overlapBottom: ys.OverlapEnd * 8,
+                    overlapLeft: xs.OverlapStart * 8,
+                    overlapRight: xs.OverlapEnd * 8,
+                    canvasPlanarRgbAccum: canvasPlanarAccum,
+                    canvasWeightAccum: canvasWeightAccum,
+                    canvasH: targetH,
+                    canvasW: targetW);
 
-                for (int ty = 0; ty < tilePixelH; ty++)
-                {
-                    float wy = 1.0f;
-                    if (py0 > 0 && ty < blendRadius)
-                        wy = (float)(ty + 1) / blendRadius;
-                    else if (py0 + tilePixelH < targetH && ty >= tilePixelH - blendRadius)
-                        wy = (float)(tilePixelH - ty) / blendRadius;
-
-                    int gy = py0 + ty;
-                    int rowAccumOffset = gy * targetW;
-
-                    for (int tx = 0; tx < tilePixelW; tx++)
-                    {
-                        float wx = 1.0f;
-                        if (px0 > 0 && tx < blendRadius)
-                            wx = (float)(tx + 1) / blendRadius;
-                        else if (px0 + tilePixelW < targetW && tx >= tilePixelW - blendRadius)
-                            wx = (float)(tilePixelW - tx) / blendRadius;
-
-                        float w = wy * wx;
-                        int gx = px0 + tx;
-                        int pixelIdx = rowAccumOffset + gx;
-                        int rgbAccumIdx = pixelIdx * 3;
-                        int tileRgbIdx = (ty * tilePixelW + tx) * 3;
-
-                        imageAccum[rgbAccumIdx + 0] += tileRgb[tileRgbIdx + 0] * w;
-                        imageAccum[rgbAccumIdx + 1] += tileRgb[tileRgbIdx + 1] * w;
-                        imageAccum[rgbAccumIdx + 2] += tileRgb[tileRgbIdx + 2] * w;
-                        weightAccum[pixelIdx] += w;
-                    }
-                }
-
-                GlacierDiagnostics.LogInformation($"   -> VAE Tile {tileIdx}/{totalTiles} ({tilePixelW}x{tilePixelH}) decoded in {tileSw.ElapsedMilliseconds} ms");
+                GlacierDiagnostics.LogInformation(
+                    $"   -> VAE Tile {tileIdx}/{totalTiles} ({tilePixelW}x{tilePixelH}) decoded in {tileSw.ElapsedMilliseconds} ms");
             }
         }
         sw.Stop();
 
-        // Normalize accumulated RGB values
-        for (int i = 0; i < targetH * targetW; i++)
-        {
-            float invW = 1.0f / MathF.Max(weightAccum[i], 1e-6f);
-            int rgbIdx = i * 3;
-            outputRgb[rgbIdx + 0] = (byte)Math.Clamp((int)(imageAccum[rgbIdx + 0] * invW + 0.5f), 0, 255);
-            outputRgb[rgbIdx + 1] = (byte)Math.Clamp((int)(imageAccum[rgbIdx + 1] * invW + 0.5f), 0, 255);
-            outputRgb[rgbIdx + 2] = (byte)Math.Clamp((int)(imageAccum[rgbIdx + 2] * invW + 0.5f), 0, 255);
-        }
-
-        GlacierDiagnostics.LogInformation($"[FLUX VAE] Tiled VAE decode complete: {totalTiles} tiles in {sw.ElapsedMilliseconds} ms");
+        SpatialTileBlender.FinalizePlanarFloatToRgb24(canvasPlanarAccum, canvasWeightAccum, outputRgb, targetH, targetW);
+        GlacierDiagnostics.LogInformation(
+            $"[FLUX VAE] Tiled FP32 VAE decode complete: {totalTiles} tiles in {sw.ElapsedMilliseconds} ms");
     }
 
-    private static List<(int Start, int Len)> ComputeTileSlices(int totalLen, int maxTileLen = 68, int minOverlap = 8)
+    private IntPtr RunDecoderForwardGpu(ReadOnlySpan<float> latents, int latentH, int latentW)
     {
-        var slices = new List<(int Start, int Len)>();
-        if (totalLen <= maxTileLen)
-        {
-            slices.Add((0, totalLen));
-            return slices;
-        }
-
-        int numTiles = (int)MathF.Ceiling((float)(totalLen - minOverlap) / (maxTileLen - minOverlap));
-        numTiles = Math.Max(2, numTiles);
-
-        float stride = (float)(totalLen - maxTileLen) / (numTiles - 1);
-        for (int i = 0; i < numTiles; i++)
-        {
-            int start = (int)MathF.Round(i * stride);
-            int len = Math.Min(maxTileLen, totalLen - start);
-            slices.Add((start, len));
-        }
-        return slices;
-    }
-
-    private void DecodeGpu(ReadOnlySpan<float> latents, int latentH, int latentW, Span<byte> outputRgb)
-    {
-        int targetH = latentH * 8;
-        int targetW = latentW * 8;
-        int maxFloats = Math.Max(512 * 256 * 256, 128 * targetH * targetW);
-        EnsureGpuBuffers(maxFloats, targetH, targetW);
+        _gpu!.MakeCurrent();
+        EnsureGpuBuffers(latentH, latentW);
 
         // 1. Copy latents to GPU & scale/shift
         int latentCount = 16 * latentH * latentW;
         fixed (float* pLat = latents)
         {
-            _gpu!.CopyToDevice(_dLatents, (IntPtr)pLat, (nuint)(latentCount * sizeof(float)));
+            _gpu.CopyToDevice(_dLatents, (IntPtr)pLat, (nuint)((long)latentCount * sizeof(float)));
         }
 
-        uint scaleBlockSize = 256;
         uint scaleGrid = (uint)((latentCount + 255) / 256);
         IntPtr dLat = _dLatents;
         void** pScaleArgs = stackalloc void*[3];
         pScaleArgs[0] = &dLat;
         pScaleArgs[1] = &dLat;
         pScaleArgs[2] = &latentCount;
-        Glacier.Inference.Gpu.CuDriver.Check(Glacier.Inference.Gpu.CuDriver.LaunchKernel(
-            _fnVaeScaleLatents, scaleGrid, 1, 1, scaleBlockSize, 1, 1, 0, IntPtr.Zero, (IntPtr)pScaleArgs, IntPtr.Zero),
+        _gpu.LaunchKernel(
+            _fnVaeScaleLatents, scaleGrid, 1, 1, 256, 1, 1, 0, IntPtr.Zero, (IntPtr)pScaleArgs,
             "LaunchKernel(vae_scale_latents)");
 
         int curH = latentH;
@@ -511,14 +545,35 @@ public unsafe sealed partial class FluxVaeDecoder : IDisposable
         IntPtr dFinalRgb = (nextD == _dBufA) ? _dBufB : _dBufA;
         LaunchConv3x3(nextD, dFinalRgb, 128, 3, curH, curW, dConvOutW, dConvOutB);
 
-        // 9. Clamp to 24-bit sRGB bytes
-        LaunchVaeClampRgb(dFinalRgb, _dRgbDevice, curH, curW);
+        return dFinalRgb;
+    }
 
-        // 10. Copy 786 KB back to host
+    private void DecodeGpu(ReadOnlySpan<float> latents, int latentH, int latentW, Span<byte> outputRgb)
+    {
+        int targetH = latentH * 8;
+        int targetW = latentW * 8;
+        IntPtr dFinalRgb = RunDecoderForwardGpu(latents, latentH, latentW);
+
+        // Clamp to 24-bit sRGB bytes
+        LaunchVaeClampRgb(dFinalRgb, _dRgbDevice, targetH, targetW);
+
         _gpu!.Synchronize();
         fixed (byte* pOut = outputRgb)
         {
-            _gpu.CopyToHost((IntPtr)pOut, _dRgbDevice, (nuint)(targetH * targetW * 3));
+            _gpu.CopyToHost((IntPtr)pOut, _dRgbDevice, (nuint)((long)targetH * targetW * 3L));
+        }
+    }
+
+    private void DecodeGpuPlanarFloat(ReadOnlySpan<float> latents, int latentH, int latentW, Span<float> outputPlanarRgb)
+    {
+        int targetH = latentH * 8;
+        int targetW = latentW * 8;
+        IntPtr dFinalRgb = RunDecoderForwardGpu(latents, latentH, latentW);
+
+        _gpu!.Synchronize();
+        fixed (float* pOut = outputPlanarRgb)
+        {
+            _gpu.CopyToHost((IntPtr)pOut, dFinalRgb, (nuint)(3L * targetH * targetW * sizeof(float)));
         }
     }
 
@@ -605,7 +660,7 @@ public unsafe sealed partial class FluxVaeDecoder : IDisposable
         for (int b = 0; b < 3; b++)
         {
             string blockPrefix = $"{prefix}.block.{b}";
-            int bOutC = (b == 0) ? outC : outC;
+            int bOutC = outC;
             int bInC = (b == 0) ? curC : outC;
 
             IntPtr nextD = (currentFeat == _dBufA) ? _dBufB : _dBufA;
@@ -637,11 +692,11 @@ public unsafe sealed partial class FluxVaeDecoder : IDisposable
         return currentFeat;
     }
 
-
     public void Dispose()
     {
         if (!_disposed)
         {
+            _disposed = true;
             if (_gpu != null)
             {
                 FreeGpuBuffers();
@@ -650,14 +705,9 @@ public unsafe sealed partial class FluxVaeDecoder : IDisposable
                     if (kvp.Value != IntPtr.Zero) _gpu.FreeDevice(kvp.Value);
                 }
                 _gpuWeights.Clear();
-                if (_gpuModule != IntPtr.Zero)
-                {
-                    Glacier.Inference.Gpu.CuDriver.ModuleUnload(_gpuModule);
-                }
                 _gpu.Dispose();
             }
             _weights.Dispose();
-            _disposed = true;
         }
     }
 }

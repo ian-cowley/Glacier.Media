@@ -2,37 +2,107 @@ namespace Glacier.Media.Video.Wan;
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
-using System.Runtime.InteropServices;
 using Glacier.Inference.Diagnostics;
-using Glacier.Inference.Gpu;
 
 public unsafe sealed partial class Wan3DVaeDecoder
 {
-    private readonly GpuContext? _gpu;
-    private readonly IntPtr _gpuModule;
-    private readonly IntPtr _fnConv2d3x3;
-    private readonly IntPtr _fnConv2d1x1;
-    private readonly IntPtr _fnUpsample2x;
-    private readonly IntPtr _fnTensorAdd;
-    private readonly IntPtr _fnVaeClampRgb;
-    private readonly IntPtr _fnWanRmsNormSilu;
-    private readonly IntPtr _fnWanSpatialAttn;
+    private MediaGpuRuntime? _gpu;
+    private IntPtr _fnConv2d3x3;
+    private IntPtr _fnConv2d1x1;
+    private IntPtr _fnUpsample2x;
+    private IntPtr _fnTensorAdd;
+    private IntPtr _fnVaeClampRgb;
+    private IntPtr _fnWanRmsNormSilu;
+    private IntPtr _fnWanSpatialAttn;
 
     private readonly Dictionary<string, IntPtr> _gpuWeights = new(StringComparer.Ordinal);
     private readonly Dictionary<string, (IntPtr W0, IntPtr W1, IntPtr W2)> _gpuDeinterleavedWeights = new(StringComparer.Ordinal);
 
     public bool IsGpuAccelerated => _gpu != null;
-    public string ActiveBackend => _gpu != null ? "Cuda" : "Cpu";
+    public string? GpuDeviceName => _gpu?.DeviceName;
+    public string ActiveBackend => _gpu != null ? _gpu.ActiveBackend : "Cpu";
+
+    /// <summary>
+    /// Maximum latent spatial tile edge (in latent cells, 8 pixels/cell) for automatic GPU spatial-temporal
+    /// tiled decoding. Default <c>32</c> (256×256 pixel tiles) keeps 3D causal feature cache VRAM under ~450 MiB
+    /// even at 480p and 720p on 8 GB GPUs. Set to <c>0</c> to disable automatic spatial tiling.
+    /// </summary>
+    public int MaxGpuTileLatentSize { get; set; } = 32;
+
+    /// <summary>
+    /// Minimum spatial tile overlap (in latent cells, 8 pixels/cell) blended with C¹ raised-cosine weights
+    /// in continuous FP32 planar RGB space before 8-bit quantization. Default <c>8</c> (64 px).
+    /// </summary>
+    public int GpuTileOverlapLatent { get; set; } = 8;
+
+    private void InitializeGpuRuntime(MediaDevicePreference devicePreference)
+    {
+        if (devicePreference == MediaDevicePreference.Cpu)
+            return;
+
+        MediaGpuRuntime? runtime = MediaGpuRuntime.TryAcquire(devicePreference);
+        if (runtime == null)
+            return;
+
+        try
+        {
+            _gpu = runtime;
+            _fnConv2d3x3 = _gpu.GetFunction("conv2d_3x3");
+            _fnConv2d1x1 = _gpu.GetFunction("conv2d_1x1");
+            _fnUpsample2x = _gpu.GetFunction("upsample2x_nearest");
+            _fnTensorAdd = _gpu.GetFunction("tensor_add");
+            _fnVaeClampRgb = _gpu.GetFunction("vae_clamp_rgb");
+            _fnWanRmsNormSilu = _gpu.GetFunction("wan_rmsnorm_silu");
+            _fnWanSpatialAttn = _gpu.GetFunction("wan_spatial_attention");
+            GlacierDiagnostics.LogInformation(
+                $"[Wan3DVaeDecoder] Initialized {_gpu.ActiveBackend} backend on {_gpu.DeviceName} ({_gpu.ArchString}).");
+        }
+        catch (Exception ex)
+        {
+            GlacierDiagnostics.LogWarning(
+                $"[Wan3DVaeDecoder] GPU init skipped [{ex.GetType().Name}]: {ex.Message}, falling back to CPU SIMD.", ex);
+            _gpu?.Dispose();
+            _gpu = null;
+        }
+    }
+
+    private void DisposeGpuResources()
+    {
+        if (_gpu == null) return;
+
+        foreach (var kvp in _gpuWeights)
+        {
+            if (kvp.Value != IntPtr.Zero) _gpu.FreeDevice(kvp.Value);
+        }
+        _gpuWeights.Clear();
+
+        foreach (var kvp in _gpuDeinterleavedWeights)
+        {
+            if (kvp.Value.W0 != IntPtr.Zero) _gpu.FreeDevice(kvp.Value.W0);
+            if (kvp.Value.W1 != IntPtr.Zero) _gpu.FreeDevice(kvp.Value.W1);
+            if (kvp.Value.W2 != IntPtr.Zero) _gpu.FreeDevice(kvp.Value.W2);
+        }
+        _gpuDeinterleavedWeights.Clear();
+
+        _gpu.Dispose();
+        _gpu = null;
+    }
 
     private sealed class GpuFrame
     {
         public IntPtr Ptr { get; private set; }
+        public nuint Capacity { get; private set; }
         public int RefCount { get; private set; } = 1;
+        private readonly HashSet<GpuFrame> _activeSet;
 
-        public GpuFrame(IntPtr ptr)
+        public GpuFrame(IntPtr ptr, nuint capacity, HashSet<GpuFrame> activeSet)
         {
             Ptr = ptr;
+            Capacity = capacity;
+            _activeSet = activeSet;
+            _activeSet.Add(this);
         }
 
         public GpuFrame Retain()
@@ -41,23 +111,26 @@ public unsafe sealed partial class Wan3DVaeDecoder
             return this;
         }
 
-        public void Release(GpuContext gpu)
+        public void Release(MediaGpuBufferPool pool)
         {
             if (RefCount <= 0) return;
             RefCount--;
             if (RefCount == 0 && Ptr != IntPtr.Zero)
             {
-                gpu.FreeDevice(Ptr);
+                pool.Return(Ptr, Capacity);
                 Ptr = IntPtr.Zero;
+                Capacity = 0;
+                _activeSet.Remove(this);
             }
         }
 
-        public void ForceFree(GpuContext gpu)
+        public void ForceReturn(MediaGpuBufferPool pool)
         {
             if (Ptr != IntPtr.Zero)
             {
-                gpu.FreeDevice(Ptr);
+                pool.Return(Ptr, Capacity);
                 Ptr = IntPtr.Zero;
+                Capacity = 0;
             }
             RefCount = 0;
         }
@@ -70,44 +143,44 @@ public unsafe sealed partial class Wan3DVaeDecoder
         public (GpuFrame? T0, GpuFrame? T1) GetPastFrames(string prefix)
             => _slots.TryGetValue(prefix, out var pair) ? pair : (null, null);
 
-        public void MarkTimeConvRep(string prefix, GpuContext gpu)
+        public void MarkTimeConvRep(string prefix, MediaGpuBufferPool pool)
         {
             if (_slots.TryGetValue(prefix, out var old))
             {
-                old.T0?.Release(gpu);
-                old.T1?.Release(gpu);
+                old.T0?.Release(pool);
+                old.T1?.Release(pool);
             }
             _slots[prefix] = (null, null);
         }
 
-        public void Update(string prefix, GpuFrame? t0, GpuFrame? t1, GpuContext gpu)
+        public void Update(string prefix, GpuFrame? t0, GpuFrame? t1, MediaGpuBufferPool pool)
         {
             t0?.Retain();
             t1?.Retain();
             if (_slots.TryGetValue(prefix, out var old))
             {
-                old.T0?.Release(gpu);
-                old.T1?.Release(gpu);
+                old.T0?.Release(pool);
+                old.T1?.Release(pool);
             }
             _slots[prefix] = (t0, t1);
         }
 
-        public void Clear(GpuContext gpu)
+        public void Clear(MediaGpuBufferPool pool)
         {
             foreach (var kvp in _slots.Values)
             {
-                kvp.T0?.Release(gpu);
-                kvp.T1?.Release(gpu);
+                kvp.T0?.Release(pool);
+                kvp.T1?.Release(pool);
             }
             _slots.Clear();
         }
     }
 
-    private static void ReleaseFrames(List<GpuFrame> frames, GpuContext gpu)
+    private static void ReleaseFrames(List<GpuFrame> frames, MediaGpuBufferPool pool)
     {
         for (int i = 0; i < frames.Count; i++)
         {
-            frames[i].Release(gpu);
+            frames[i].Release(pool);
         }
     }
 
@@ -201,9 +274,9 @@ public unsafe sealed partial class Wan3DVaeDecoder
         pArgs[6] = &h;
         pArgs[7] = &w;
 
-        CuDriver.Check(CuDriver.LaunchKernel(
+        _gpu!.LaunchKernel(
             _fnConv2d3x3, gridX, gridY, gridZ, 16, 16, 1,
-            0, IntPtr.Zero, (IntPtr)pArgs, IntPtr.Zero), "LaunchKernel(conv2d_3x3)");
+            0, IntPtr.Zero, (IntPtr)pArgs, "LaunchKernel(conv2d_3x3)");
     }
 
     private void LaunchConv1x1(IntPtr dSrc, IntPtr dDst, IntPtr dW, IntPtr dB, int inC, int outC, int spatial)
@@ -220,9 +293,9 @@ public unsafe sealed partial class Wan3DVaeDecoder
         pArgs[5] = &outC;
         pArgs[6] = &spatial;
 
-        CuDriver.Check(CuDriver.LaunchKernel(
+        _gpu!.LaunchKernel(
             _fnConv2d1x1, gridX, gridY, 1, 16, 16, 1,
-            0, IntPtr.Zero, (IntPtr)pArgs, IntPtr.Zero), "LaunchKernel(conv2d_1x1)");
+            0, IntPtr.Zero, (IntPtr)pArgs, "LaunchKernel(conv2d_1x1)");
     }
 
     private void LaunchWanRmsNormSilu(IntPtr dSrc, IntPtr dDst, IntPtr dGamma, int channels, int spatial, bool applySilu)
@@ -238,9 +311,9 @@ public unsafe sealed partial class Wan3DVaeDecoder
         pArgs[4] = &spatial;
         pArgs[5] = &siluFlag;
 
-        CuDriver.Check(CuDriver.LaunchKernel(
+        _gpu!.LaunchKernel(
             _fnWanRmsNormSilu, gridX, 1, 1, 256, 1, 1,
-            0, IntPtr.Zero, (IntPtr)pArgs, IntPtr.Zero), "LaunchKernel(wan_rmsnorm_silu)");
+            0, IntPtr.Zero, (IntPtr)pArgs, "LaunchKernel(wan_rmsnorm_silu)");
     }
 
     private void LaunchUpsample2x(IntPtr dSrc, IntPtr dDst, int channels, int inH, int inW)
@@ -258,9 +331,9 @@ public unsafe sealed partial class Wan3DVaeDecoder
         pArgs[3] = &inH;
         pArgs[4] = &inW;
 
-        CuDriver.Check(CuDriver.LaunchKernel(
+        _gpu!.LaunchKernel(
             _fnUpsample2x, gridX, gridY, gridZ, 16, 16, 1,
-            0, IntPtr.Zero, (IntPtr)pArgs, IntPtr.Zero), "LaunchKernel(upsample2x_nearest)");
+            0, IntPtr.Zero, (IntPtr)pArgs, "LaunchKernel(upsample2x_nearest)");
     }
 
     private void LaunchTensorAdd(IntPtr dTarget, IntPtr dSource, int count)
@@ -272,15 +345,15 @@ public unsafe sealed partial class Wan3DVaeDecoder
         pArgs[1] = &dSource;
         pArgs[2] = &count;
 
-        CuDriver.Check(CuDriver.LaunchKernel(
+        _gpu!.LaunchKernel(
             _fnTensorAdd, gridX, 1, 1, 256, 1, 1,
-            0, IntPtr.Zero, (IntPtr)pArgs, IntPtr.Zero), "LaunchKernel(tensor_add)");
+            0, IntPtr.Zero, (IntPtr)pArgs, "LaunchKernel(tensor_add)");
     }
 
     private void LaunchWanSpatialAttention(IntPtr dQ, IntPtr dK, IntPtr dV, IntPtr dOut, int spatial, int channels)
     {
         if (channels > 384)
-            throw new NotSupportedException($"CUDA wan_spatial_attention requires channels <= 384, got {channels}.");
+            throw new NotSupportedException($"GPU wan_spatial_attention requires channels <= 384, got {channels}.");
 
         uint gridX = (uint)spatial;
         float scale = 1.0f / MathF.Sqrt(channels);
@@ -294,9 +367,9 @@ public unsafe sealed partial class Wan3DVaeDecoder
         pArgs[5] = &channels;
         pArgs[6] = &scale;
 
-        CuDriver.Check(CuDriver.LaunchKernel(
+        _gpu!.LaunchKernel(
             _fnWanSpatialAttn, gridX, 1, 1, 128, 1, 1,
-            0, IntPtr.Zero, (IntPtr)pArgs, IntPtr.Zero), "LaunchKernel(wan_spatial_attention)");
+            0, IntPtr.Zero, (IntPtr)pArgs, "LaunchKernel(wan_spatial_attention)");
     }
 
     private void LaunchVaeClampRgb(IntPtr dPlanarFloat, IntPtr dPackedRgb, int h, int w)
@@ -310,28 +383,51 @@ public unsafe sealed partial class Wan3DVaeDecoder
         pArgs[2] = &h;
         pArgs[3] = &w;
 
-        CuDriver.Check(CuDriver.LaunchKernel(
+        _gpu!.LaunchKernel(
             _fnVaeClampRgb, gridX, gridY, 1, 16, 16, 1,
-            0, IntPtr.Zero, (IntPtr)pArgs, IntPtr.Zero), "LaunchKernel(vae_clamp_rgb)");
+            0, IntPtr.Zero, (IntPtr)pArgs, "LaunchKernel(vae_clamp_rgb)");
     }
 
-    private List<byte[]> DecodeVideoGpu(
+    /// <summary>
+    /// Explicitly runs spatial-temporal tiled 3D causal decoding on GPU (each spatial tile runs the complete
+    /// temporal causal chunk sequence with an isolated tile-scoped <see cref="GpuCausalFeatureCache"/>, and
+    /// overlapping pixels are blended in continuous FP32 planar RGB via <see cref="SpatialTileBlender"/>).
+    /// Falls back to CPU when GPU acceleration is disabled.
+    /// </summary>
+    public List<byte[]> DecodeVideoTiled(
         ReadOnlySpan<float> spatioTemporalLatents,
         int temporalLatentFrames,
         int targetFrames,
         int latentH,
+        int latentW,
+        int maxTileLatent = 32,
+        int minOverlapLatent = 8)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        if (_gpu != null)
+        {
+            return DecodeVideoGpuTiled(
+                spatioTemporalLatents,
+                temporalLatentFrames,
+                targetFrames,
+                latentH,
+                latentW,
+                maxTileLatent,
+                minOverlapLatent);
+        }
+
+        return DecodeVideoCpu(spatioTemporalLatents, temporalLatentFrames, targetFrames, latentH, latentW);
+    }
+
+    private static float[] DenormalizeLatents(
+        ReadOnlySpan<float> spatioTemporalLatents,
+        int temporalLatentFrames,
+        int latentH,
         int latentW)
     {
-        var gpu = _gpu!;
-        gpu.MakeCurrent();
-
         int spatialLatent = latentH * latentW;
         int frameLatentSize = 16 * spatialLatent;
-        int finalH = latentH * 8;
-        int finalW = latentW * 8;
-        int rgbByteCount = finalH * finalW * 3;
-
-        // 1. Denormalize latents on host (16 * H_lat * W_lat per chunk is small)
         float[] z = new float[temporalLatentFrames * frameLatentSize];
         for (int f = 0; f < temporalLatentFrames; f++)
         {
@@ -347,22 +443,53 @@ public unsafe sealed partial class Wan3DVaeDecoder
                 }
             }
         }
+        return z;
+    }
+
+    private List<byte[]> DecodeVideoGpu(
+        ReadOnlySpan<float> spatioTemporalLatents,
+        int temporalLatentFrames,
+        int targetFrames,
+        int latentH,
+        int latentW)
+    {
+        if (MaxGpuTileLatentSize > 0 && (latentH > MaxGpuTileLatentSize || latentW > MaxGpuTileLatentSize))
+        {
+            return DecodeVideoGpuTiled(
+                spatioTemporalLatents,
+                temporalLatentFrames,
+                targetFrames,
+                latentH,
+                latentW,
+                MaxGpuTileLatentSize,
+                GpuTileOverlapLatent);
+        }
+
+        var gpu = _gpu!;
+        var pool = gpu.BufferPool;
+        gpu.MakeCurrent();
+
+        int spatialLatent = latentH * latentW;
+        int frameLatentSize = 16 * spatialLatent;
+        int finalH = latentH * 8;
+        int finalW = latentW * 8;
+        int rgbByteCount = finalH * finalW * 3;
+
+        float[] z = DenormalizeLatents(spatioTemporalLatents, temporalLatentFrames, latentH, latentW);
 
         IntPtr dConv2W = GetGpuWeight("conv2.weight");
         IntPtr dConv2B = GetGpuWeight("conv2.bias");
-        IntPtr dLatentTmp = gpu.AllocateDevice((nuint)(frameLatentSize * sizeof(float)));
-        IntPtr dRgbDevice = gpu.AllocateDevice((nuint)rgbByteCount);
+        var (dLatentTmp, latentCap) = pool.Rent((nuint)((long)frameLatentSize * sizeof(float)));
+        var (dRgbDevice, rgbCap) = pool.Rent((nuint)rgbByteCount);
 
         var cache = new GpuCausalFeatureCache();
-        var tracked = new List<GpuFrame>();
+        var activeFrames = new HashSet<GpuFrame>();
         var outputFrames = new List<byte[]>(targetFrames);
 
         GpuFrame AllocFrame(int floatCount)
         {
-            IntPtr ptr = gpu.AllocateDevice((nuint)((long)floatCount * sizeof(float)));
-            var f = new GpuFrame(ptr);
-            tracked.Add(f);
-            return f;
+            var (ptr, cap) = pool.Rent((nuint)((long)floatCount * sizeof(float)));
+            return new GpuFrame(ptr, cap, activeFrames);
         }
 
         try
@@ -373,7 +500,7 @@ public unsafe sealed partial class Wan3DVaeDecoder
 
                 fixed (float* pZ = &z[chunkIdx * frameLatentSize])
                 {
-                    gpu.CopyToDevice(dLatentTmp, (IntPtr)pZ, (nuint)(frameLatentSize * sizeof(float)));
+                    gpu.CopyToDevice(dLatentTmp, (IntPtr)pZ, (nuint)((long)frameLatentSize * sizeof(float)));
                 }
 
                 GpuFrame postQuant = AllocFrame(frameLatentSize);
@@ -398,7 +525,7 @@ public unsafe sealed partial class Wan3DVaeDecoder
                 }
                 finally
                 {
-                    ReleaseFrames(decodedRgbPlanar, gpu);
+                    ReleaseFrames(decodedRgbPlanar, pool);
                 }
 
                 if (outputFrames.Count >= targetFrames) break;
@@ -406,19 +533,190 @@ public unsafe sealed partial class Wan3DVaeDecoder
         }
         finally
         {
-            cache.Clear(gpu);
-            for (int i = 0; i < tracked.Count; i++)
+            cache.Clear(pool);
+            if (activeFrames.Count > 0)
             {
-                tracked[i].ForceFree(gpu);
+                foreach (var frame in activeFrames)
+                {
+                    frame.ForceReturn(pool);
+                }
+                activeFrames.Clear();
             }
-            gpu.FreeDevice(dLatentTmp);
-            gpu.FreeDevice(dRgbDevice);
+            pool.Return(dLatentTmp, latentCap);
+            pool.Return(dRgbDevice, rgbCap);
         }
 
         if (outputFrames.Count > targetFrames)
         {
             return outputFrames.GetRange(0, targetFrames);
         }
+        return outputFrames;
+    }
+
+    private List<byte[]> DecodeVideoGpuTiled(
+        ReadOnlySpan<float> spatioTemporalLatents,
+        int temporalLatentFrames,
+        int targetFrames,
+        int latentH,
+        int latentW,
+        int maxTileLatent,
+        int minOverlapLatent)
+    {
+        var gpu = _gpu!;
+        var pool = gpu.BufferPool;
+        gpu.MakeCurrent();
+
+        int finalH = latentH * 8;
+        int finalW = latentW * 8;
+        int canvasSpatial = finalH * finalW;
+
+        TileSlice[] ySlices = SpatialTileBlender.ComputeTileSlices(latentH, maxTileLatent, minOverlapLatent);
+        TileSlice[] xSlices = SpatialTileBlender.ComputeTileSlices(latentW, maxTileLatent, minOverlapLatent);
+        int totalTiles = ySlices.Length * xSlices.Length;
+
+        GlacierDiagnostics.LogInformation(
+            $"[Wan3DVaeDecoder] Spatial-Temporal Tiled FP32 Decode on {gpu.ActiveBackend}: {xSlices.Length}x{ySlices.Length} ({totalTiles} tiles) for {targetFrames} frames @ {finalW}x{finalH}...");
+
+        float[] zFull = DenormalizeLatents(spatioTemporalLatents, temporalLatentFrames, latentH, latentW);
+        int fullFrameLatentSize = 16 * latentH * latentW;
+
+        IntPtr dConv2W = GetGpuWeight("conv2.weight");
+        IntPtr dConv2B = GetGpuWeight("conv2.bias");
+
+        // Per-frame planar float32 RGB accumulators + shared spatial weight accumulator (frame 0)
+        float[][] frameCanvasAccum = new float[targetFrames][];
+        for (int f = 0; f < targetFrames; f++)
+            frameCanvasAccum[f] = new float[3 * canvasSpatial];
+
+        float[] canvasWeightAccum = new float[canvasSpatial];
+        float[] scratchWeightAccum = new float[canvasSpatial];
+        int actualOutputFrames = 0;
+
+        var sw = Stopwatch.StartNew();
+        int tileIdx = 0;
+
+        for (int yi = 0; yi < ySlices.Length; yi++)
+        {
+            TileSlice ys = ySlices[yi];
+            for (int xi = 0; xi < xSlices.Length; xi++)
+            {
+                TileSlice xs = xSlices[xi];
+                tileIdx++;
+
+                int sliceH = ys.Length;
+                int sliceW = xs.Length;
+                int tileSpatialLatent = sliceH * sliceW;
+                int tileFrameLatentSize = 16 * tileSpatialLatent;
+                int tilePixelH = sliceH * 8;
+                int tilePixelW = sliceW * 8;
+
+                float[] tileZ = new float[tileFrameLatentSize];
+                float[] tilePlanarFloat = new float[3 * tilePixelH * tilePixelW];
+
+                var (dLatentTmp, latentCap) = pool.Rent((nuint)((long)tileFrameLatentSize * sizeof(float)));
+                var cache = new GpuCausalFeatureCache();
+                var activeFrames = new HashSet<GpuFrame>();
+
+                GpuFrame AllocFrame(int floatCount)
+                {
+                    var (ptr, cap) = pool.Rent((nuint)((long)floatCount * sizeof(float)));
+                    return new GpuFrame(ptr, cap, activeFrames);
+                }
+
+                try
+                {
+                    int tileFrameIdx = 0;
+                    for (int chunkIdx = 0; chunkIdx < temporalLatentFrames && tileFrameIdx < targetFrames; chunkIdx++)
+                    {
+                        bool firstChunk = (chunkIdx == 0);
+                        int srcFrameOff = chunkIdx * fullFrameLatentSize;
+
+                        // Slice [16, sliceH, sliceW] from denormalized full latent
+                        for (int c = 0; c < 16; c++)
+                        {
+                            int srcChan = srcFrameOff + c * latentH * latentW;
+                            int dstChan = c * tileSpatialLatent;
+                            for (int y = 0; y < sliceH; y++)
+                            {
+                                Array.Copy(zFull, srcChan + (ys.Start + y) * latentW + xs.Start, tileZ, dstChan + y * sliceW, sliceW);
+                            }
+                        }
+
+                        fixed (float* pTileZ = tileZ)
+                        {
+                            gpu.CopyToDevice(dLatentTmp, (IntPtr)pTileZ, (nuint)((long)tileFrameLatentSize * sizeof(float)));
+                        }
+
+                        GpuFrame postQuant = AllocFrame(tileFrameLatentSize);
+                        LaunchConv1x1(dLatentTmp, postQuant.Ptr, dConv2W, dConv2B, 16, 16, tileSpatialLatent);
+
+                        List<GpuFrame> decodedRgbPlanar = DecodeChunkGpu(postQuant, sliceH, sliceW, cache, firstChunk, AllocFrame);
+                        try
+                        {
+                            nuint planarBytes = (nuint)(3L * tilePixelH * tilePixelW * sizeof(float));
+                            for (int fIdx = 0; fIdx < decodedRgbPlanar.Count && tileFrameIdx < targetFrames; fIdx++)
+                            {
+                                gpu.Synchronize();
+                                fixed (float* pPlanar = tilePlanarFloat)
+                                {
+                                    gpu.CopyToHost((IntPtr)pPlanar, decodedRgbPlanar[fIdx].Ptr, planarBytes);
+                                }
+
+                                // Accumulate weight map once (on frame 0); frames 1..N reuse identical spatial coverage.
+                                float[] wAcc = (tileFrameIdx == 0) ? canvasWeightAccum : scratchWeightAccum;
+                                SpatialTileBlender.AccumulatePlanarFloatTile(
+                                    tilePlanarRgb: tilePlanarFloat,
+                                    tileY: ys.Start * 8,
+                                    tileX: xs.Start * 8,
+                                    tileH: tilePixelH,
+                                    tileW: tilePixelW,
+                                    overlapTop: ys.OverlapStart * 8,
+                                    overlapBottom: ys.OverlapEnd * 8,
+                                    overlapLeft: xs.OverlapStart * 8,
+                                    overlapRight: xs.OverlapEnd * 8,
+                                    canvasPlanarRgbAccum: frameCanvasAccum[tileFrameIdx],
+                                    canvasWeightAccum: wAcc,
+                                    canvasH: finalH,
+                                    canvasW: finalW);
+
+                                tileFrameIdx++;
+                            }
+                        }
+                        finally
+                        {
+                            ReleaseFrames(decodedRgbPlanar, pool);
+                        }
+                    }
+
+                    if (tileIdx == 1)
+                        actualOutputFrames = tileFrameIdx;
+                }
+                finally
+                {
+                    cache.Clear(pool);
+                    if (activeFrames.Count > 0)
+                    {
+                        foreach (var frame in activeFrames)
+                            frame.ForceReturn(pool);
+                        activeFrames.Clear();
+                    }
+                    pool.Return(dLatentTmp, latentCap);
+                }
+            }
+        }
+
+        sw.Stop();
+        int frameCount = Math.Min(targetFrames, actualOutputFrames);
+        var outputFrames = new List<byte[]>(frameCount);
+        for (int f = 0; f < frameCount; f++)
+        {
+            byte[] rgb = new byte[canvasSpatial * 3];
+            SpatialTileBlender.FinalizePlanarFloatToRgb24(frameCanvasAccum[f], canvasWeightAccum, rgb, finalH, finalW);
+            outputFrames.Add(rgb);
+        }
+
+        GlacierDiagnostics.LogInformation(
+            $"[Wan3DVaeDecoder] Tiled FP32 decode complete: {frameCount} frames ({totalTiles} spatial tiles, pool hits={pool.CacheHits}, misses={pool.CacheMisses}) in {sw.ElapsedMilliseconds} ms.");
         return outputFrames;
     }
 
@@ -430,7 +728,7 @@ public unsafe sealed partial class Wan3DVaeDecoder
         bool firstChunk,
         Func<int, GpuFrame> allocFrame)
     {
-        var gpu = _gpu!;
+        var pool = _gpu!.BufferPool;
         int curH = latentH;
         int curW = latentW;
         int curC = 384;
@@ -443,7 +741,7 @@ public unsafe sealed partial class Wan3DVaeDecoder
         }
         finally
         {
-            chunkInput.Release(gpu);
+            chunkInput.Release(pool);
         }
 
         frames = RunResNetBlockGpu(frames, curC, curC, curH, curW, "decoder.middle.0", cache, allocFrame);
@@ -490,7 +788,7 @@ public unsafe sealed partial class Wan3DVaeDecoder
         }
         finally
         {
-            ReleaseFrames(frames, gpu);
+            ReleaseFrames(frames, pool);
         }
 
         try
@@ -499,7 +797,7 @@ public unsafe sealed partial class Wan3DVaeDecoder
         }
         finally
         {
-            ReleaseFrames(normedFrames, gpu);
+            ReleaseFrames(normedFrames, pool);
         }
     }
 
@@ -513,7 +811,7 @@ public unsafe sealed partial class Wan3DVaeDecoder
         GpuCausalFeatureCache cache,
         Func<int, GpuFrame> allocFrame)
     {
-        var gpu = _gpu!;
+        var pool = _gpu!.BufferPool;
         var (cachedT0, cachedT1) = cache.GetPastFrames(prefix);
         var (dW0, dW1, dW2) = GetGpuDeinterleavedWeight($"{prefix}.weight", outC, inC, 9);
         IntPtr dB = TryGetGpuWeight($"{prefix}.bias") ?? IntPtr.Zero;
@@ -551,16 +849,16 @@ public unsafe sealed partial class Wan3DVaeDecoder
         }
         finally
         {
-            accumTmp?.Release(gpu);
+            accumTmp?.Release(pool);
         }
 
         if (count == 1)
         {
-            cache.Update(prefix, cachedT1, inputFrames[0], gpu);
+            cache.Update(prefix, cachedT1, inputFrames[0], pool);
         }
         else if (count >= 2)
         {
-            cache.Update(prefix, inputFrames[^2], inputFrames[^1], gpu);
+            cache.Update(prefix, inputFrames[^2], inputFrames[^1], pool);
         }
 
         return output;
@@ -576,7 +874,7 @@ public unsafe sealed partial class Wan3DVaeDecoder
         GpuCausalFeatureCache cache,
         Func<int, GpuFrame> allocFrame)
     {
-        var gpu = _gpu!;
+        var pool = _gpu!.BufferPool;
         int spatial = H * W;
 
         IntPtr dNorm1Gamma = GetGpuWeight($"{prefix}.residual.0.gamma");
@@ -595,7 +893,7 @@ public unsafe sealed partial class Wan3DVaeDecoder
         }
         finally
         {
-            ReleaseFrames(norm1Frames, gpu);
+            ReleaseFrames(norm1Frames, pool);
         }
 
         IntPtr dNorm2Gamma = GetGpuWeight($"{prefix}.residual.3.gamma");
@@ -611,7 +909,7 @@ public unsafe sealed partial class Wan3DVaeDecoder
         }
         finally
         {
-            ReleaseFrames(conv1Frames, gpu);
+            ReleaseFrames(conv1Frames, pool);
         }
 
         List<GpuFrame> conv2Frames;
@@ -621,7 +919,7 @@ public unsafe sealed partial class Wan3DVaeDecoder
         }
         finally
         {
-            ReleaseFrames(norm2Frames, gpu);
+            ReleaseFrames(norm2Frames, pool);
         }
 
         int totalFloats = outC * spatial;
@@ -629,7 +927,7 @@ public unsafe sealed partial class Wan3DVaeDecoder
         {
             LaunchTensorAdd(conv2Frames[k].Ptr, inputFrames[k].Ptr, totalFloats);
         }
-        ReleaseFrames(inputFrames, gpu);
+        ReleaseFrames(inputFrames, pool);
 
         return conv2Frames;
     }
@@ -644,7 +942,7 @@ public unsafe sealed partial class Wan3DVaeDecoder
         GpuCausalFeatureCache cache,
         Func<int, GpuFrame> allocFrame)
     {
-        var gpu = _gpu!;
+        var pool = _gpu!.BufferPool;
         int spatial = H * W;
         IntPtr dShortW = GetGpuWeight($"{prefix}.shortcut.weight");
         IntPtr dShortB = TryGetGpuWeight($"{prefix}.shortcut.bias") ?? IntPtr.Zero;
@@ -670,7 +968,7 @@ public unsafe sealed partial class Wan3DVaeDecoder
         }
         finally
         {
-            ReleaseFrames(inputFrames, gpu);
+            ReleaseFrames(inputFrames, pool);
         }
 
         List<GpuFrame> conv1Frames;
@@ -680,7 +978,7 @@ public unsafe sealed partial class Wan3DVaeDecoder
         }
         finally
         {
-            ReleaseFrames(norm1Frames, gpu);
+            ReleaseFrames(norm1Frames, pool);
         }
 
         IntPtr dNorm2Gamma = GetGpuWeight($"{prefix}.residual.3.gamma");
@@ -696,7 +994,7 @@ public unsafe sealed partial class Wan3DVaeDecoder
         }
         finally
         {
-            ReleaseFrames(conv1Frames, gpu);
+            ReleaseFrames(conv1Frames, pool);
         }
 
         List<GpuFrame> conv2Frames;
@@ -706,7 +1004,7 @@ public unsafe sealed partial class Wan3DVaeDecoder
         }
         finally
         {
-            ReleaseFrames(norm2Frames, gpu);
+            ReleaseFrames(norm2Frames, pool);
         }
 
         int totalFloats = outC * spatial;
@@ -714,7 +1012,7 @@ public unsafe sealed partial class Wan3DVaeDecoder
         {
             LaunchTensorAdd(conv2Frames[k].Ptr, shortcutFrames[k].Ptr, totalFloats);
         }
-        ReleaseFrames(shortcutFrames, gpu);
+        ReleaseFrames(shortcutFrames, pool);
 
         return conv2Frames;
     }
@@ -727,7 +1025,7 @@ public unsafe sealed partial class Wan3DVaeDecoder
         string prefix,
         Func<int, GpuFrame> allocFrame)
     {
-        var gpu = _gpu!;
+        var pool = _gpu!.BufferPool;
         int spatial = H * W;
         IntPtr dNormGamma = GetGpuWeight($"{prefix}.norm.gamma");
         IntPtr dQkvW = GetGpuWeight($"{prefix}.to_qkv.weight");
@@ -764,20 +1062,20 @@ public unsafe sealed partial class Wan3DVaeDecoder
                 }
                 catch
                 {
-                    projOut.Release(gpu);
+                    projOut.Release(pool);
                     throw;
                 }
                 finally
                 {
-                    normed.Release(gpu);
-                    qkv.Release(gpu);
-                    attnOut.Release(gpu);
+                    normed.Release(pool);
+                    qkv.Release(pool);
+                    attnOut.Release(pool);
                 }
             }
         }
         finally
         {
-            ReleaseFrames(inputFrames, gpu);
+            ReleaseFrames(inputFrames, pool);
         }
 
         return outputFrames;
@@ -795,12 +1093,13 @@ public unsafe sealed partial class Wan3DVaeDecoder
         Func<int, GpuFrame> allocFrame)
     {
         var gpu = _gpu!;
+        var pool = gpu.BufferPool;
         var timeSlices = new List<GpuFrame>();
         int spatial = H * W;
 
         if (firstChunk)
         {
-            cache.MarkTimeConvRep(prefix, gpu);
+            cache.MarkTimeConvRep(prefix, pool);
             for (int i = 0; i < inputFrames.Count; i++)
             {
                 timeSlices.Add(inputFrames[i]);
@@ -840,27 +1139,26 @@ public unsafe sealed partial class Wan3DVaeDecoder
 
                     GpuFrame frame0 = allocFrame(frameFloats);
                     GpuFrame frame1 = allocFrame(frameFloats);
-                    gpu.MakeCurrent();
-                    CuDriver.Check(CuDriver.MemcpyDtoD(frame0.Ptr, timeConvDst.Ptr, frameBytes), "cuMemcpyDtoD(frame0)");
-                    CuDriver.Check(CuDriver.MemcpyDtoD(frame1.Ptr, timeConvDst.Ptr + (nint)frameBytes, frameBytes), "cuMemcpyDtoD(frame1)");
+                    gpu.CopyDeviceToDevice(frame0.Ptr, timeConvDst.Ptr, frameBytes, "MemcpyDtoD(frame0)");
+                    gpu.CopyDeviceToDevice(frame1.Ptr, timeConvDst.Ptr + (nint)frameBytes, frameBytes, "MemcpyDtoD(frame1)");
                     timeSlices.Add(frame0);
                     timeSlices.Add(frame1);
                 }
 
                 if (inputFrames.Count == 1)
                 {
-                    cache.Update(prefix, cachedT1, inputFrames[0], gpu);
+                    cache.Update(prefix, cachedT1, inputFrames[0], pool);
                 }
                 else if (inputFrames.Count >= 2)
                 {
-                    cache.Update(prefix, inputFrames[^2], inputFrames[^1], gpu);
+                    cache.Update(prefix, inputFrames[^2], inputFrames[^1], pool);
                 }
             }
             finally
             {
-                accumTmp?.Release(gpu);
-                timeConvDst.Release(gpu);
-                ReleaseFrames(inputFrames, gpu);
+                accumTmp?.Release(pool);
+                timeConvDst.Release(pool);
+                ReleaseFrames(inputFrames, pool);
             }
         }
 
@@ -884,18 +1182,18 @@ public unsafe sealed partial class Wan3DVaeDecoder
                 }
                 catch
                 {
-                    convOut.Release(gpu);
+                    convOut.Release(pool);
                     throw;
                 }
                 finally
                 {
-                    upsampled.Release(gpu);
+                    upsampled.Release(pool);
                 }
             }
         }
         finally
         {
-            ReleaseFrames(timeSlices, gpu);
+            ReleaseFrames(timeSlices, pool);
         }
 
         H = outH;
@@ -912,7 +1210,7 @@ public unsafe sealed partial class Wan3DVaeDecoder
         string prefix,
         Func<int, GpuFrame> allocFrame)
     {
-        var gpu = _gpu!;
+        var pool = _gpu!.BufferPool;
         int outH = H * 2;
         int outW = W * 2;
         IntPtr dConvW = GetGpuWeight($"{prefix}.resample.1.weight");
@@ -933,18 +1231,18 @@ public unsafe sealed partial class Wan3DVaeDecoder
                 }
                 catch
                 {
-                    convOut.Release(gpu);
+                    convOut.Release(pool);
                     throw;
                 }
                 finally
                 {
-                    upsampled.Release(gpu);
+                    upsampled.Release(pool);
                 }
             }
         }
         finally
         {
-            ReleaseFrames(inputFrames, gpu);
+            ReleaseFrames(inputFrames, pool);
         }
 
         H = outH;

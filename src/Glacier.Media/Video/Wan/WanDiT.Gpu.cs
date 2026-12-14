@@ -1,7 +1,7 @@
 namespace Glacier.Media.Video.Wan;
 
 using System;
-using Glacier.Inference.Gpu;
+using Glacier.Inference.Gguf;
 
 public sealed unsafe partial class WanDiT
 {
@@ -18,39 +18,31 @@ public sealed unsafe partial class WanDiT
         float* timeModAll)
     {
         float* modBase = (float*)_gguf.GetTensorPointer(blk.Modulation);
-        float* shift_msa   = stackalloc float[HiddenDim];
-        float* scale_msa   = stackalloc float[HiddenDim];
-        float* gate_msa    = stackalloc float[HiddenDim];
-        float* c_shift_msa = stackalloc float[HiddenDim];
-        float* c_scale_msa = stackalloc float[HiddenDim];
-        float* c_gate_msa  = stackalloc float[HiddenDim];
-
-        for (int d = 0; d < HiddenDim; d++)
+        int totalModElems = 6 * HiddenDim;
+        for (int i = 0; i < totalModElems; i++)
         {
-            shift_msa[d]   = modBase[0 * HiddenDim + d] + timeModAll[0 * HiddenDim + d];
-            scale_msa[d]   = modBase[1 * HiddenDim + d] + timeModAll[1 * HiddenDim + d];
-            gate_msa[d]    = modBase[2 * HiddenDim + d] + timeModAll[2 * HiddenDim + d];
-            c_shift_msa[d] = modBase[3 * HiddenDim + d] + timeModAll[3 * HiddenDim + d];
-            c_scale_msa[d] = modBase[4 * HiddenDim + d] + timeModAll[4 * HiddenDim + d];
-            c_gate_msa[d]  = modBase[5 * HiddenDim + d] + timeModAll[5 * HiddenDim + d];
+            _blockModHost[i] = modBase[i] + timeModAll[i];
         }
 
-        // Upload block modulation vectors to GPU scratch
-        _gpu!.CopyToDevice(_dShiftMsa, (IntPtr)shift_msa, (nuint)(HiddenDim * sizeof(float)));
-        _gpu.CopyToDevice(_dScaleMsa, (IntPtr)scale_msa, (nuint)(HiddenDim * sizeof(float)));
-        _gpu.CopyToDevice(_dGateMsa, (IntPtr)gate_msa, (nuint)(HiddenDim * sizeof(float)));
-        _gpu.CopyToDevice(_dCShiftMsa, (IntPtr)c_shift_msa, (nuint)(HiddenDim * sizeof(float)));
-        _gpu.CopyToDevice(_dCScaleMsa, (IntPtr)c_scale_msa, (nuint)(HiddenDim * sizeof(float)));
-        _gpu.CopyToDevice(_dCGateMsa, (IntPtr)c_gate_msa, (nuint)(HiddenDim * sizeof(float)));
+        // Single coalesced H2D upload for all 6 modulation vectors (36 KB total)
+        _gpu!.CopyToDevice(_dBlockModAll, (IntPtr)_blockModHost, (nuint)(totalModElems * sizeof(float)));
+
+        nint sliceBytes = HiddenDim * sizeof(float);
+        IntPtr dShiftMsa = _dBlockModAll;
+        IntPtr dScaleMsa = _dBlockModAll + sliceBytes;
+        IntPtr dGateMsa = _dBlockModAll + sliceBytes * 2;
+        IntPtr dCShiftMsa = _dBlockModAll + sliceBytes * 3;
+        IntPtr dCScaleMsa = _dBlockModAll + sliceBytes * 4;
+        IntPtr dCGateMsa = _dBlockModAll + sliceBytes * 5;
 
         // 1. Self-Attention
         // 1a. AdaLN LayerNorm on GPU: _dXDevice -> _dYDevice
-        DispatchAdaLnDevice(_dXDevice, _dYDevice, _dShiftMsa, _dScaleMsa, totalImgTokens, HiddenDim);
+        DispatchAdaLnDevice(_dXDevice, _dYDevice, dShiftMsa, dScaleMsa, totalImgTokens, HiddenDim);
 
-        // 1b. QKV MatMuls
-        DispatchMatMulBatchDevice(blk.D_SelfQ_W, blk.D_SelfQ_B, _dYDevice, _dQDevice, HiddenDim, HiddenDim, totalImgTokens);
-        DispatchMatMulBatchDevice(blk.D_SelfK_W, blk.D_SelfK_B, _dYDevice, _dKDevice, HiddenDim, HiddenDim, totalImgTokens);
-        DispatchMatMulBatchQ6KDevice(blk.D_SelfV_W, blk.D_SelfV_B, _dYDevice, _dVDevice, HiddenDim, HiddenDim, totalImgTokens);
+        // 1b. QKV MatMuls (per-tensor GgufType dispatch with automatic WMMA / MMA_Q8 selection)
+        DispatchMatMulBatchDevice(blk.SelfQ_W.Type, blk.D_SelfQ_W, blk.D_SelfQ_B, _dYDevice, _dQDevice, HiddenDim, HiddenDim, totalImgTokens);
+        DispatchMatMulBatchDevice(blk.SelfK_W.Type, blk.D_SelfK_W, blk.D_SelfK_B, _dYDevice, _dKDevice, HiddenDim, HiddenDim, totalImgTokens);
+        DispatchMatMulBatchDevice(blk.SelfV_W.Type, blk.D_SelfV_W, blk.D_SelfV_B, _dYDevice, _dVDevice, HiddenDim, HiddenDim, totalImgTokens);
 
         // 1c. Across-heads RMSNorm on Q and K
         DispatchRmsNormBatchDevice(_dQDevice, blk.D_SelfNormQ, _dQDevice, HiddenDim, totalImgTokens);
@@ -65,10 +57,10 @@ public sealed unsafe partial class WanDiT
         DispatchAttentionDevice(_dQDevice, _dKDevice, _dVDevice, _dAttnOut, NumHeads, HeadDim, totalImgTokens, scale);
 
         // 1f. Self-Attention Output Projection into _dYDevice
-        DispatchMatMulBatchDevice(blk.D_SelfO_W, blk.D_SelfO_B, _dAttnOut, _dYDevice, HiddenDim, HiddenDim, totalImgTokens);
+        DispatchMatMulBatchDevice(blk.SelfO_W.Type, blk.D_SelfO_W, blk.D_SelfO_B, _dAttnOut, _dYDevice, HiddenDim, HiddenDim, totalImgTokens);
 
         // 1g. Gated Residual: _dXDevice += _dYDevice * gate_msa
-        DispatchResidualGatedDevice(_dXDevice, _dYDevice, _dGateMsa, totalImgTokens * HiddenDim, HiddenDim);
+        DispatchResidualGatedDevice(_dXDevice, _dYDevice, dGateMsa, totalImgTokens * HiddenDim, HiddenDim);
 
         // 2. Cross-Attention (if prompt text context provided)
         if (numTxtTokens > 0)
@@ -77,13 +69,13 @@ public sealed unsafe partial class WanDiT
             DispatchLayerNormAffineDevice(_dXDevice, _dYDevice, blk.D_Norm3_W, blk.D_Norm3_B, totalImgTokens, HiddenDim);
 
             // 2b. Q projection from image tokens (_dYDevice) into _dQDevice [totalImgTokens, HiddenDim]
-            DispatchMatMulBatchDevice(blk.D_CrossQ_W, blk.D_CrossQ_B, _dYDevice, _dQDevice, HiddenDim, HiddenDim, totalImgTokens);
+            DispatchMatMulBatchDevice(blk.CrossQ_W.Type, blk.D_CrossQ_W, blk.D_CrossQ_B, _dYDevice, _dQDevice, HiddenDim, HiddenDim, totalImgTokens);
 
             // 2c. K projection from text tokens (_dTxtDevice) into _dKDevice [numTxtTokens, HiddenDim]
-            DispatchMatMulBatchDevice(blk.D_CrossK_W, blk.D_CrossK_B, _dTxtDevice, _dKDevice, HiddenDim, HiddenDim, numTxtTokens);
+            DispatchMatMulBatchDevice(blk.CrossK_W.Type, blk.D_CrossK_W, blk.D_CrossK_B, _dTxtDevice, _dKDevice, HiddenDim, HiddenDim, numTxtTokens);
 
-            // 2d. V projection from text tokens (_dTxtDevice) into _dVDevice [numTxtTokens, HiddenDim] (Q6_K)
-            DispatchMatMulBatchQ6KDevice(blk.D_CrossV_W, blk.D_CrossV_B, _dTxtDevice, _dVDevice, HiddenDim, HiddenDim, numTxtTokens);
+            // 2d. V projection from text tokens (_dTxtDevice) into _dVDevice [numTxtTokens, HiddenDim]
+            DispatchMatMulBatchDevice(blk.CrossV_W.Type, blk.D_CrossV_W, blk.D_CrossV_B, _dTxtDevice, _dVDevice, HiddenDim, HiddenDim, numTxtTokens);
 
             // 2e. Across-heads RMSNorm on Q and K
             DispatchRmsNormBatchDevice(_dQDevice, blk.D_CrossNormQ, _dQDevice, HiddenDim, totalImgTokens);
@@ -93,7 +85,7 @@ public sealed unsafe partial class WanDiT
             DispatchAttentionCrossDevice(_dQDevice, _dKDevice, _dVDevice, _dAttnOut, NumHeads, HeadDim, totalImgTokens, numTxtTokens, scale);
 
             // 2g. Output projection into _dYDevice
-            DispatchMatMulBatchDevice(blk.D_CrossO_W, blk.D_CrossO_B, _dAttnOut, _dYDevice, HiddenDim, HiddenDim, totalImgTokens);
+            DispatchMatMulBatchDevice(blk.CrossO_W.Type, blk.D_CrossO_W, blk.D_CrossO_B, _dAttnOut, _dYDevice, HiddenDim, HiddenDim, totalImgTokens);
 
             // 2h. Residual addition: _dXDevice += _dYDevice
             DispatchVecAddBatchDevice(_dXDevice, _dYDevice, totalImgTokens * HiddenDim);
@@ -101,17 +93,17 @@ public sealed unsafe partial class WanDiT
 
         // 3. Feed-Forward Network: 1536 -> 8960 -> GELU -> 1536 + Gated Residual
         // 3a. AdaLN LayerNorm: _dXDevice -> _dYDevice using c_shift_msa and c_scale_msa
-        DispatchAdaLnDevice(_dXDevice, _dYDevice, _dCShiftMsa, _dCScaleMsa, totalImgTokens, HiddenDim);
+        DispatchAdaLnDevice(_dXDevice, _dYDevice, dCShiftMsa, dCScaleMsa, totalImgTokens, HiddenDim);
 
         // 3b. FFN0
-        DispatchMatMulBatchDevice(blk.D_Ffn0_W, blk.D_Ffn0_B, _dYDevice, _dFfnInter, HiddenDim, FfnDim, totalImgTokens);
+        DispatchMatMulBatchDevice(blk.Ffn0_W.Type, blk.D_Ffn0_W, blk.D_Ffn0_B, _dYDevice, _dFfnInter, HiddenDim, FfnDim, totalImgTokens);
         DispatchGeluDevice(_dFfnInter, totalImgTokens * FfnDim);
 
         // 3c. FFN2 into _dYDevice
-        DispatchMatMulBatchQ6KDevice(blk.D_Ffn2_W, blk.D_Ffn2_B, _dFfnInter, _dYDevice, FfnDim, HiddenDim, totalImgTokens);
+        DispatchMatMulBatchDevice(blk.Ffn2_W.Type, blk.D_Ffn2_W, blk.D_Ffn2_B, _dFfnInter, _dYDevice, FfnDim, HiddenDim, totalImgTokens);
 
         // 3d. Gated Residual: _dXDevice += _dYDevice * c_gate_msa
-        DispatchResidualGatedDevice(_dXDevice, _dYDevice, _dCGateMsa, totalImgTokens * HiddenDim, HiddenDim);
+        DispatchResidualGatedDevice(_dXDevice, _dYDevice, dCGateMsa, totalImgTokens * HiddenDim, HiddenDim);
     }
 
     private void DispatchAdaLnDevice(IntPtr dSrc, IntPtr dDst, IntPtr dShift, IntPtr dScale, int numTokens, int dim)
@@ -130,13 +122,13 @@ public sealed unsafe partial class WanDiT
         pArgs[4] = &localTokens;
         pArgs[5] = &localDim;
 
-        CuDriver.Check(CuDriver.LaunchKernel(
+        _gpu!.LaunchKernel(
             _fnAdaLn,
             gridX, 1, 1,
             blockSize, 1, 1,
             0, IntPtr.Zero,
             (IntPtr)pArgs,
-            IntPtr.Zero), "LaunchKernel(flux_adaln_kernel)");
+            "LaunchKernel(flux_adaln_kernel)");
     }
 
     private void DispatchLayerNormAffineDevice(IntPtr dSrc, IntPtr dDst, IntPtr dWeight, IntPtr dBias, int numTokens, int dim)
@@ -155,13 +147,13 @@ public sealed unsafe partial class WanDiT
         pArgs[4] = &localTokens;
         pArgs[5] = &localDim;
 
-        CuDriver.Check(CuDriver.LaunchKernel(
+        _gpu!.LaunchKernel(
             _fnLayerNormAffine,
             gridX, 1, 1,
             blockSize, 1, 1,
             0, IntPtr.Zero,
             (IntPtr)pArgs,
-            IntPtr.Zero), "LaunchKernel(layer_norm_affine_kernel)");
+            "LaunchKernel(layer_norm_affine_kernel)");
     }
 
     private void DispatchRmsNormBatchDevice(IntPtr dX, IntPtr dWeight, IntPtr dDst, int size, int numTokens, float eps = 1e-6f)
@@ -179,13 +171,13 @@ public sealed unsafe partial class WanDiT
         pArgs[3] = &localSize;
         pArgs[4] = &localEps;
 
-        CuDriver.Check(CuDriver.LaunchKernel(
+        _gpu!.LaunchKernel(
             _fnRmsNormBatch,
             gridX, 1, 1,
             blockSize, 1, 1,
             0, IntPtr.Zero,
             (IntPtr)pArgs,
-            IntPtr.Zero), "LaunchKernel(rms_norm_batch)");
+            "LaunchKernel(rms_norm_batch)");
     }
 
     private void DispatchResidualGatedDevice(IntPtr dTarget, IntPtr dUpdate, IntPtr dGate, int totalElements, int dim)
@@ -203,13 +195,13 @@ public sealed unsafe partial class WanDiT
         pArgs[3] = &localCount;
         pArgs[4] = &localDim;
 
-        CuDriver.Check(CuDriver.LaunchKernel(
+        _gpu!.LaunchKernel(
             _fnResidualGated,
             gridX, 1, 1,
             blockSize, 1, 1,
             0, IntPtr.Zero,
             (IntPtr)pArgs,
-            IntPtr.Zero), "LaunchKernel(flux_residual_gated)");
+            "LaunchKernel(flux_residual_gated)");
     }
 
     private void DispatchVecAddBatchDevice(IntPtr dTarget, IntPtr dSource, int count)
@@ -224,79 +216,22 @@ public sealed unsafe partial class WanDiT
         pArgs[1] = &dSource;
         pArgs[2] = &localCount;
 
-        CuDriver.Check(CuDriver.LaunchKernel(
+        _gpu!.LaunchKernel(
             _fnVecAdd,
             gridX, 1, 1,
             blockSize, 1, 1,
             0, IntPtr.Zero,
             (IntPtr)pArgs,
-            IntPtr.Zero), "LaunchKernel(vec_add_kernel)");
+            "LaunchKernel(vec_add_kernel)");
     }
 
     private void DispatchMatMulBatchDevice(
+        GgufType weightType,
         IntPtr dW, IntPtr dB,
         IntPtr dX, IntPtr dY,
         int nCols, int nRows, int batchSize, IntPtr dResidual = default)
     {
-        uint blockSize = 128;
-        uint numWarps = 4;
-        uint gridX = (uint)((nRows + (int)numWarps - 1) / (int)numWarps);
-        uint gridY = (uint)((batchSize + 15) / 16);
-
-        int localCols = nCols;
-        int localRows = nRows;
-        int localBatch = batchSize;
-
-        void** pArgs = stackalloc void*[8];
-        pArgs[0] = &dY;
-        pArgs[1] = &dX;
-        pArgs[2] = &dW;
-        pArgs[3] = &localCols;
-        pArgs[4] = &localRows;
-        pArgs[5] = &localBatch;
-        pArgs[6] = &dB;
-        pArgs[7] = &dResidual;
-
-        CuDriver.Check(CuDriver.LaunchKernel(
-            _fnGemmQ4KBatch,
-            gridX, gridY, 1,
-            blockSize, 1, 1,
-            0, IntPtr.Zero,
-            (IntPtr)pArgs,
-            IntPtr.Zero), "LaunchKernel(gemm_q4_k_batch)");
-    }
-
-    private void DispatchMatMulBatchQ6KDevice(
-        IntPtr dW, IntPtr dB,
-        IntPtr dX, IntPtr dY,
-        int nCols, int nRows, int batchSize, IntPtr dResidual = default)
-    {
-        uint blockSize = 128;
-        uint numWarps = 4;
-        uint gridX = (uint)((nRows + (int)numWarps - 1) / (int)numWarps);
-        uint gridY = (uint)((batchSize + 7) / 8);
-
-        int localCols = nCols;
-        int localRows = nRows;
-        int localBatch = batchSize;
-
-        void** pArgs = stackalloc void*[8];
-        pArgs[0] = &dY;
-        pArgs[1] = &dX;
-        pArgs[2] = &dW;
-        pArgs[3] = &localCols;
-        pArgs[4] = &localRows;
-        pArgs[5] = &localBatch;
-        pArgs[6] = &dB;
-        pArgs[7] = &dResidual;
-
-        CuDriver.Check(CuDriver.LaunchKernel(
-            _fnGemmQ6KBatch,
-            gridX, gridY, 1,
-            blockSize, 1, 1,
-            0, IntPtr.Zero,
-            (IntPtr)pArgs,
-            IntPtr.Zero), "LaunchKernel(gemm_q6_k_batch)");
+        _gpu!.LaunchMatMulBatch(weightType, dW, dB, dX, dY, nCols, nRows, batchSize, dResidual);
     }
 
     private void DispatchAttentionDevice(
@@ -322,13 +257,13 @@ public sealed unsafe partial class WanDiT
         pArgs[6] = &localTokens;
         pArgs[7] = &localScale;
 
-        CuDriver.Check(CuDriver.LaunchKernel(
+        _gpu!.LaunchKernel(
             _fnAttnBidirectionalBatch,
             gridX, gridY, 1,
             blockSize, 1, 1,
             0, IntPtr.Zero,
             (IntPtr)pArgs,
-            IntPtr.Zero), "LaunchKernel(attention_bidirectional_batch)");
+            "LaunchKernel(attention_bidirectional_batch)");
     }
 
     private void DispatchAttentionCrossDevice(
@@ -356,13 +291,13 @@ public sealed unsafe partial class WanDiT
         pArgs[7] = &localKvTokens;
         pArgs[8] = &localScale;
 
-        CuDriver.Check(CuDriver.LaunchKernel(
+        _gpu!.LaunchKernel(
             _fnAttnCrossBatch,
             gridX, gridY, 1,
             blockSize, 1, 1,
             0, IntPtr.Zero,
             (IntPtr)pArgs,
-            IntPtr.Zero), "LaunchKernel(attention_cross_batch)");
+            "LaunchKernel(attention_cross_batch)");
     }
 
     private void DispatchRoPE3DDevice(IntPtr dQk, IntPtr dCos, IntPtr dSin, int totalTokens, int nHeads, int headDim)
@@ -383,13 +318,13 @@ public sealed unsafe partial class WanDiT
         pArgs[4] = &localHeads;
         pArgs[5] = &localHeadDim;
 
-        CuDriver.Check(CuDriver.LaunchKernel(
+        _gpu!.LaunchKernel(
             _fnRoPE3D,
             gridX, gridY, 1,
             blockSize, 1, 1,
             0, IntPtr.Zero,
             (IntPtr)pArgs,
-            IntPtr.Zero), "LaunchKernel(rope_3d_in_vram)");
+            "LaunchKernel(rope_3d_in_vram)");
     }
 
     private void DispatchGeluDevice(IntPtr dX, int count)
@@ -402,13 +337,12 @@ public sealed unsafe partial class WanDiT
         pArgs[0] = &dX;
         pArgs[1] = &localCount;
 
-        CuDriver.Check(CuDriver.LaunchKernel(
+        _gpu!.LaunchKernel(
             _fnGelu,
             gridX, 1, 1,
             blockSize, 1, 1,
             0, IntPtr.Zero,
             (IntPtr)pArgs,
-            IntPtr.Zero), "LaunchKernel(flux_gelu_kernel)");
+            "LaunchKernel(flux_gelu_kernel)");
     }
-
 }

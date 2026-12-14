@@ -179,26 +179,13 @@ public sealed class TemporalLatentVaeDecoder : IDisposable
                 continue;
             }
 
-            float f = frac;
-            float f2 = f * f;
-            float f3 = f2 * f;
-
-            float w0 = 0.5f * (-f + 2.0f * f2 - f3);
-            float w1 = 0.5f * (2.0f - 5.0f * f2 + 3.0f * f3);
-            float w2 = 0.5f * (f + 4.0f * f2 - 3.0f * f3);
-            float w3 = 0.5f * (-f2 + f3);
-
             byte[] p0 = keyframes[k0];
             byte[] p1 = keyframes[k1];
             byte[] p2 = keyframes[k2];
             byte[] p3 = keyframes[k3];
 
             byte[] interp = new byte[frameBytes];
-            Parallel.For(0, frameBytes, p =>
-            {
-                float val = w0 * p0[p] + w1 * p1[p] + w2 * p2[p] + w3 * p3[p];
-                interp[p] = (byte)Math.Clamp((int)MathF.Round(val), 0, 255);
-            });
+            MediaKernels.BlendFramesCatmullRom(p0, p1, p2, p3, frac, interp);
 
             result.Add(interp);
         }

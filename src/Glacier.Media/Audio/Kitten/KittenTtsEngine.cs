@@ -3,19 +3,22 @@ namespace Glacier.Media.Audio.Kitten;
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.CompilerServices;
 using System.Security;
+using System.Threading;
+using System.Threading.Tasks;
 using Glacier.Inference.Diagnostics;
 using Glacier.Inference.Format;
+using Glacier.Media.Audio.Dsp;
 
 /// <summary>
-/// Master neural Text-to-Speech (TTS) engine based on KittenTTS / StyleTTS 2 distilled architecture.
-/// 100% pure C# .NET 10 bare-metal execution.
-/// Runs ALBERT transformer, dual-path Text Encoder, Duration/F0/N Predictor, and HiFi-GAN Generator
-/// with AVX-512/AVX2 SIMD acceleration. Zero ONNX, zero Python, zero external native DLL dependencies.
+/// Unified pure-C# .NET 10 neural Text-to-Speech (TTS) engine executing StyleTTS 2 / KittenTTS Nano / Kokoro-82M v1.0
+/// (ALBERT / PL-BERT transformer, dual-path Text Encoder, Duration/F0/N Predictor, and iSTFTNet HiFi-GAN Generator).
+/// Supports streaming sentence/clause synthesis with equal-power OLA crossfade, voice blending, F0 pitch scaling,
+/// F32/F16/BF16 weights, and WeightNorm fusion with zero external native dependencies.
 /// </summary>
-public sealed class KittenTtsEngine : IDisposable
+public sealed class KittenTtsEngine : ISpeechSynthesizer
 {
-    private readonly SafetensorsFile _modelFile;
     private readonly KittenVoiceStore _voiceStore;
     private readonly KittenConfig _config;
 
@@ -29,50 +32,67 @@ public sealed class KittenTtsEngine : IDisposable
     public int SampleRate => _config.SampleRate;
     public bool IsNeural => true;
     public string ActiveBackend => "CpuSimd";
+    public KittenConfig Config => _config;
     public IReadOnlyCollection<string> AvailableVoices => _voiceStore.AvailableVoices;
 
     public KittenTtsEngine(string modelPath, string voicesPath, string? configPath = null)
+        : this(
+            modelPath,
+            voicesPath,
+            !string.IsNullOrEmpty(configPath) && File.Exists(configPath)
+                ? KittenConfig.Load(configPath)
+                : KittenConfig.Default)
     {
+    }
+
+    public KittenTtsEngine(string modelPath, string voicesPath, KittenConfig config)
+    {
+        ArgumentNullException.ThrowIfNull(config);
         if (!File.Exists(modelPath))
             throw new FileNotFoundException($"KittenTTS model file not found: {modelPath}", modelPath);
         if (!File.Exists(voicesPath))
             throw new FileNotFoundException($"KittenTTS voices file not found: {voicesPath}", voicesPath);
 
-        _config = !string.IsNullOrEmpty(configPath) && File.Exists(configPath)
-            ? KittenConfig.Load(configPath)
-            : KittenConfig.Default;
+        _config = config;
 
+        KittenVoiceStore? voiceStore = null;
         try
         {
-            _modelFile = SafetensorsFile.Open(modelPath);
-            _voiceStore = KittenVoiceStore.Load(voicesPath);
+            // Eagerly load all model weights and immediately close the memory-mapped file handle
+            using var modelFile = SafetensorsFile.Open(modelPath);
+            voiceStore = KittenVoiceStore.Load(voicesPath, allowHalfPrecision: _config.AllowHalfPrecisionWeights);
 
-            _albert = new AlbertEncoder(_modelFile);
-            _textEncoder = new KittenTextEncoder(_modelFile);
-            _predictor = new KittenPredictor(_modelFile);
-            _decoder = new KittenDecoder(_modelFile, _config);
+            _albert = new AlbertEncoder(modelFile, _config);
+            _textEncoder = new KittenTextEncoder(modelFile, _config);
+            _predictor = new KittenPredictor(modelFile, _config);
+            _decoder = new KittenDecoder(modelFile, _config);
+            _voiceStore = voiceStore;
         }
         catch
         {
-            _voiceStore?.Dispose();
-            _modelFile?.Dispose();
+            voiceStore?.Dispose();
             throw;
         }
     }
 
     /// <summary>
-    /// Attempts to create KittenTtsEngine by searching default locations.
+    /// Attempts to create <see cref="KittenTtsEngine"/> by searching default repository and application model paths.
     /// </summary>
     public static KittenTtsEngine CreateDefault(string? baseDir = null)
     {
         baseDir ??= AppContext.BaseDirectory;
+        string cwd = Directory.GetCurrentDirectory();
         string[] searchPaths =
         {
             baseDir,
             Path.Combine(baseDir, "models", "kitten"),
             Path.Combine(baseDir, "..", "..", "..", "..", "models", "kitten"),
-            Path.Combine(Directory.GetCurrentDirectory(), "models", "kitten"),
-            Path.Combine(Directory.GetCurrentDirectory(), "..", "models", "kitten")
+            Path.Combine(baseDir, "..", "..", "..", "..", "..", "Glacier.Inference", "models", "kitten"),
+            Path.Combine(baseDir, "..", "..", "..", "..", "..", "..", "Glacier.Inference", "models", "kitten"),
+            Path.Combine(cwd, "models", "kitten"),
+            Path.Combine(cwd, "..", "models", "kitten"),
+            Path.Combine(cwd, "Glacier.Inference", "models", "kitten"),
+            Path.Combine(cwd, "..", "Glacier.Inference", "models", "kitten")
         };
 
         string? foundModel = null;
@@ -106,62 +126,134 @@ public sealed class KittenTtsEngine : IDisposable
         {
             throw new FileNotFoundException(
                 "Could not locate KittenTTS model files (kitten-nano.safetensors, kitten-voices.safetensors). " +
-                "Ensure they exist in models/kitten/.");
+                "Ensure they exist in models/kitten/ or Glacier.Inference/models/kitten/.");
         }
 
         return new KittenTtsEngine(foundModel, foundVoices, foundConfig);
     }
 
     /// <summary>
-    /// Registers a custom or scraped voice style vector [256] or matrix [400, 256].
+    /// Registers a custom voice style vector or length-bucket matrix.
     /// </summary>
     public void RegisterVoice(string voiceName, float[] styleData)
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
         _voiceStore.RegisterVoice(voiceName, styleData);
     }
 
     /// <summary>
-    /// Synthesizes high-fidelity 24kHz audio from input English text.
+    /// Synthesizes 24 kHz audio from input English text, automatically chunking long utterances below ALBERT's
+    /// 512-token limit with smooth cosine-squared overlap-add crossfade.
     /// </summary>
-    /// <param name="text">Input English text.</param>
-    /// <param name="voice">Voice name (e.g. 'bella', 'bruno', 'hugo', 'jasper', 'kiki', 'leo', 'luna', 'rosie').</param>
-    /// <param name="speed">Speaking speed multiplier (1.0 = default rate).</param>
-    /// <returns>Array of 32-bit floating-point audio samples at 24,000 Hz.</returns>
     public float[] Synthesize(string text, string voice = "bella", float speed = 1.0f)
     {
+        return Synthesize(text, new TtsSynthesisOptions { Voice = voice, Speed = speed });
+    }
+
+    /// <summary>
+    /// Synthesizes 24 kHz audio with full prosody, pitch, energy, voice-blending, and chunking controls.
+    /// </summary>
+    public float[] Synthesize(string text, TtsSynthesisOptions options)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(options);
         if (string.IsNullOrWhiteSpace(text))
             return Array.Empty<float>();
 
-        // 1. Text normalization & ensure terminal punctuation
+        int maxPhonemes = Math.Min(options.MaxChunkPhonemes, Math.Max(24, _albert.MaxPos - 4));
+        var chunks = TextChunker.SplitIntoChunks(text, maxPhonemes);
+        if (chunks.Count == 0)
+            return Array.Empty<float>();
+
+        if (chunks.Count == 1)
+            return SynthesizeSingleChunk(chunks[0], options);
+
+        var audioChunks = new List<float[]>(chunks.Count);
+        foreach (string chunk in chunks)
+        {
+            float[] part = SynthesizeSingleChunk(chunk, options);
+            if (part.Length > 0) audioChunks.Add(part);
+        }
+
+        return TextChunker.ConcatenateWithCrossfade(audioChunks, SampleRate, options.CrossfadeMs);
+    }
+
+    /// <summary>
+    /// Streams synthesized 24 kHz audio chunks sentence-by-sentence / clause-by-clause for low Time-To-First-Audio (TTFA).
+    /// </summary>
+    public async IAsyncEnumerable<ReadOnlyMemory<float>> SynthesizeStreamAsync(
+        string text,
+        TtsSynthesisOptions? options = null,
+        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (string.IsNullOrWhiteSpace(text))
+            yield break;
+
+        var opts = options ?? new TtsSynthesisOptions();
+        int maxPhonemes = Math.Min(opts.MaxChunkPhonemes, Math.Max(24, _albert.MaxPos - 4));
+        var chunks = TextChunker.SplitIntoChunks(text, maxPhonemes);
+
+        foreach (string chunk in chunks)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            float[] audio = await Task.Run(() => SynthesizeSingleChunk(chunk, opts), cancellationToken).ConfigureAwait(false);
+            if (audio.Length > 0)
+                yield return audio;
+        }
+    }
+
+    private float[] SynthesizeSingleChunk(string text, TtsSynthesisOptions options)
+    {
         string normalized = KittenTextPreprocess.Normalize(EnsurePunctuation(text));
+        if (string.IsNullOrWhiteSpace(normalized))
+            return Array.Empty<float>();
 
-        // 2. G2P conversion (English -> IPA phonemes)
         string phonemes = KittenPhonemizer.Phonemize(normalized);
-
-        // 3. Map phonemes to token IDs
         int[] tokenIds = KittenPhonemeMap.Map(phonemes);
         if (tokenIds.Length == 0)
             return Array.Empty<float>();
 
-        // 4. Retrieve voice style vector [256] using text length (matching reference implementation)
-        var style = _voiceStore.GetStyle(voice, normalized.Length);
+        // Index voice style by phoneme length (matching StyleTTS2 / Kokoro-82M) or blended style vector
+        int styleBucket = _config.IndexVoiceByPhonemeLength
+            ? Math.Max(0, tokenIds.Length - 2)
+            : normalized.Length;
 
-        // 5. ALBERT Transformer forward pass -> [seqLen, 128]
+        float[]? blendedStyle = options.VoiceBlend is { Count: > 0 }
+            ? _voiceStore.BlendVoices(options.VoiceBlend, styleBucket)
+            : null;
+        ReadOnlySpan<float> style = blendedStyle != null
+            ? blendedStyle
+            : _voiceStore.GetStyle(options.Voice, styleBucket);
+
+        // 1. ALBERT Transformer forward pass -> [seqLen, OutputDim]
         float[] bertOut = _albert.Forward(tokenIds);
 
-        // 6. Text Encoder forward pass -> (lstmFeatures [seqLen, 256], cnnFeatures [128, seqLen])
+        // 2. Text Encoder forward pass -> (lstmFeatures [seqLen, HiddenDim+StyleHalf], cnnFeatures [HiddenDim, seqLen])
         var (lstmFeatures, cnnFeatures) = _textEncoder.Forward(bertOut, tokenIds, style);
 
-        // 7. Predictor forward pass -> (durations, sharedLstmOut, f0, nAmp) with calibrated speed prior
-        float effectiveSpeed = speed * _config.GetSpeedPrior(voice);
-        var (durations, sharedLstmOut, f0, nAmp) = _predictor.Forward(lstmFeatures, style, effectiveSpeed);
+        // 3. Predictor forward pass -> (durations, sharedLstmOut, f0, nAmp)
+        float effectiveSpeed = options.Speed * _config.GetSpeedPrior(options.Voice);
+        var (durations, _, f0, nAmp) = _predictor.Forward(lstmFeatures, style, effectiveSpeed);
 
-        // 8. Duration expansion for CNN features: [128, seqLen] -> [128, totalFrames]
+        // Optional pitch modulation (F0 scale)
+        if (MathF.Abs(options.PitchScale - 1.0f) > 1e-4f)
+        {
+            float pScale = Math.Clamp(options.PitchScale, 0.5f, 2.0f);
+            for (int i = 0; i < f0.Length; i++)
+            {
+                if (f0[i] > 10.0f) f0[i] *= pScale;
+            }
+        }
+
+        // 4. Duration expansion for CNN features: [HiddenDim, seqLen] -> [HiddenDim, totalFrames]
+        int hiddenDim = _textEncoder.HiddenDim;
         int totalFrames = 0;
         foreach (int d in durations) totalFrames += d;
         if (totalFrames == 0) totalFrames = 1;
 
-        float[] expandedCnn = new float[128 * totalFrames];
+        using var expandedCnnBuf = AudioScratchPool.Rent(hiddenDim * totalFrames);
+        Span<float> expandedCnn = expandedCnnBuf.Span;
         int frameIdx = 0;
         for (int s = 0; s < tokenIds.Length; s++)
         {
@@ -169,15 +261,13 @@ public sealed class KittenTtsEngine : IDisposable
             for (int r = 0; r < d; r++)
             {
                 int outT = frameIdx++;
-                for (int c = 0; c < 128; c++)
-                {
+                for (int c = 0; c < hiddenDim; c++)
                     expandedCnn[c * totalFrames + outT] = cnnFeatures[c * tokenIds.Length + s];
-                }
             }
         }
 
-        // 9. Decoder forward pass -> 24kHz audio waveform (expandedCnn feeds both encode and asr_res)
-        return _decoder.Forward(expandedCnn, expandedCnn, f0, nAmp, style);
+        // 5. Decoder + iSTFTNet Generator forward pass -> 24 kHz audio waveform
+        return _decoder.Forward(expandedCnn, expandedCnn, f0, nAmp, style, options.EnergyScale);
     }
 
     /// <summary>
@@ -185,6 +275,7 @@ public sealed class KittenTtsEngine : IDisposable
     /// </summary>
     public void SynthesizeToFile(string text, string outputPath, string voice = "bella", float speed = 1.0f)
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
         var samples = Synthesize(text, voice, speed);
         var dir = Path.GetDirectoryName(outputPath);
         if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
@@ -194,42 +285,13 @@ public sealed class KittenTtsEngine : IDisposable
     }
 
     /// <summary>
-    /// Synthesizes text and returns WAV-formatted file bytes.
+    /// Synthesizes text and returns 16-bit PCM WAV file bytes via <see cref="WavWriter.ToPcm16Bytes"/>.
     /// </summary>
     public byte[] SynthesizeToWavBytes(string text, string voice = "bella", float speed = 1.0f)
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
         var samples = Synthesize(text, voice, speed);
-        using var ms = new MemoryStream();
-        using (var writer = new BinaryWriter(ms, System.Text.Encoding.UTF8, leaveOpen: true))
-        {
-            int bytesPerSample = 2;
-            int dataChunkSize = samples.Length * bytesPerSample;
-            int fileSize = 36 + dataChunkSize;
-
-            writer.Write(System.Text.Encoding.ASCII.GetBytes("RIFF"));
-            writer.Write(fileSize);
-            writer.Write(System.Text.Encoding.ASCII.GetBytes("WAVE"));
-
-            writer.Write(System.Text.Encoding.ASCII.GetBytes("fmt "));
-            writer.Write(16);
-            writer.Write((short)1);
-            writer.Write((short)1); // mono
-            writer.Write(SampleRate);
-            writer.Write(SampleRate * bytesPerSample);
-            writer.Write((short)bytesPerSample);
-            writer.Write((short)16);
-
-            writer.Write(System.Text.Encoding.ASCII.GetBytes("data"));
-            writer.Write(dataChunkSize);
-
-            for (int i = 0; i < samples.Length; i++)
-            {
-                float s = Math.Clamp(samples[i], -1.0f, 1.0f);
-                short pcm = (short)Math.Round(s * 32767.0f);
-                writer.Write(pcm);
-            }
-        }
-        return ms.ToArray();
+        return WavWriter.ToPcm16Bytes(samples, SampleRate, channels: 1);
     }
 
     private static string EnsurePunctuation(string text)
@@ -238,9 +300,7 @@ public sealed class KittenTtsEngine : IDisposable
         if (trimmed.Length == 0) return trimmed;
         char last = trimmed[^1];
         if (last != '.' && last != '!' && last != '?' && last != ',' && last != ';' && last != ':')
-        {
             return trimmed + ".";
-        }
         return trimmed;
     }
 
@@ -249,7 +309,6 @@ public sealed class KittenTtsEngine : IDisposable
         if (!_disposed)
         {
             _voiceStore.Dispose();
-            _modelFile.Dispose();
             _disposed = true;
         }
     }

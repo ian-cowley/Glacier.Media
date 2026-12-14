@@ -43,8 +43,12 @@ public static class KittenPhonemizer
         [
             Path.Combine(AppContext.BaseDirectory, "models", "kitten", "cmudict.bin.gz"),
             Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "models", "kitten", "cmudict.bin.gz"),
+            Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "Glacier.Inference", "models", "kitten", "cmudict.bin.gz"),
+            Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "..", "Glacier.Inference", "models", "kitten", "cmudict.bin.gz"),
             Path.GetFullPath("models/kitten/cmudict.bin.gz"),
-            Path.GetFullPath("../models/kitten/cmudict.bin.gz")
+            Path.GetFullPath("../models/kitten/cmudict.bin.gz"),
+            Path.GetFullPath("Glacier.Inference/models/kitten/cmudict.bin.gz"),
+            Path.GetFullPath("../Glacier.Inference/models/kitten/cmudict.bin.gz")
         ];
 
         string? foundPath = null;

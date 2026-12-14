@@ -3,16 +3,20 @@ namespace Glacier.Media.Audio.Kitten;
 using System;
 using System.Collections.Generic;
 using Glacier.Inference.Format;
+using Glacier.Media.Audio.Dsp;
 
 /// <summary>
-/// StyleTTS 2 / KittenTTS Decoder and HiFi-GAN Generator module.
-/// Converts acoustic features, pitch (F0), noise energy (N), and voice style into 24kHz CD-quality audio PCM waveform.
-/// 100% pure C# .NET 10 bare-metal execution.
+/// Unified StyleTTS 2 / KittenTTS / Kokoro-82M Decoder and iSTFTNet HiFi-GAN Generator module.
+/// Converts acoustic features, pitch (F0), noise energy (N), and voice style into 24 kHz PCM waveform
+/// with shape-driven topology, zero-LOH pooled scratch buffers, and AVX-512/AVX2 vectorized Snake activation.
 /// </summary>
 public sealed class KittenDecoder
 {
-    private readonly float[] _asrResWeight; // [64, 128, 1]
-    private readonly float[] _asrResBias;   // [64]
+    private readonly float[] _asrResWeight; // [AsrResCh, AsrInCh, 1]
+    private readonly float[] _asrResBias;   // [AsrResCh]
+    private readonly int _asrInCh;
+    private readonly int _asrResCh;
+    private readonly int _styleHalf;
 
     private readonly float[] _f0ConvWeight; // [1, 1, 3]
     private readonly float[] _f0ConvBias;   // [1]
@@ -24,432 +28,540 @@ public sealed class KittenDecoder
     private readonly DecodeBlock[] _decodeBlocks;
     private readonly Generator _generator;
 
-    private const int StyleHalf = 128;
-
     public KittenDecoder(SafetensorsFile file, KittenConfig config)
     {
-        _asrResWeight = LoadArray(file, "decoder.asr_res.0.weight");
-        _asrResBias = LoadArray(file, "decoder.asr_res.0.bias");
+        bool allowHalf = config.AllowHalfPrecisionWeights;
 
-        _f0ConvWeight = LoadArray(file, "decoder.F0_conv.weight");
-        _f0ConvBias = LoadArray(file, "decoder.F0_conv.bias");
+        _asrResWeight = KittenSafetensorsLoader.LoadWeightOrFusedWeightNorm(file, "decoder.asr_res.0", allowHalf);
+        _asrResBias = KittenSafetensorsLoader.LoadFloatArray(file, "decoder.asr_res.0.bias", allowHalfPrecision: allowHalf);
+        var asrShape = KittenSafetensorsLoader.GetWeightShape(file, "decoder.asr_res.0");
+        _asrResCh = checked((int)asrShape[0]);
+        _asrInCh = checked((int)asrShape[1]);
 
-        _nConvWeight = LoadArray(file, "decoder.N_conv.weight");
-        _nConvBias = LoadArray(file, "decoder.N_conv.bias");
+        _f0ConvWeight = KittenSafetensorsLoader.LoadWeightOrFusedWeightNorm(file, "decoder.F0_conv", allowHalf);
+        _f0ConvBias = KittenSafetensorsLoader.LoadFloatArray(file, "decoder.F0_conv.bias", allowHalfPrecision: allowHalf);
 
-        _encode = new EncodeBlock(file, "decoder.encode");
+        _nConvWeight = KittenSafetensorsLoader.LoadWeightOrFusedWeightNorm(file, "decoder.N_conv", allowHalf);
+        _nConvBias = KittenSafetensorsLoader.LoadFloatArray(file, "decoder.N_conv.bias", allowHalfPrecision: allowHalf);
 
-        _decodeBlocks = new DecodeBlock[4];
-        for (int i = 0; i < 4; i++)
+        var encNormShape = KittenSafetensorsLoader.GetWeightShape(file, "decoder.encode.norm1.fc");
+        _styleHalf = checked((int)encNormShape[1]);
+
+        _encode = new EncodeBlock(file, "decoder.encode", _styleHalf, allowHalf);
+
+        var decList = new List<DecodeBlock>();
+        for (int i = 0; i < 16; i++)
         {
-            _decodeBlocks[i] = new DecodeBlock(file, $"decoder.decode.{i}", isUpsample: i == 3);
+            string prefix = $"decoder.decode.{i}";
+            if (!file.ContainsTensor($"{prefix}.conv1.weight") && !file.ContainsTensor($"{prefix}.conv1.weight_v"))
+                break;
+            bool isUpsample = file.ContainsTensor($"{prefix}.pool.weight") || file.ContainsTensor($"{prefix}.pool.weight_v");
+            decList.Add(new DecodeBlock(file, prefix, _styleHalf, isUpsample, allowHalf));
         }
 
-        _generator = new Generator(file, config);
+        if (decList.Count == 0)
+            throw new KeyNotFoundException("No 'decoder.decode.0' blocks found in Safetensors file.");
+        _decodeBlocks = decList.ToArray();
+
+        _generator = new Generator(file, config, _styleHalf, allowHalf);
     }
 
-    private static float[] LoadArray(SafetensorsFile file, string tensorName)
-        => KittenSafetensorsLoader.LoadFloat32Array(file, tensorName);
-
     /// <summary>
-    /// Executes Decoder and Generator pipeline.
-    /// Returns 24kHz audio samples [numSamples].
+    /// Executes Decoder and iSTFTNet Generator pipeline, returning 24 kHz float audio samples.
     /// </summary>
     public float[] Forward(
-        ReadOnlySpan<float> sharedLstmOut, // [128, T]
-        ReadOnlySpan<float> asrFeatures,    // [128, T]
-        ReadOnlySpan<float> f0,             // [1, 2T]
-        ReadOnlySpan<float> nAmp,           // [1, 2T]
-        ReadOnlySpan<float> style)          // [256]
+        ReadOnlySpan<float> sharedLstmOut, // [AsrInCh, T]
+        ReadOnlySpan<float> asrFeatures,   // [AsrInCh, T]
+        ReadOnlySpan<float> f0,            // [1, 2T]
+        ReadOnlySpan<float> nAmp,          // [1, 2T]
+        ReadOnlySpan<float> style,         // [2 * StyleHalf]
+        float energyScale = 1.0f)
     {
-        // Decoder uses first half of style: style[0..127]
-        var styleHalf = style.Slice(0, StyleHalf);
-
-        int t2 = f0.Length; // 2T
+        var styleHalf = style.Slice(0, _styleHalf);
+        int t2 = f0.Length;
         int t = t2 / 2;
         if (t == 0) return Array.Empty<float>();
 
-        // 1. Project ASR features: [128, T] -> [64, T]
-        float[] asr = new float[64 * t];
-        KittenTensorOps.Conv1D(asrFeatures, _asrResWeight, _asrResBias, asr, 128, 64, t, 1, padding: 0);
+        using var asrBuf = AudioScratchPool.Rent(_asrResCh * t);
+        KittenTensorOps.Conv1D(asrFeatures, _asrResWeight, _asrResBias, asrBuf.Span, _asrInCh, _asrResCh, t, 1, padding: 0);
 
-        // 2. Downsample F0 and N from 2T -> T (stride=2, padding=1, kernel=3)
-        float[] f0Down = new float[1 * t];
-        KittenTensorOps.Conv1D(f0, _f0ConvWeight, _f0ConvBias, f0Down, 1, 1, t2, 3, padding: 1, stride: 2);
+        using var f0DownBuf = AudioScratchPool.Rent(t);
+        KittenTensorOps.Conv1D(f0, _f0ConvWeight, _f0ConvBias, f0DownBuf.Span, 1, 1, t2, 3, padding: 1, stride: 2);
 
-        float[] nDown = new float[1 * t];
-        KittenTensorOps.Conv1D(nAmp, _nConvWeight, _nConvBias, nDown, 1, 1, t2, 3, padding: 1, stride: 2);
+        using var nDownBuf = AudioScratchPool.Rent(t);
+        KittenTensorOps.Conv1D(nAmp, _nConvWeight, _nConvBias, nDownBuf.Span, 1, 1, t2, 3, padding: 1, stride: 2);
 
-        // Align time dimension if downsample yielded slightly different length
-        int tAligned = Math.Min(t, Math.Min(f0Down.Length, nDown.Length));
+        int tAligned = Math.Min(t, Math.Min(f0DownBuf.Length, nDownBuf.Length));
+        int encInCh = _asrInCh + 2;
 
-        // 3. EncodeBlock: input = concat[shared_lstm(128), f0_down(1), n_down(1)] = 130ch
-        float[] encIn = new float[130 * tAligned];
+        using var encInBuf = AudioScratchPool.Rent(encInCh * tAligned);
+        Span<float> encIn = encInBuf.Span;
+        Span<float> f0Down = f0DownBuf.Span;
+        Span<float> nDown = nDownBuf.Span;
         for (int i = 0; i < tAligned; i++)
         {
-            // shared_lstm (128)
-            for (int c = 0; c < 128; c++) encIn[c * tAligned + i] = sharedLstmOut[c * t + i];
-            // f0_down (1)
-            encIn[128 * tAligned + i] = f0Down[i];
-            // n_down (1)
-            encIn[129 * tAligned + i] = nDown[i];
+            for (int c = 0; c < _asrInCh; c++) encIn[c * tAligned + i] = sharedLstmOut[c * t + i];
+            encIn[_asrInCh * tAligned + i] = f0Down[i];
+            encIn[(_asrInCh + 1) * tAligned + i] = nDown[i];
         }
 
-        float[] h = _encode.Forward(encIn, styleHalf, tAligned); // [256, tAligned]
+        // EncodeBlock output pooled
+        int curCh = _encode.OutChannels;
+        int curT = tAligned;
+        using var hInitBuf = AudioScratchPool.Rent(curCh * curT);
+        _encode.Forward(encIn, styleHalf, hInitBuf.Span, curT);
 
-        // 4. Four DecodeBlocks
-        for (int b = 0; b < 4; b++)
+        // Ping-pong decode buffers across decode blocks (last block upsamples curT -> 2 * curT)
+        int maxDecodeCh = curCh;
+        int maxDecodeT = curT;
+        for (int b = 0; b < _decodeBlocks.Length; b++)
         {
-            int curT = h.Length / 256;
-            // Assemble decIn: concat[h(256), asr(64), f0_down(1), n_down(1)] = 322ch
-            float[] decIn = new float[322 * curT];
+            if (_decodeBlocks[b].OutChannels > maxDecodeCh) maxDecodeCh = _decodeBlocks[b].OutChannels;
+            if (_decodeBlocks[b].IsUpsample) maxDecodeT *= 2;
+        }
+
+        using var hBufA = AudioScratchPool.Rent(maxDecodeCh * maxDecodeT);
+        using var hBufB = AudioScratchPool.Rent(maxDecodeCh * maxDecodeT);
+        hInitBuf.ReadOnlySpan.CopyTo(hBufA.Span.Slice(0, curCh * curT));
+
+        bool useA = true;
+        Span<float> asrSpan = asrBuf.Span;
+
+        for (int b = 0; b < _decodeBlocks.Length; b++)
+        {
+            var blk = _decodeBlocks[b];
+            ReadOnlySpan<float> hCur = (useA ? hBufA.ReadOnlySpan : hBufB.ReadOnlySpan).Slice(0, curCh * curT);
+
+            int decInCh = curCh + _asrResCh + 2;
+            using var decInBuf = AudioScratchPool.Rent(decInCh * curT);
+            Span<float> decIn = decInBuf.Span;
             for (int i = 0; i < curT; i++)
             {
                 int asrIdx = Math.Min(i, tAligned - 1);
-                // h (256)
-                for (int c = 0; c < 256; c++) decIn[c * curT + i] = h[c * curT + i];
-                // asr (64)
-                for (int c = 0; c < 64; c++) decIn[(256 + c) * curT + i] = asr[c * tAligned + asrIdx];
-                // f0 (1)
-                decIn[320 * curT + i] = f0Down[asrIdx];
-                // n (1)
-                decIn[321 * curT + i] = nDown[asrIdx];
+                for (int c = 0; c < curCh; c++) decIn[c * curT + i] = hCur[c * curT + i];
+                for (int c = 0; c < _asrResCh; c++) decIn[(curCh + c) * curT + i] = asrSpan[c * tAligned + asrIdx];
+                decIn[(curCh + _asrResCh) * curT + i] = f0Down[asrIdx];
+                decIn[(curCh + _asrResCh + 1) * curT + i] = nDown[asrIdx];
             }
 
-            h = _decodeBlocks[b].Forward(decIn, styleHalf, curT);
+            int nextT = blk.IsUpsample ? curT * 2 : curT;
+            int nextCh = blk.OutChannels;
+            Span<float> hNext = (useA ? hBufB.Span : hBufA.Span).Slice(0, nextCh * nextT);
+            blk.Forward(decIn, styleHalf, hNext, curT);
+
+            curCh = nextCh;
+            curT = nextT;
+            useA = !useA;
         }
-        // After block 3 (upsampling block): h is [256, 2 * tAligned]
 
-        int finalAcousticT = h.Length / 256;
+        ReadOnlySpan<float> hFinal = (useA ? hBufA.ReadOnlySpan : hBufB.ReadOnlySpan).Slice(0, curCh * curT);
+        using var f0GenBuf = AudioScratchPool.Rent(curT);
+        KittenPredictor.NearestUpsample1D(f0, f0GenBuf.Span, 1, t2, curT);
 
-        // F0 upsampled to match final acoustic length
-        float[] f0Gen = new float[finalAcousticT];
-        KittenPredictor.NearestUpsample1D(f0, f0Gen, 1, t2, finalAcousticT);
-
-        // 5. Generator -> 24kHz audio waveform
-        return _generator.Forward(h, f0Gen, styleHalf, finalAcousticT);
+        return _generator.Forward(hFinal, f0GenBuf.ReadOnlySpan, styleHalf, curT, energyScale);
     }
 
     private sealed class EncodeBlock
     {
-        private readonly float[] _conv1x1W; // [256, 130, 1]
-        private readonly KittenPredictor.AdaInLayer _norm1;
-        private readonly float[] _conv1W;   // [256, 130, 3]
-        private readonly float[] _conv1B;   // [256]
-        private readonly KittenPredictor.AdaInLayer _norm2;
-        private readonly float[] _conv2W;   // [256, 256, 3]
-        private readonly float[] _conv2B;   // [256]
+        public int InChannels { get; }
+        public int OutChannels { get; }
 
-        public EncodeBlock(SafetensorsFile file, string prefix)
+        private readonly float[] _conv1x1W;
+        private readonly KittenPredictor.AdaInLayer _norm1;
+        private readonly float[] _conv1W;
+        private readonly float[] _conv1B;
+        private readonly KittenPredictor.AdaInLayer _norm2;
+        private readonly float[] _conv2W;
+        private readonly float[] _conv2B;
+
+        public EncodeBlock(SafetensorsFile file, string prefix, int styleHalf, bool allowHalf)
         {
-            _conv1x1W = LoadArray(file, $"{prefix}.conv1x1.weight");
-            _norm1 = new KittenPredictor.AdaInLayer(file, $"{prefix}.norm1", styleDim: 128, channels: 130);
-            _conv1W = LoadArray(file, $"{prefix}.conv1.weight");
-            _conv1B = LoadArray(file, $"{prefix}.conv1.bias");
-            _norm2 = new KittenPredictor.AdaInLayer(file, $"{prefix}.norm2", styleDim: 128, channels: 256);
-            _conv2W = LoadArray(file, $"{prefix}.conv2.weight");
-            _conv2B = LoadArray(file, $"{prefix}.conv2.bias");
+            var c1Shape = KittenSafetensorsLoader.GetWeightShape(file, $"{prefix}.conv1");
+            OutChannels = checked((int)c1Shape[0]);
+            InChannels = checked((int)c1Shape[1]);
+
+            _conv1x1W = KittenSafetensorsLoader.LoadWeightOrFusedWeightNorm(file, $"{prefix}.conv1x1", allowHalf);
+            _norm1 = new KittenPredictor.AdaInLayer(file, $"{prefix}.norm1", styleHalf, InChannels, allowHalf);
+            _conv1W = KittenSafetensorsLoader.LoadWeightOrFusedWeightNorm(file, $"{prefix}.conv1", allowHalf);
+            _conv1B = KittenSafetensorsLoader.LoadFloatArray(file, $"{prefix}.conv1.bias", allowHalfPrecision: allowHalf);
+            _norm2 = new KittenPredictor.AdaInLayer(file, $"{prefix}.norm2", styleHalf, OutChannels, allowHalf);
+            _conv2W = KittenSafetensorsLoader.LoadWeightOrFusedWeightNorm(file, $"{prefix}.conv2", allowHalf);
+            _conv2B = KittenSafetensorsLoader.LoadFloatArray(file, $"{prefix}.conv2.bias", allowHalfPrecision: allowHalf);
         }
 
-        public float[] Forward(ReadOnlySpan<float> input, ReadOnlySpan<float> styleHalf, int t)
+        public void Forward(ReadOnlySpan<float> input, ReadOnlySpan<float> styleHalf, Span<float> output, int t)
         {
             float invSqrt2 = 1.0f / MathF.Sqrt(2.0f);
 
-            // Skip: conv1x1(130 -> 256, k=1, no bias)
-            float[] skip = new float[256 * t];
-            KittenTensorOps.Conv1D(input, _conv1x1W, ReadOnlySpan<float>.Empty, skip, 130, 256, t, 1, padding: 0);
+            using var skipBuf = AudioScratchPool.Rent(OutChannels * t);
+            using var n1Buf = AudioScratchPool.Rent(InChannels * t);
+            using var c1Buf = AudioScratchPool.Rent(OutChannels * t);
+            using var n2Buf = AudioScratchPool.Rent(OutChannels * t);
 
-            // Main path
-            float[] n1 = new float[130 * t];
-            _norm1.Forward(input, styleHalf, n1, 130, t);
-            KittenTensorOps.LeakyRelu(n1, 0.2f);
+            KittenTensorOps.Conv1D(input, _conv1x1W, ReadOnlySpan<float>.Empty, skipBuf.Span, InChannels, OutChannels, t, 1, padding: 0);
 
-            float[] c1 = new float[256 * t];
-            KittenTensorOps.Conv1D(n1, _conv1W, _conv1B, c1, 130, 256, t, 3, padding: 1);
+            _norm1.Forward(input, styleHalf, n1Buf.Span, InChannels, t);
+            KittenTensorOps.LeakyRelu(n1Buf.Span, 0.2f);
+            KittenTensorOps.Conv1D(n1Buf.ReadOnlySpan, _conv1W, _conv1B, c1Buf.Span, InChannels, OutChannels, t, 3, padding: 1);
 
-            float[] n2 = new float[256 * t];
-            _norm2.Forward(c1, styleHalf, n2, 256, t);
-            KittenTensorOps.LeakyRelu(n2, 0.2f);
+            _norm2.Forward(c1Buf.ReadOnlySpan, styleHalf, n2Buf.Span, OutChannels, t);
+            KittenTensorOps.LeakyRelu(n2Buf.Span, 0.2f);
+            KittenTensorOps.Conv1D(n2Buf.ReadOnlySpan, _conv2W, _conv2B, c1Buf.Span, OutChannels, OutChannels, t, 3, padding: 1);
 
-            float[] c2 = new float[256 * t];
-            KittenTensorOps.Conv1D(n2, _conv2W, _conv2B, c2, 256, 256, t, 3, padding: 1);
-
-            float[] output = new float[256 * t];
-            for (int i = 0; i < output.Length; i++)
-            {
-                output[i] = (skip[i] + c2[i]) * invSqrt2;
-            }
-            return output;
+            SimdAudioMath.AddScaled(skipBuf.ReadOnlySpan, c1Buf.ReadOnlySpan, output, invSqrt2);
         }
     }
 
     private sealed class DecodeBlock
     {
-        private readonly float[] _conv1x1W; // [256, 322, 1]
+        public int InChannels { get; }
+        public int OutChannels { get; }
+        public bool IsUpsample { get; }
+
+        private readonly float[] _conv1x1W;
         private readonly KittenPredictor.AdaInLayer _norm1;
-        private readonly float[] _conv1W;   // [256, 322, 3]
-        private readonly float[] _conv1B;   // [256]
+        private readonly float[] _conv1W;
+        private readonly float[] _conv1B;
         private readonly KittenPredictor.AdaInLayer _norm2;
-        private readonly float[] _conv2W;   // [256, 256, 3]
-        private readonly float[] _conv2B;   // [256]
+        private readonly float[] _conv2W;
+        private readonly float[] _conv2B;
+        private readonly float[]? _poolW;
+        private readonly float[]? _poolB;
 
-        private readonly bool _isUpsample;
-        private readonly float[]? _poolW;    // [322, 1, 3]
-        private readonly float[]? _poolB;    // [322]
-
-        public DecodeBlock(SafetensorsFile file, string prefix, bool isUpsample)
+        public DecodeBlock(SafetensorsFile file, string prefix, int styleHalf, bool isUpsample, bool allowHalf)
         {
-            _isUpsample = isUpsample;
-            _conv1x1W = LoadArray(file, $"{prefix}.conv1x1.weight");
-            _norm1 = new KittenPredictor.AdaInLayer(file, $"{prefix}.norm1", styleDim: 128, channels: 322);
-            _conv1W = LoadArray(file, $"{prefix}.conv1.weight");
-            _conv1B = LoadArray(file, $"{prefix}.conv1.bias");
-            _norm2 = new KittenPredictor.AdaInLayer(file, $"{prefix}.norm2", styleDim: 128, channels: 256);
-            _conv2W = LoadArray(file, $"{prefix}.conv2.weight");
-            _conv2B = LoadArray(file, $"{prefix}.conv2.bias");
+            IsUpsample = isUpsample;
+            var c1Shape = KittenSafetensorsLoader.GetWeightShape(file, $"{prefix}.conv1");
+            OutChannels = checked((int)c1Shape[0]);
+            InChannels = checked((int)c1Shape[1]);
+
+            _conv1x1W = KittenSafetensorsLoader.LoadWeightOrFusedWeightNorm(file, $"{prefix}.conv1x1", allowHalf);
+            _norm1 = new KittenPredictor.AdaInLayer(file, $"{prefix}.norm1", styleHalf, InChannels, allowHalf);
+            _conv1W = KittenSafetensorsLoader.LoadWeightOrFusedWeightNorm(file, $"{prefix}.conv1", allowHalf);
+            _conv1B = KittenSafetensorsLoader.LoadFloatArray(file, $"{prefix}.conv1.bias", allowHalfPrecision: allowHalf);
+            _norm2 = new KittenPredictor.AdaInLayer(file, $"{prefix}.norm2", styleHalf, OutChannels, allowHalf);
+            _conv2W = KittenSafetensorsLoader.LoadWeightOrFusedWeightNorm(file, $"{prefix}.conv2", allowHalf);
+            _conv2B = KittenSafetensorsLoader.LoadFloatArray(file, $"{prefix}.conv2.bias", allowHalfPrecision: allowHalf);
 
             if (isUpsample)
             {
-                _poolW = LoadArray(file, $"{prefix}.pool.weight");
-                _poolB = LoadArray(file, $"{prefix}.pool.bias");
+                _poolW = KittenSafetensorsLoader.LoadWeightOrFusedWeightNorm(file, $"{prefix}.pool", allowHalf);
+                _poolB = KittenSafetensorsLoader.LoadFloatArray(file, $"{prefix}.pool.bias", allowHalfPrecision: allowHalf);
             }
         }
 
-        public float[] Forward(ReadOnlySpan<float> input, ReadOnlySpan<float> styleHalf, int t)
+        public void Forward(ReadOnlySpan<float> input, ReadOnlySpan<float> styleHalf, Span<float> output, int t)
         {
             float invSqrt2 = 1.0f / MathF.Sqrt(2.0f);
 
-            if (_isUpsample)
+            if (IsUpsample)
             {
                 int t2 = t * 2;
-                // Skip path: nearest upsample T -> 2T, then conv1x1
-                float[] xUp = new float[322 * t2];
-                KittenPredictor.NearestUpsample1D(input, xUp, 322, t, t2);
+                using var xUpBuf = AudioScratchPool.Rent(InChannels * t2);
+                using var skipBuf = AudioScratchPool.Rent(OutChannels * t2);
+                using var n1Buf = AudioScratchPool.Rent(InChannels * t);
+                using var c1Buf = AudioScratchPool.Rent(OutChannels * t2);
+                using var n2Buf = AudioScratchPool.Rent(OutChannels * t2);
 
-                float[] skip = new float[256 * t2];
-                KittenTensorOps.Conv1D(xUp, _conv1x1W, ReadOnlySpan<float>.Empty, skip, 322, 256, t2, 1, padding: 0);
+                KittenPredictor.NearestUpsample1D(input, xUpBuf.Span, InChannels, t, t2);
+                KittenTensorOps.Conv1D(xUpBuf.ReadOnlySpan, _conv1x1W, ReadOnlySpan<float>.Empty, skipBuf.Span, InChannels, OutChannels, t2, 1, padding: 0);
 
-                // Main path: norm1 on T -> leaky_relu -> pool upsample to 2T -> conv1 -> norm2 -> leaky_relu -> conv2
-                float[] n1 = new float[322 * t];
-                _norm1.Forward(input, styleHalf, n1, 322, t);
-                KittenTensorOps.LeakyRelu(n1, 0.2f);
+                _norm1.Forward(input, styleHalf, n1Buf.Span, InChannels, t);
+                KittenTensorOps.LeakyRelu(n1Buf.Span, 0.2f);
+                KittenPredictor.DepthwiseConvTranspose1D(n1Buf.ReadOnlySpan, _poolW!, _poolB!, xUpBuf.Span, InChannels, t, stride: 2, padding: 1, outputPadding: 1, kernelSize: 3);
 
-                float[] poolOut = new float[322 * t2];
-                KittenPredictor.DepthwiseConvTranspose1D(n1, _poolW!, _poolB!, poolOut, 322, t, stride: 2, padding: 1, outputPadding: 1, kernelSize: 3);
+                KittenTensorOps.Conv1D(xUpBuf.ReadOnlySpan, _conv1W, _conv1B, c1Buf.Span, InChannels, OutChannels, t2, 3, padding: 1);
+                _norm2.Forward(c1Buf.ReadOnlySpan, styleHalf, n2Buf.Span, OutChannels, t2);
+                KittenTensorOps.LeakyRelu(n2Buf.Span, 0.2f);
+                KittenTensorOps.Conv1D(n2Buf.ReadOnlySpan, _conv2W, _conv2B, c1Buf.Span, OutChannels, OutChannels, t2, 3, padding: 1);
 
-                float[] c1 = new float[256 * t2];
-                KittenTensorOps.Conv1D(poolOut, _conv1W, _conv1B, c1, 322, 256, t2, 3, padding: 1);
-
-                float[] n2 = new float[256 * t2];
-                _norm2.Forward(c1, styleHalf, n2, 256, t2);
-                KittenTensorOps.LeakyRelu(n2, 0.2f);
-
-                float[] c2 = new float[256 * t2];
-                KittenTensorOps.Conv1D(n2, _conv2W, _conv2B, c2, 256, 256, t2, 3, padding: 1);
-
-                float[] output = new float[256 * t2];
-                for (int i = 0; i < output.Length; i++)
-                {
-                    output[i] = (skip[i] + c2[i]) * invSqrt2;
-                }
-                return output;
+                SimdAudioMath.AddScaled(skipBuf.ReadOnlySpan, c1Buf.ReadOnlySpan, output, invSqrt2);
             }
             else
             {
-                // Standard decode block
-                float[] skip = new float[256 * t];
-                KittenTensorOps.Conv1D(input, _conv1x1W, ReadOnlySpan<float>.Empty, skip, 322, 256, t, 1, padding: 0);
+                using var skipBuf = AudioScratchPool.Rent(OutChannels * t);
+                using var n1Buf = AudioScratchPool.Rent(InChannels * t);
+                using var c1Buf = AudioScratchPool.Rent(OutChannels * t);
+                using var n2Buf = AudioScratchPool.Rent(OutChannels * t);
 
-                float[] n1 = new float[322 * t];
-                _norm1.Forward(input, styleHalf, n1, 322, t);
-                KittenTensorOps.LeakyRelu(n1, 0.2f);
+                KittenTensorOps.Conv1D(input, _conv1x1W, ReadOnlySpan<float>.Empty, skipBuf.Span, InChannels, OutChannels, t, 1, padding: 0);
+                _norm1.Forward(input, styleHalf, n1Buf.Span, InChannels, t);
+                KittenTensorOps.LeakyRelu(n1Buf.Span, 0.2f);
+                KittenTensorOps.Conv1D(n1Buf.ReadOnlySpan, _conv1W, _conv1B, c1Buf.Span, InChannels, OutChannels, t, 3, padding: 1);
+                _norm2.Forward(c1Buf.ReadOnlySpan, styleHalf, n2Buf.Span, OutChannels, t);
+                KittenTensorOps.LeakyRelu(n2Buf.Span, 0.2f);
+                KittenTensorOps.Conv1D(n2Buf.ReadOnlySpan, _conv2W, _conv2B, c1Buf.Span, OutChannels, OutChannels, t, 3, padding: 1);
 
-                float[] c1 = new float[256 * t];
-                KittenTensorOps.Conv1D(n1, _conv1W, _conv1B, c1, 322, 256, t, 3, padding: 1);
-
-                float[] n2 = new float[256 * t];
-                _norm2.Forward(c1, styleHalf, n2, 256, t);
-                KittenTensorOps.LeakyRelu(n2, 0.2f);
-
-                float[] c2 = new float[256 * t];
-                KittenTensorOps.Conv1D(n2, _conv2W, _conv2B, c2, 256, 256, t, 3, padding: 1);
-
-                float[] output = new float[256 * t];
-                for (int i = 0; i < output.Length; i++)
-                {
-                    output[i] = (skip[i] + c2[i]) * invSqrt2;
-                }
-                return output;
+                SimdAudioMath.AddScaled(skipBuf.ReadOnlySpan, c1Buf.ReadOnlySpan, output, invSqrt2);
             }
         }
     }
 
     private sealed class Generator
     {
-        // Upsampling stages
-        // ups.0: 256 -> 128 (stride 10, kernel 20, padding 5)
-        // ups.1: 128 -> 64  (stride 6,  kernel 12, padding 3)
-        private readonly float[] _ups0W; // [256, 128, 20]
-        private readonly float[] _ups0B; // [128]
-        private readonly float[] _ups1W; // [128, 64, 12]
-        private readonly float[] _ups1B; // [64]
-
-        // Noise projections
-        // noise_convs.0: 22 -> 128, k=12, stride=6, pad=3
-        private readonly float[] _noiseConv0W;
-        private readonly float[] _noiseConv0B;
-        // noise_convs.1: 22 -> 64,  k=1,  stride=1, pad=0
-        private readonly float[] _noiseConv1W;
-        private readonly float[] _noiseConv1B;
-
-        // Noise ResBlocks: stage 0 (128ch, k=7), stage 1 (64ch, k=11)
-        private readonly AdaInResBlock _noiseRes0;
-        private readonly AdaInResBlock _noiseRes1;
-
-        // Parallel AdaIN ResBlocks: 2 per stage (kernel=3)
-        private readonly AdaInResBlock[] _resblocks; // 4 resblocks
-
-        // Post conv: 64 -> 22, k=7, pad=3
-        private readonly float[] _convPostW;
-        private readonly float[] _convPostB;
-
-        // Harmonic Source
-        private readonly float[] _mSourceW; // [1, 9]
-        private readonly float[] _mSourceB; // [1]
-
-        // STFT filterbank
-        private readonly float[] _stftFwdReal; // [11, 1, 20]
-        private readonly float[] _stftFwdImag; // [11, 1, 20]
-        private readonly float[] _stftBwdReal; // [11, 1, 20]
-        private readonly float[] _stftBwdImag; // [11, 1, 20]
-
-        private readonly int _sampleRate;
-
-        public Generator(SafetensorsFile file, KittenConfig cfg)
+        private sealed class UpsampleStage
         {
-            _sampleRate = cfg.SampleRate;
-
-            _ups0W = LoadArray(file, "decoder.generator.ups.0.weight");
-            _ups0B = LoadArray(file, "decoder.generator.ups.0.bias");
-            _ups1W = LoadArray(file, "decoder.generator.ups.1.weight");
-            _ups1B = LoadArray(file, "decoder.generator.ups.1.bias");
-
-            _noiseConv0W = LoadArray(file, "decoder.generator.noise_convs.0.weight");
-            _noiseConv0B = LoadArray(file, "decoder.generator.noise_convs.0.bias");
-            _noiseConv1W = LoadArray(file, "decoder.generator.noise_convs.1.weight");
-            _noiseConv1B = LoadArray(file, "decoder.generator.noise_convs.1.bias");
-
-            _noiseRes0 = new AdaInResBlock(file, "decoder.generator.noise_res.0", channels: 128, kernel: 7);
-            _noiseRes1 = new AdaInResBlock(file, "decoder.generator.noise_res.1", channels: 64, kernel: 11);
-
-            _resblocks = new AdaInResBlock[4];
-            _resblocks[0] = new AdaInResBlock(file, "decoder.generator.resblocks.0", channels: 128, kernel: 3);
-            _resblocks[1] = new AdaInResBlock(file, "decoder.generator.resblocks.1", channels: 128, kernel: 3);
-            _resblocks[2] = new AdaInResBlock(file, "decoder.generator.resblocks.2", channels: 64, kernel: 3);
-            _resblocks[3] = new AdaInResBlock(file, "decoder.generator.resblocks.3", channels: 64, kernel: 3);
-
-            _convPostW = LoadArray(file, "decoder.generator.conv_post.weight");
-            _convPostB = LoadArray(file, "decoder.generator.conv_post.bias");
-
-            _mSourceW = LoadArray(file, "decoder.generator.m_source.l_linear.weight");
-            _mSourceB = LoadArray(file, "decoder.generator.m_source.l_linear.bias");
-
-            _stftFwdReal = LoadArray(file, "decoder.generator.stft.weight_forward_real");
-            _stftFwdImag = LoadArray(file, "decoder.generator.stft.weight_forward_imag");
-            _stftBwdReal = LoadArray(file, "decoder.generator.stft.weight_backward_real");
-            _stftBwdImag = LoadArray(file, "decoder.generator.stft.weight_backward_imag");
+            public required int InCh;
+            public required int OutCh;
+            public required int KernelSize;
+            public required int Stride;
+            public required int Padding;
+            public required float[] UpsW;
+            public required float[] UpsB;
+            public required float[] NoiseConvW;
+            public required float[] NoiseConvB;
+            public required int NoiseConvK;
+            public required int NoiseConvStride;
+            public required int NoiseConvPad;
+            public required AdaInResBlock NoiseRes;
+            public required AdaInResBlock[] ResBlocks;
         }
 
-        public float[] Forward(ReadOnlySpan<float> x, ReadOnlySpan<float> f0, ReadOnlySpan<float> styleHalf, int t)
+        private readonly UpsampleStage[] _stages;
+        private readonly float[] _convPostW;
+        private readonly float[] _convPostB;
+        private readonly int _postInCh;
+        private readonly int _postOutCh;
+        private readonly int _postKernel;
+
+        private readonly float[] _mSourceW; // [1, HarmonicCount]
+        private readonly float[] _mSourceB; // [1]
+        private readonly int _harmonicCount;
+
+        private readonly float[] _stftFwdReal; // [StftBins, 1, IstftNFft]
+        private readonly float[] _stftFwdImag;
+        private readonly float[] _stftBwdReal;
+        private readonly float[] _stftBwdImag;
+        private readonly int _stftBins;
+        private readonly int _istftNFft;
+        private readonly int _istftHop;
+        private readonly int _sampleRate;
+
+        public Generator(SafetensorsFile file, KittenConfig cfg, int styleHalf, bool allowHalf)
         {
-            // 1. Harmonic Source: compute multi-harmonic excitation at audio rate
-            int harmonicAudioT = t * 10 * 6 * 5; // T * 300
-            float[] f0Audio = new float[harmonicAudioT];
-            KittenPredictor.NearestUpsample1D(f0, f0Audio, 1, t, harmonicAudioT);
+            _sampleRate = cfg.SampleRate;
+            _istftHop = cfg.IstftHopSize > 0 ? cfg.IstftHopSize : 5;
 
-            float[] harmonicSrc = ComputeHarmonicSource(f0Audio, _sampleRate); // [1, harmonicAudioT]
-
-            // 2. Forward STFT analysis on harmonic source -> [22, tStft]
-            float[] noiseStft = StftForwardAnalysis(harmonicSrc);
-
-            // 3. Stage 0: 256 -> 128 (stride 10, kernel 20, pad 5)
-            float[] h0Leaky = new float[256 * t];
-            x.CopyTo(h0Leaky);
-            KittenTensorOps.LeakyRelu(h0Leaky, 0.1f);
-
-            int tStft = noiseStft.Length / 22;
-            int tNoise0 = (tStft + 2 * 3 - 12) / 6 + 1;
-            float[] noise0 = new float[128 * tNoise0];
-            KittenTensorOps.Conv1D(noiseStft, _noiseConv0W, _noiseConv0B, noise0, 22, 128, tStft, 12, padding: 3, stride: 6);
-            float[] noise0Res = _noiseRes0.Forward(noise0, styleHalf, tNoise0);
-
-            int tUps0 = (t - 1) * 10 + 20 - 2 * 5; // (t-1)*10 + 10 = 10*t
-            float[] ups0 = new float[128 * tUps0];
-            KittenTensorOps.ConvTranspose1D(h0Leaky, _ups0W, _ups0B, ups0, 256, 128, t, 20, stride: 10, padding: 5);
-
-            // Match noise to ups0 time dim and add
-            AddMatchedNoise(ups0, noise0Res, 128, tUps0, tNoise0);
-
-            // Resblocks 0 and 1 (parallel averaged)
-            float[] rb0Out = _resblocks[0].Forward(ups0, styleHalf, tUps0);
-            float[] rb1Out = _resblocks[1].Forward(ups0, styleHalf, tUps0);
-            float[] h1 = new float[128 * tUps0];
-            for (int i = 0; i < h1.Length; i++)
+            // Load STFT filterbank first to infer n_fft & stftBins (or synthesize Hann DFT filterbank for PyTorch Kokoro checkpoints)
+            if (file.ContainsTensor("decoder.generator.stft.weight_forward_real"))
             {
-                h1[i] = (rb0Out[i] + rb1Out[i]) * 0.5f;
+                _stftFwdReal = KittenSafetensorsLoader.LoadFloatArray(file, "decoder.generator.stft.weight_forward_real", allowHalfPrecision: allowHalf);
+                _stftFwdImag = KittenSafetensorsLoader.LoadFloatArray(file, "decoder.generator.stft.weight_forward_imag", allowHalfPrecision: allowHalf);
+                _stftBwdReal = KittenSafetensorsLoader.LoadFloatArray(file, "decoder.generator.stft.weight_backward_real", allowHalfPrecision: allowHalf);
+                _stftBwdImag = KittenSafetensorsLoader.LoadFloatArray(file, "decoder.generator.stft.weight_backward_imag", allowHalfPrecision: allowHalf);
+                var stftShape = file.Tensors["decoder.generator.stft.weight_forward_real"].Shape;
+                _stftBins = checked((int)stftShape[0]);
+                _istftNFft = checked((int)stftShape[2]);
+            }
+            else
+            {
+                _istftNFft = cfg.IstftNFft > 0 ? cfg.IstftNFft : 20;
+                _stftBins = _istftNFft / 2 + 1;
+                BuildDefaultStftFilterbanks(_istftNFft, _stftBins, out _stftFwdReal, out _stftFwdImag, out _stftBwdReal, out _stftBwdImag);
             }
 
-            // 4. Stage 1: 128 -> 64 (stride 6, kernel 12, pad 3)
-            KittenTensorOps.LeakyRelu(h1, 0.1f);
+            _mSourceW = KittenSafetensorsLoader.LoadWeightOrFusedWeightNorm(file, "decoder.generator.m_source.l_linear", allowHalf);
+            _mSourceB = KittenSafetensorsLoader.LoadFloatArray(file, "decoder.generator.m_source.l_linear.bias", allowHalfPrecision: allowHalf);
+            _harmonicCount = _mSourceW.Length;
 
-            float[] noise1 = new float[64 * tStft];
-            KittenTensorOps.Conv1D(noiseStft, _noiseConv1W, _noiseConv1B, noise1, 22, 64, tStft, 1, padding: 0, stride: 1);
-            float[] noise1Res = _noiseRes1.Forward(noise1, styleHalf, tStft);
+            _convPostW = KittenSafetensorsLoader.LoadWeightOrFusedWeightNorm(file, "decoder.generator.conv_post", allowHalf);
+            _convPostB = KittenSafetensorsLoader.LoadFloatArray(file, "decoder.generator.conv_post.bias", allowHalfPrecision: allowHalf);
+            var postShape = KittenSafetensorsLoader.GetWeightShape(file, "decoder.generator.conv_post");
+            _postOutCh = checked((int)postShape[0]);
+            _postInCh = checked((int)postShape[1]);
+            _postKernel = checked((int)postShape[2]);
 
-            int tUps1 = (tUps0 - 1) * 6 + 12 - 2 * 3; // 6 * tUps0
-            float[] ups1 = new float[64 * tUps1];
-            KittenTensorOps.ConvTranspose1D(h1, _ups1W, _ups1B, ups1, 128, 64, tUps0, 12, stride: 6, padding: 3);
+            // Auto-count upsample stages and resblocks
+            int numStages = 0;
+            while (file.ContainsTensor($"decoder.generator.ups.{numStages}.weight") || file.ContainsTensor($"decoder.generator.ups.{numStages}.weight_v"))
+                numStages++;
+            if (numStages == 0)
+                throw new KeyNotFoundException("No 'decoder.generator.ups.0' tensors found in Safetensors file.");
 
-            // Reflect-pad 1 sample at start of time dimension (pads=[1, 0])
-            int tUps1Padded = tUps1 + 1;
-            float[] ups1Padded = new float[64 * tUps1Padded];
-            for (int c = 0; c < 64; c++)
+            int totalResBlocks = 0;
+            while (file.ContainsTensor($"decoder.generator.resblocks.{totalResBlocks}.convs1.0.weight")
+                || file.ContainsTensor($"decoder.generator.resblocks.{totalResBlocks}.convs1.0.weight_v"))
             {
-                int srcOff = c * tUps1;
-                int dstOff = c * tUps1Padded;
-                // Position 0 reflects index 1
-                ups1Padded[dstOff] = (tUps1 >= 2) ? ups1[srcOff + 1] : ups1[srcOff];
-                for (int ti = 0; ti < tUps1; ti++)
+                totalResBlocks++;
+            }
+            int resPerStage = Math.Max(1, totalResBlocks / numStages);
+
+            _stages = new UpsampleStage[numStages];
+            for (int s = 0; s < numStages; s++)
+            {
+                var upsShape = KittenSafetensorsLoader.GetWeightShape(file, $"decoder.generator.ups.{s}");
+                int inCh = checked((int)upsShape[0]);
+                int outCh = checked((int)upsShape[1]);
+                int kSize = checked((int)upsShape[2]);
+                int stride = s < cfg.GeneratorUpsampleRates.Length ? cfg.GeneratorUpsampleRates[s] : Math.Max(1, kSize / 2);
+                int pad = (kSize - stride) / 2;
+
+                var ncShape = KittenSafetensorsLoader.GetWeightShape(file, $"decoder.generator.noise_convs.{s}");
+                int ncK = checked((int)ncShape[2]);
+                int ncStride = 1;
+                for (int later = s + 1; later < numStages; later++)
                 {
-                    ups1Padded[dstOff + 1 + ti] = ups1[srcOff + ti];
+                    int laterStride = later < cfg.GeneratorUpsampleRates.Length
+                        ? cfg.GeneratorUpsampleRates[later]
+                        : Math.Max(1, checked((int)KittenSafetensorsLoader.GetWeightShape(file, $"decoder.generator.ups.{later}")[2]) / 2);
+                    ncStride *= laterStride;
                 }
+                int ncPad = ncK > 1 ? (ncK - ncStride) / 2 : 0;
+
+                var nrShape = KittenSafetensorsLoader.GetWeightShape(file, $"decoder.generator.noise_res.{s}.convs1.0");
+                int nrK = checked((int)nrShape[2]);
+
+                var rbs = new AdaInResBlock[resPerStage];
+                for (int r = 0; r < resPerStage; r++)
+                {
+                    int rbIdx = s * resPerStage + r;
+                    var rbShape = KittenSafetensorsLoader.GetWeightShape(file, $"decoder.generator.resblocks.{rbIdx}.convs1.0");
+                    int rbK = checked((int)rbShape[2]);
+                    int[] dils = r < cfg.ResBlockDilations.Length ? cfg.ResBlockDilations[r] : [1, 3, 5];
+                    rbs[r] = new AdaInResBlock(file, $"decoder.generator.resblocks.{rbIdx}", outCh, rbK, styleHalf, dils, allowHalf);
+                }
+
+                _stages[s] = new UpsampleStage
+                {
+                    InCh = inCh,
+                    OutCh = outCh,
+                    KernelSize = kSize,
+                    Stride = stride,
+                    Padding = pad,
+                    UpsW = KittenSafetensorsLoader.LoadWeightOrFusedWeightNorm(file, $"decoder.generator.ups.{s}", allowHalf),
+                    UpsB = KittenSafetensorsLoader.LoadFloatArray(file, $"decoder.generator.ups.{s}.bias", allowHalfPrecision: allowHalf),
+                    NoiseConvW = KittenSafetensorsLoader.LoadWeightOrFusedWeightNorm(file, $"decoder.generator.noise_convs.{s}", allowHalf),
+                    NoiseConvB = KittenSafetensorsLoader.LoadFloatArray(file, $"decoder.generator.noise_convs.{s}.bias", allowHalfPrecision: allowHalf),
+                    NoiseConvK = ncK,
+                    NoiseConvStride = ncStride,
+                    NoiseConvPad = ncPad,
+                    NoiseRes = new AdaInResBlock(file, $"decoder.generator.noise_res.{s}", outCh, nrK, styleHalf, [1, 3, 5], allowHalf),
+                    ResBlocks = rbs
+                };
             }
+        }
 
-            // Match noise to ups1Padded and add
-            AddMatchedNoise(ups1Padded, noise1Res, 64, tUps1Padded, tStft);
+        public float[] Forward(ReadOnlySpan<float> x, ReadOnlySpan<float> f0, ReadOnlySpan<float> styleHalf, int t, float energyScale)
+        {
+            int totalUpsample = _istftHop;
+            for (int s = 0; s < _stages.Length; s++) totalUpsample *= _stages[s].Stride;
 
-            // Resblocks 2 and 3 (parallel averaged)
-            float[] rb2Out = _resblocks[2].Forward(ups1Padded, styleHalf, tUps1Padded);
-            float[] rb3Out = _resblocks[3].Forward(ups1Padded, styleHalf, tUps1Padded);
-            float[] h2 = new float[64 * tUps1Padded];
-            for (int i = 0; i < h2.Length; i++)
+            // 1. Harmonic Source at audio rate
+            int harmonicAudioT = t * totalUpsample;
+            using var f0AudioBuf = AudioScratchPool.Rent(harmonicAudioT);
+            KittenPredictor.NearestUpsample1D(f0, f0AudioBuf.Span, 1, t, harmonicAudioT);
+
+            using var harmonicSrcBuf = AudioScratchPool.Rent(harmonicAudioT);
+            ComputeHarmonicSource(f0AudioBuf.ReadOnlySpan, harmonicSrcBuf.Span, _sampleRate);
+
+            // 2. Forward STFT analysis on harmonic source -> [2 * stftBins, tStft]
+            int padHalf = _istftNFft / 2;
+            int tStft = (harmonicAudioT + 2 * padHalf - _istftNFft) / _istftHop + 1;
+            int stftCh = _stftBins * 2;
+            using var noiseStftBuf = AudioScratchPool.Rent(stftCh * tStft);
+            StftForwardAnalysis(harmonicSrcBuf.ReadOnlySpan, noiseStftBuf.Span, tStft);
+
+            // 3. Multi-stage upsampling + noise injection + parallel AdaIN Snake ResBlocks (all pooled!)
+            int curCh = _stages[0].InCh;
+            int curT = t;
+            using var curBufInit = AudioScratchPool.Rent(curCh * curT);
+            x.Slice(0, curCh * curT).CopyTo(curBufInit.Span);
+
+            // Track maximum stage buffer size across all stages for reuse
+            int maxStageElems = curCh * curT;
+            int simT = curT;
+            for (int s = 0; s < _stages.Length; s++)
             {
-                h2[i] = (rb2Out[i] + rb3Out[i]) * 0.5f;
+                simT = (simT - 1) * _stages[s].Stride + _stages[s].KernelSize - 2 * _stages[s].Padding;
+                int paddedT = (s == _stages.Length - 1) ? simT + 1 : simT;
+                maxStageElems = Math.Max(maxStageElems, _stages[s].OutCh * paddedT);
             }
 
-            // 5. Post Conv: 64 -> 22, k=7, pad=3
-            KittenTensorOps.LeakyRelu(h2, 0.01f);
-            float[] stftOut = new float[22 * tUps1Padded];
-            KittenTensorOps.Conv1D(h2, _convPostW, _convPostB, stftOut, 64, 22, tUps1Padded, 7, padding: 3);
+            using var stageBufA = AudioScratchPool.Rent(maxStageElems);
+            using var stageBufB = AudioScratchPool.Rent(maxStageElems);
+            curBufInit.ReadOnlySpan.CopyTo(stageBufA.Span.Slice(0, curCh * curT));
+            bool activeIsA = true;
 
-            // 6. STFT Inverse Synthesis -> 24kHz Audio
-            float[] rawWaveform = StftInverseSynthesis(stftOut, tUps1Padded);
-
-            // 7. Tanh clamp and apply smooth 10ms (240 sample) fade-out at end to prevent digital pops
-            for (int i = 0; i < rawWaveform.Length; i++)
+            for (int s = 0; s < _stages.Length; s++)
             {
-                rawWaveform[i] = MathF.Tanh(rawWaveform[i]);
+                var st = _stages[s];
+                Span<float> hIn = (activeIsA ? stageBufA.Span : stageBufB.Span).Slice(0, curCh * curT);
+                KittenTensorOps.LeakyRelu(hIn, 0.1f);
+
+                // Upsample transposed conv
+                int tUps = (curT - 1) * st.Stride + st.KernelSize - 2 * st.Padding;
+                Span<float> upsDst = (activeIsA ? stageBufB.Span : stageBufA.Span).Slice(0, st.OutCh * tUps);
+                KittenTensorOps.ConvTranspose1D(hIn, st.UpsW, st.UpsB, upsDst, st.InCh, st.OutCh, curT, st.KernelSize, stride: st.Stride, padding: st.Padding);
+
+                int nextT = tUps;
+                Span<float> stageTensor;
+                if (s == _stages.Length - 1)
+                {
+                    // Reflect-pad 1 sample at start of time dimension on final stage (pads=[1, 0])
+                    nextT = tUps + 1;
+                    stageTensor = (activeIsA ? stageBufA.Span : stageBufB.Span).Slice(0, st.OutCh * nextT);
+                    for (int c = 0; c < st.OutCh; c++)
+                    {
+                        int srcOff = c * tUps;
+                        int dstOff = c * nextT;
+                        stageTensor[dstOff] = tUps >= 2 ? upsDst[srcOff + 1] : upsDst[srcOff];
+                        upsDst.Slice(srcOff, tUps).CopyTo(stageTensor.Slice(dstOff + 1, tUps));
+                    }
+                }
+                else
+                {
+                    stageTensor = upsDst;
+                    activeIsA = !activeIsA;
+                }
+
+                // Scoped noise branch so its large pooled buffers return immediately for ResBlock reuse
+                {
+                    int tNoise = (tStft + 2 * st.NoiseConvPad - st.NoiseConvK) / st.NoiseConvStride + 1;
+                    using var noiseConvBuf = AudioScratchPool.Rent(st.OutCh * tNoise);
+                    using var noiseResBuf = AudioScratchPool.Rent(st.OutCh * tNoise);
+                    KittenTensorOps.Conv1D(noiseStftBuf.ReadOnlySpan, st.NoiseConvW, st.NoiseConvB, noiseConvBuf.Span, stftCh, st.OutCh, tStft, st.NoiseConvK, padding: st.NoiseConvPad, stride: st.NoiseConvStride);
+                    st.NoiseRes.Forward(noiseConvBuf.ReadOnlySpan, styleHalf, noiseResBuf.Span, tNoise);
+                    AddMatchedNoise(stageTensor, noiseResBuf.ReadOnlySpan, st.OutCh, nextT, tNoise);
+                }
+
+                // Parallel AdaIN Snake ResBlocks averaged (reusing returned noise buffers from pool)
+                {
+                    int elems = st.OutCh * nextT;
+                    using var rbAccBuf = AudioScratchPool.Rent(elems);
+                    using var rbTmpBuf = AudioScratchPool.Rent(elems);
+                    Span<float> acc = rbAccBuf.Span;
+                    Span<float> tmp = rbTmpBuf.Span;
+                    st.ResBlocks[0].Forward(stageTensor, styleHalf, acc, nextT);
+                    for (int r = 1; r < st.ResBlocks.Length; r++)
+                    {
+                        st.ResBlocks[r].Forward(stageTensor, styleHalf, tmp, nextT);
+                        SimdAudioMath.AddInPlace(acc, tmp);
+                    }
+                    float invNumRb = 1.0f / st.ResBlocks.Length;
+                    for (int i = 0; i < elems; i++) stageTensor[i] = acc[i] * invNumRb;
+                }
+
+                curCh = st.OutCh;
+                curT = nextT;
             }
+
+            // 4. Post Conv -> iSTFT channels
+            Span<float> hFinal = (activeIsA ? stageBufA.Span : stageBufB.Span).Slice(0, curCh * curT);
+            KittenTensorOps.LeakyRelu(hFinal, 0.01f);
+
+            using var stftOutBuf = AudioScratchPool.Rent(_postOutCh * curT);
+            KittenTensorOps.Conv1D(hFinal, _convPostW, _convPostB, stftOutBuf.Span, _postInCh, _postOutCh, curT, _postKernel, padding: _postKernel / 2);
+
+            // 5. STFT Inverse Synthesis -> 24 kHz audio
+            float[] rawWaveform = StftInverseSynthesis(stftOutBuf.ReadOnlySpan, curT);
+
+            if (MathF.Abs(energyScale - 1.0f) > 1e-4f)
+            {
+                for (int i = 0; i < rawWaveform.Length; i++) rawWaveform[i] *= energyScale;
+            }
+
+            // 6. Vectorized Tanh clamp + 10ms fade-out
+            SimdAudioMath.TanhInPlace(rawWaveform);
 
             int fadeLen = Math.Min(240, rawWaveform.Length);
             for (int i = 0; i < fadeLen; i++)
@@ -467,26 +579,22 @@ public sealed class KittenDecoder
             int copyT = Math.Min(dstT, srcT);
             for (int c = 0; c < channels; c++)
             {
-                int dstOff = c * dstT;
-                int srcOff = c * srcT;
-                for (int t = 0; t < copyT; t++)
-                {
-                    dst[dstOff + t] += src[srcOff + t];
-                }
+                SimdAudioMath.AddInPlace(dst.Slice(c * dstT, copyT), src.Slice(c * srcT, copyT));
             }
         }
 
-        private float[] ComputeHarmonicSource(ReadOnlySpan<float> f0, int sampleRate)
+        private void ComputeHarmonicSource(ReadOnlySpan<float> f0, Span<float> outSignal, int sampleRate)
         {
             int t = f0.Length;
-            int numHarmonics = 9;
-            float twoPi = 2.0f * MathF.PI;
-            float scale = twoPi / sampleRate;
+            int numHarmonics = _harmonicCount;
+            float scale = 2.0f * MathF.PI / sampleRate;
 
-            float[] harmonicsSin = new float[numHarmonics * t];
+            using var harmBuf = AudioScratchPool.Rent(numHarmonics * t);
+            Span<float> harmonicsSin = harmBuf.Span;
+
             for (int h = 0; h < numHarmonics; h++)
             {
-                float k = (h + 1);
+                float k = h + 1;
                 float acc = 0.0f;
                 int off = h * t;
                 for (int ti = 0; ti < t; ti++)
@@ -496,222 +604,203 @@ public sealed class KittenDecoder
                 }
             }
 
-            // Linear combination with _mSourceW [1, 9] + _mSourceB [1], followed by Tanh
-            float[] outSignal = new float[t];
             float b = _mSourceB[0];
             for (int ti = 0; ti < t; ti++)
             {
                 if (f0[ti] <= 10.0f)
                 {
-                    outSignal[ti] = 0.0f; // Voiced mask
+                    outSignal[ti] = 0.0f;
                     continue;
                 }
-
                 float sum = b;
                 for (int h = 0; h < numHarmonics; h++)
-                {
                     sum += harmonicsSin[h * t + ti] * _mSourceW[h];
-                }
-                outSignal[ti] = MathF.Tanh(sum);
+                outSignal[ti] = sum;
             }
-
-            return outSignal;
+            SimdAudioMath.TanhInPlace(outSignal);
         }
 
-        private float[] StftForwardAnalysis(ReadOnlySpan<float> audio)
+        private void StftForwardAnalysis(ReadOnlySpan<float> audio, Span<float> output, int outT)
         {
-            // Edge pad by 10
             int t = audio.Length;
-            int padLen = 10;
+            int padLen = _istftNFft / 2;
             int paddedT = t + 2 * padLen;
-            float[] padded = new float[paddedT];
+
+            using var paddedBuf = AudioScratchPool.Rent(paddedT);
+            Span<float> padded = paddedBuf.Span;
 
             float firstVal = audio[0];
             float lastVal = audio[t - 1];
+            padded.Slice(0, padLen).Fill(firstVal);
+            audio.CopyTo(padded.Slice(padLen, t));
+            padded.Slice(padLen + t, padLen).Fill(lastVal);
 
-            for (int i = 0; i < padLen; i++) padded[i] = firstVal;
-            audio.CopyTo(padded.AsSpan(padLen, t));
-            for (int i = 0; i < padLen; i++) padded[padLen + t + i] = lastVal;
+            using var realBuf = AudioScratchPool.Rent(_stftBins * outT);
+            using var imagBuf = AudioScratchPool.Rent(_stftBins * outT);
+            Span<float> real = realBuf.Span;
+            Span<float> imag = imagBuf.Span;
 
-            // Conv1D with real and imag filterbanks: 1 -> 11, k=20, stride=5, pad=0
-            int outT = (paddedT - 20) / 5 + 1;
-            float[] real = new float[11 * outT];
-            float[] imag = new float[11 * outT];
+            KittenTensorOps.Conv1D(padded, _stftFwdReal, ReadOnlySpan<float>.Empty, real, 1, _stftBins, paddedT, _istftNFft, padding: 0, stride: _istftHop);
+            KittenTensorOps.Conv1D(padded, _stftFwdImag, ReadOnlySpan<float>.Empty, imag, 1, _stftBins, paddedT, _istftNFft, padding: 0, stride: _istftHop);
 
-            KittenTensorOps.Conv1D(padded, _stftFwdReal, ReadOnlySpan<float>.Empty, real, 1, 11, paddedT, 20, padding: 0, stride: 5);
-            KittenTensorOps.Conv1D(padded, _stftFwdImag, ReadOnlySpan<float>.Empty, imag, 1, 11, paddedT, 20, padding: 0, stride: 5);
-
-            // Polar form: magnitude = sqrt(real^2 + imag^2 + 1e-7), phase = atan2(imag, real)
-            float[] output = new float[22 * outT];
-            for (int c = 0; c < 11; c++)
+            for (int c = 0; c < _stftBins; c++)
             {
                 int rOff = c * outT;
-                int magOff = c * outT;
-                int phaseOff = (11 + c) * outT;
-
+                int phaseOff = (_stftBins + c) * outT;
                 for (int ti = 0; ti < outT; ti++)
                 {
                     float r = real[rOff + ti];
                     float im = imag[rOff + ti];
-                    output[magOff + ti] = MathF.Sqrt(r * r + im * im + 1e-7f);
+                    output[rOff + ti] = MathF.Sqrt(r * r + im * im + 1e-7f);
                     output[phaseOff + ti] = MathF.Atan2(im, r);
                 }
             }
-
-            return output;
         }
 
         private float[] StftInverseSynthesis(ReadOnlySpan<float> stftIn, int tStft)
         {
-            // stftIn: [22, tStft] -> first 11 is log_amp, next 11 is raw_phase
-            float[] realPart = new float[11 * tStft];
-            float[] imagPart = new float[11 * tStft];
+            using var realPartBuf = AudioScratchPool.Rent(_stftBins * tStft);
+            using var imagPartBuf = AudioScratchPool.Rent(_stftBins * tStft);
+            Span<float> realPart = realPartBuf.Span;
+            Span<float> imagPart = imagPartBuf.Span;
 
-            for (int c = 0; c < 11; c++)
+            for (int c = 0; c < _stftBins; c++)
             {
                 int logAmpOff = c * tStft;
-                int phaseOff = (11 + c) * tStft;
-
+                int phaseOff = (_stftBins + c) * tStft;
                 for (int ti = 0; ti < tStft; ti++)
                 {
                     float amp = MathF.Exp(stftIn[logAmpOff + ti]);
-                    float rawPhase = stftIn[phaseOff + ti];
-                    float phase1 = MathF.Sin(rawPhase);
-                    float sinP = MathF.Sin(phase1);
-                    float cosP = MathF.Cos(phase1);
-
-                    realPart[logAmpOff + ti] = amp * cosP;
-                    imagPart[logAmpOff + ti] = amp * sinP;
+                    float phase1 = MathF.Sin(stftIn[phaseOff + ti]);
+                    realPart[logAmpOff + ti] = amp * MathF.Cos(phase1);
+                    imagPart[logAmpOff + ti] = amp * MathF.Sin(phase1);
                 }
             }
 
-            // ConvTranspose1D: 11 -> 1, k=20, stride=5, pad=0
-            int outAudioT = (tStft - 1) * 5 + 20;
-            float[] wvReal = new float[outAudioT];
-            float[] wvImag = new float[outAudioT];
+            int outAudioT = (tStft - 1) * _istftHop + _istftNFft;
+            using var wvRealBuf = AudioScratchPool.Rent(outAudioT);
+            using var wvImagBuf = AudioScratchPool.Rent(outAudioT);
 
-            KittenTensorOps.ConvTranspose1D(realPart, _stftBwdReal, ReadOnlySpan<float>.Empty, wvReal, 11, 1, tStft, 20, stride: 5, padding: 0);
-            KittenTensorOps.ConvTranspose1D(imagPart, _stftBwdImag, ReadOnlySpan<float>.Empty, wvImag, 11, 1, tStft, 20, stride: 5, padding: 0);
+            KittenTensorOps.ConvTranspose1D(realPart, _stftBwdReal, ReadOnlySpan<float>.Empty, wvRealBuf.Span, _stftBins, 1, tStft, _istftNFft, stride: _istftHop, padding: 0);
+            KittenTensorOps.ConvTranspose1D(imagPart, _stftBwdImag, ReadOnlySpan<float>.Empty, wvImagBuf.Span, _stftBins, 1, tStft, _istftNFft, stride: _istftHop, padding: 0);
 
-            // waveform = wv_real - wv_imag, trim 10 samples from each end
-            int trimStart = Math.Min(10, outAudioT);
-            int trimEnd = Math.Max(trimStart, outAudioT - 10);
+            int padHalf = _istftNFft / 2;
+            int trimStart = Math.Min(padHalf, outAudioT);
+            int trimEnd = Math.Max(trimStart, outAudioT - padHalf);
             int finalLen = trimEnd - trimStart;
 
             float[] waveform = new float[finalLen];
+            Span<float> wvReal = wvRealBuf.Span;
+            Span<float> wvImag = wvImagBuf.Span;
             for (int i = 0; i < finalLen; i++)
-            {
                 waveform[i] = wvReal[trimStart + i] - wvImag[trimStart + i];
-            }
 
             return waveform;
+        }
+
+        private static void BuildDefaultStftFilterbanks(
+            int nFft,
+            int bins,
+            out float[] fwdReal,
+            out float[] fwdImag,
+            out float[] bwdReal,
+            out float[] bwdImag)
+        {
+            fwdReal = new float[bins * nFft];
+            fwdImag = new float[bins * nFft];
+            bwdReal = new float[bins * nFft];
+            bwdImag = new float[bins * nFft];
+            float[] win = StftProcessor.BuildHannWindow(nFft, periodic: true);
+
+            for (int k = 0; k < bins; k++)
+            {
+                float invScale = (k == 0 || k == bins - 1) ? 1.0f / nFft : 2.0f / nFft;
+                for (int n = 0; n < nFft; n++)
+                {
+                    double angle = 2.0 * Math.PI * k * n / nFft;
+                    float c = (float)Math.Cos(angle);
+                    float s = (float)Math.Sin(angle);
+                    int idx = k * nFft + n;
+                    fwdReal[idx] = c * win[n];
+                    fwdImag[idx] = -s * win[n];
+                    bwdReal[idx] = c * win[n] * invScale;
+                    bwdImag[idx] = s * win[n] * invScale;
+                }
+            }
         }
     }
 
     /// <summary>
-    /// HiFi-GAN AdaIN ResBlock with Snake activation.
-    /// 3 dilated branches [1, 3, 5], each with adain1 -> snake -> convs1 -> adain2 -> snake -> convs2 -> residual add.
+    /// HiFi-GAN AdaIN ResBlock with AVX-512/AVX2 vectorized Snake activation and zero-LOH pooled scratch buffers.
     /// </summary>
     private sealed class AdaInResBlock
     {
         private readonly KittenPredictor.AdaInLayer[] _adain1;
         private readonly KittenPredictor.AdaInLayer[] _adain2;
-        private readonly float[][] _alpha1; // [1, channels, 1]
+        private readonly float[][] _alpha1;
         private readonly float[][] _alpha2;
         private readonly float[][] _convs1W;
         private readonly float[][] _convs1B;
         private readonly float[][] _convs2W;
         private readonly float[][] _convs2B;
-        private readonly int[] _dilations = { 1, 3, 5 };
+        private readonly int[] _dilations;
         private readonly int _channels;
         private readonly int _kernel;
 
-        public AdaInResBlock(SafetensorsFile file, string prefix, int channels, int kernel)
+        public AdaInResBlock(SafetensorsFile file, string prefix, int channels, int kernel, int styleHalf, int[] dilations, bool allowHalf)
         {
             _channels = channels;
             _kernel = kernel;
+            _dilations = dilations;
+            int nBranches = dilations.Length;
 
-            _adain1 = new KittenPredictor.AdaInLayer[3];
-            _adain2 = new KittenPredictor.AdaInLayer[3];
-            _alpha1 = new float[3][];
-            _alpha2 = new float[3][];
-            _convs1W = new float[3][];
-            _convs1B = new float[3][];
-            _convs2W = new float[3][];
-            _convs2B = new float[3][];
+            _adain1 = new KittenPredictor.AdaInLayer[nBranches];
+            _adain2 = new KittenPredictor.AdaInLayer[nBranches];
+            _alpha1 = new float[nBranches][];
+            _alpha2 = new float[nBranches][];
+            _convs1W = new float[nBranches][];
+            _convs1B = new float[nBranches][];
+            _convs2W = new float[nBranches][];
+            _convs2B = new float[nBranches][];
 
-            for (int j = 0; j < 3; j++)
+            for (int j = 0; j < nBranches; j++)
             {
-                _adain1[j] = new KittenPredictor.AdaInLayer(file, $"{prefix}.adain1.{j}", styleDim: 128, channels: channels);
-                _adain2[j] = new KittenPredictor.AdaInLayer(file, $"{prefix}.adain2.{j}", styleDim: 128, channels: channels);
-
-                _alpha1[j] = LoadArray(file, $"{prefix}.alpha1.{j}");
-                _alpha2[j] = LoadArray(file, $"{prefix}.alpha2.{j}");
-
-                _convs1W[j] = LoadArray(file, $"{prefix}.convs1.{j}.weight");
-                _convs1B[j] = LoadArray(file, $"{prefix}.convs1.{j}.bias");
-
-                _convs2W[j] = LoadArray(file, $"{prefix}.convs2.{j}.weight");
-                _convs2B[j] = LoadArray(file, $"{prefix}.convs2.{j}.bias");
+                _adain1[j] = new KittenPredictor.AdaInLayer(file, $"{prefix}.adain1.{j}", styleHalf, channels, allowHalf);
+                _adain2[j] = new KittenPredictor.AdaInLayer(file, $"{prefix}.adain2.{j}", styleHalf, channels, allowHalf);
+                _alpha1[j] = KittenSafetensorsLoader.LoadFloatArray(file, $"{prefix}.alpha1.{j}", allowHalfPrecision: allowHalf);
+                _alpha2[j] = KittenSafetensorsLoader.LoadFloatArray(file, $"{prefix}.alpha2.{j}", allowHalfPrecision: allowHalf);
+                _convs1W[j] = KittenSafetensorsLoader.LoadWeightOrFusedWeightNorm(file, $"{prefix}.convs1.{j}", allowHalf);
+                _convs1B[j] = KittenSafetensorsLoader.LoadFloatArray(file, $"{prefix}.convs1.{j}.bias", allowHalfPrecision: allowHalf);
+                _convs2W[j] = KittenSafetensorsLoader.LoadWeightOrFusedWeightNorm(file, $"{prefix}.convs2.{j}", allowHalf);
+                _convs2B[j] = KittenSafetensorsLoader.LoadFloatArray(file, $"{prefix}.convs2.{j}.bias", allowHalfPrecision: allowHalf);
             }
         }
 
-        public float[] Forward(ReadOnlySpan<float> input, ReadOnlySpan<float> styleHalf, int t)
+        public void Forward(ReadOnlySpan<float> input, ReadOnlySpan<float> styleHalf, Span<float> output, int t)
         {
-            float[] output = new float[_channels * t];
-            input.CopyTo(output);
+            int elems = _channels * t;
+            input.Slice(0, elems).CopyTo(output.Slice(0, elems));
 
-            float[] h = new float[_channels * t];
-            float[] convOut = new float[_channels * t];
+            using var hBuf = AudioScratchPool.Rent(elems);
+            using var convOutBuf = AudioScratchPool.Rent(elems);
+            Span<float> h = hBuf.Span;
+            Span<float> convOut = convOutBuf.Span;
 
-            for (int j = 0; j < 3; j++)
+            for (int j = 0; j < _dilations.Length; j++)
             {
                 int dil = _dilations[j];
                 int pad1 = dil * (_kernel - 1) / 2;
                 int pad2 = (_kernel - 1) / 2;
 
-                // adain1 -> snake(alpha1) -> convs1 (with dilation)
                 _adain1[j].Forward(output, styleHalf, h, _channels, t);
-                ApplySnake(h, _alpha1[j], _channels, t);
+                SimdAudioMath.SnakeInPlace(h, _alpha1[j], _channels, t);
                 KittenTensorOps.Conv1D(h, _convs1W[j], _convs1B[j], convOut, _channels, _channels, t, _kernel, padding: pad1, stride: 1, dilation: dil);
 
-                // adain2 -> snake(alpha2) -> convs2 (no dilation)
                 _adain2[j].Forward(convOut, styleHalf, h, _channels, t);
-                ApplySnake(h, _alpha2[j], _channels, t);
+                SimdAudioMath.SnakeInPlace(h, _alpha2[j], _channels, t);
                 KittenTensorOps.Conv1D(h, _convs2W[j], _convs2B[j], convOut, _channels, _channels, t, _kernel, padding: pad2, stride: 1, dilation: 1);
 
-                // Residual sum
-                for (int i = 0; i < output.Length; i++)
-                {
-                    output[i] += convOut[i];
-                }
-            }
-
-            return output;
-        }
-
-        private static unsafe void ApplySnake(Span<float> x, ReadOnlySpan<float> alpha, int channels, int time)
-        {
-            // Snake activation: x + sin^2(alpha * x) / alpha
-            fixed (float* pX = x)
-            fixed (float* pAlpha = alpha)
-            {
-                float* xPtr = pX;
-                float* aPtr = pAlpha;
-
-                Parallel.For(0, channels, c =>
-                {
-                    float a = MathF.Max(aPtr[c], 1e-9f);
-                    float invA = 1.0f / a;
-                    int off = c * time;
-
-                    for (int t = 0; t < time; t++)
-                    {
-                        float v = xPtr[off + t];
-                        float s = MathF.Sin(a * v);
-                        xPtr[off + t] = v + (s * s) * invA;
-                    }
-                });
+                SimdAudioMath.AddInPlace(output, convOut);
             }
         }
     }

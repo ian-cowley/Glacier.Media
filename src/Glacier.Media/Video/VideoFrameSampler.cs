@@ -33,26 +33,12 @@ public static class VideoFrameSampler
     }
 
     /// <summary>
-    /// Computes the mean temporal pixel difference (motion energy) between two RGB frames.
+    /// Computes the mean temporal pixel difference (motion energy) between two RGB frames using
+    /// AVX-512BW / AVX2 <c>VPSADBW</c> hardware instructions across every byte (zero allocations).
     /// Higher values indicate camera movement, scene cuts, or rapid subject action.
     /// </summary>
     public static float ComputeMotionEnergy(ReadOnlySpan<byte> frameA, ReadOnlySpan<byte> frameB)
-    {
-        int len = Math.Min(frameA.Length, frameB.Length);
-        if (len == 0) return 0.0f;
-
-        long diffSum = 0;
-        int step = 4; // Subsample for fast temporal motion estimation
-        int samples = 0;
-
-        for (int i = 0; i < len; i += step)
-        {
-            diffSum += Math.Abs((int)frameA[i] - (int)frameB[i]);
-            samples++;
-        }
-
-        return samples > 0 ? (float)diffSum / (samples * 255.0f) : 0.0f;
-    }
+        => MediaKernels.ComputeMeanAbsoluteDifference(frameA, frameB);
 
     /// <summary>
     /// Selects keyframes based on temporal motion energy peaks and scene transitions.
