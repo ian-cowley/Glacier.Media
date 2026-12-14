@@ -62,6 +62,30 @@ public sealed class VideoGenerationResult
     }
 
     /// <summary>
+    /// Exports the generated video sequence to a compressed Motion-JPEG RIFF/AVI container file.
+    /// </summary>
+    public void SaveMjpegAvi(string path, int quality = 90)
+    {
+        AviWriter.SaveMjpegAvi(path, Frames, Width, Height, Fps, quality);
+    }
+
+    /// <summary>
+    /// Exports the generated video sequence to an ISO-BMFF MP4 container file (MJPEG via <see cref="Mp4Muxer"/>).
+    /// </summary>
+    public void SaveMp4(string path, int quality = 90)
+    {
+        Mp4Muxer.SaveMjpegMp4(path, Frames, Width, Height, Fps, quality);
+    }
+
+    /// <summary>
+    /// Exports the generated video sequence to a lossless planar YUV420p YUV4MPEG2 (.y4m) stream file.
+    /// </summary>
+    public void SaveY4m(string path, ColorMatrix matrix = ColorMatrix.Bt709Full)
+    {
+        Y4mWriter.SaveY4m(path, Frames, Width, Height, Fps, matrix);
+    }
+
+    /// <summary>
     /// Exports each video frame as a separate PNG or BMP file in the target directory.
     /// </summary>
     public void SaveFrames(string directory, string format = "png")
@@ -85,13 +109,20 @@ public sealed class VideoGenerationResult
     }
 
     /// <summary>
-    /// Automatically saves the video based on the file extension (.apng, .png, .gif, .avi).
+    /// Automatically saves the video based on the file extension (.mp4, .y4m, .apng, .png, .gif, .avi).
     /// </summary>
     public void Save(string path)
     {
         string ext = Path.GetExtension(path).ToLowerInvariant();
         switch (ext)
         {
+            case ".mp4":
+            case ".m4v":
+                SaveMp4(path);
+                break;
+            case ".y4m":
+                SaveY4m(path);
+                break;
             case ".gif":
                 SaveGif(path);
                 break;

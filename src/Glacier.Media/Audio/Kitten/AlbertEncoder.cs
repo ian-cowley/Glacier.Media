@@ -1,96 +1,133 @@
 namespace Glacier.Media.Audio.Kitten;
 
 using System;
-using System.Buffers;
+using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics;
+using System.Threading.Tasks;
 using Glacier.Inference.Format;
+using Glacier.Media.Audio.Dsp;
 
 /// <summary>
-/// Pure C# ALBERT (A Lite BERT) Transformer encoder for KittenTTS text conditioning.
-/// 12 shared transformer layers, 12 attention heads, 768 hidden dimension, 128 output dimension.
+/// Pure C# ALBERT (A Lite BERT) Transformer encoder for KittenTTS and Kokoro-82M text conditioning.
+/// Config- and shape-driven with parallel head-level SIMD self-attention and pooled scratch buffers.
 /// </summary>
-public sealed class AlbertEncoder
+public sealed unsafe class AlbertEncoder
 {
-    private readonly float[] _wordEmbeddings; // [178 * 128]
-    private readonly float[] _tokenTypeEmbeddings; // [2 * 128]
-    private readonly float[] _positionEmbeddings; // [512 * 128]
-    private readonly float[] _embedNormWeight; // [128]
-    private readonly float[] _embedNormBias; // [128]
+    private readonly float[] _wordEmbeddings;      // [VocabSize * EmbedDim]
+    private readonly float[] _tokenTypeEmbeddings; // [TokenTypes * EmbedDim]
+    private readonly float[] _positionEmbeddings;  // [MaxPos * EmbedDim]
+    private readonly float[] _embedNormWeight;     // [EmbedDim]
+    private readonly float[] _embedNormBias;       // [EmbedDim]
 
-    private readonly float[] _mappingWeight; // [768 * 128]
-    private readonly float[] _mappingBias; // [768]
+    private readonly float[] _mappingWeight;       // [HiddenDim * EmbedDim]
+    private readonly float[] _mappingBias;         // [HiddenDim]
 
     // Shared attention
-    private readonly float[] _queryWeight; // [768 * 768]
+    private readonly float[] _queryWeight;         // [HiddenDim * HiddenDim]
     private readonly float[] _queryBias;
-    private readonly float[] _keyWeight; // [768 * 768]
+    private readonly float[] _keyWeight;
     private readonly float[] _keyBias;
-    private readonly float[] _valueWeight; // [768 * 768]
+    private readonly float[] _valueWeight;
     private readonly float[] _valueBias;
-    private readonly float[] _denseWeight; // [768 * 768]
+    private readonly float[] _denseWeight;
     private readonly float[] _denseBias;
-    private readonly float[] _attnNormWeight; // [768]
+    private readonly float[] _attnNormWeight;
     private readonly float[] _attnNormBias;
 
     // Shared FFN
-    private readonly float[] _ffnWeight; // [2048 * 768]
+    private readonly float[] _ffnWeight;           // [FfnDim * HiddenDim]
     private readonly float[] _ffnBias;
-    private readonly float[] _ffnOutWeight; // [768 * 2048]
+    private readonly float[] _ffnOutWeight;        // [HiddenDim * FfnDim]
     private readonly float[] _ffnOutBias;
-    private readonly float[] _fullNormWeight; // [768]
+    private readonly float[] _fullNormWeight;
     private readonly float[] _fullNormBias;
 
-    // Final output projection: 768 -> 128
-    private readonly float[] _bertEncoderWeight; // [128 * 768]
+    // Final output projection: HiddenDim -> OutputDim
+    private readonly float[] _bertEncoderWeight;   // [OutputDim * HiddenDim]
     private readonly float[] _bertEncoderBias;
 
-    private const int EmbedDim = 128;
-    private const int HiddenDim = 768;
-    private const int FfnDim = 2048;
-    private const int NumHeads = 12;
-    private const int HeadDim = 64;
-    private const int NumLayers = 12;
+    public int VocabSize { get; }
+    public int EmbedDim { get; }
+    public int HiddenDim { get; }
+    public int FfnDim { get; }
+    public int NumHeads { get; }
+    public int HeadDim { get; }
+    public int NumLayers { get; }
+    public int MaxPos { get; }
+    public int OutputDim { get; }
 
     public AlbertEncoder(SafetensorsFile file)
+        : this(file, config: null)
     {
-        _wordEmbeddings = LoadArray(file, "bert.embeddings.word_embeddings.weight");
-        _tokenTypeEmbeddings = LoadArray(file, "bert.embeddings.token_type_embeddings.weight");
-        _positionEmbeddings = LoadArray(file, "bert.embeddings.position_embeddings.weight");
-        _embedNormWeight = LoadArray(file, "bert.embeddings.LayerNorm.weight");
-        _embedNormBias = LoadArray(file, "bert.embeddings.LayerNorm.bias");
-
-        _mappingWeight = LoadArray(file, "bert.encoder.embedding_hidden_mapping_in.weight");
-        _mappingBias = LoadArray(file, "bert.encoder.embedding_hidden_mapping_in.bias");
-
-        string prefix = "bert.encoder.albert_layer_groups.0.albert_layers.0.";
-        _queryWeight = LoadArray(file, prefix + "attention.query.weight");
-        _queryBias = LoadArray(file, prefix + "attention.query.bias");
-        _keyWeight = LoadArray(file, prefix + "attention.key.weight");
-        _keyBias = LoadArray(file, prefix + "attention.key.bias");
-        _valueWeight = LoadArray(file, prefix + "attention.value.weight");
-        _valueBias = LoadArray(file, prefix + "attention.value.bias");
-        _denseWeight = LoadArray(file, prefix + "attention.dense.weight");
-        _denseBias = LoadArray(file, prefix + "attention.dense.bias");
-        _attnNormWeight = LoadArray(file, prefix + "attention.LayerNorm.weight");
-        _attnNormBias = LoadArray(file, prefix + "attention.LayerNorm.bias");
-
-        _ffnWeight = LoadArray(file, prefix + "ffn.weight");
-        _ffnBias = LoadArray(file, prefix + "ffn.bias");
-        _ffnOutWeight = LoadArray(file, prefix + "ffn_output.weight");
-        _ffnOutBias = LoadArray(file, prefix + "ffn_output.bias");
-        _fullNormWeight = LoadArray(file, prefix + "full_layer_layer_norm.weight");
-        _fullNormBias = LoadArray(file, prefix + "full_layer_layer_norm.bias");
-
-        _bertEncoderWeight = LoadArray(file, "bert_encoder.weight");
-        _bertEncoderBias = LoadArray(file, "bert_encoder.bias");
     }
 
-    private static float[] LoadArray(SafetensorsFile file, string tensorName)
-        => KittenSafetensorsLoader.LoadFloat32Array(file, tensorName);
+    public AlbertEncoder(SafetensorsFile file, KittenConfig? config)
+    {
+        bool allowHalf = config?.AllowHalfPrecisionWeights ?? false;
+
+        _wordEmbeddings = LoadArray(file, "bert.embeddings.word_embeddings.weight", allowHalf);
+        _tokenTypeEmbeddings = LoadArray(file, "bert.embeddings.token_type_embeddings.weight", allowHalf);
+        _positionEmbeddings = LoadArray(file, "bert.embeddings.position_embeddings.weight", allowHalf);
+        _embedNormWeight = LoadArray(file, "bert.embeddings.LayerNorm.weight", allowHalf);
+        _embedNormBias = LoadArray(file, "bert.embeddings.LayerNorm.bias", allowHalf);
+
+        _mappingWeight = LoadArray(file, "bert.encoder.embedding_hidden_mapping_in.weight", allowHalf);
+        _mappingBias = LoadArray(file, "bert.encoder.embedding_hidden_mapping_in.bias", allowHalf);
+
+        string prefix = "bert.encoder.albert_layer_groups.0.albert_layers.0.";
+        _queryWeight = LoadArray(file, prefix + "attention.query.weight", allowHalf);
+        _queryBias = LoadArray(file, prefix + "attention.query.bias", allowHalf);
+        _keyWeight = LoadArray(file, prefix + "attention.key.weight", allowHalf);
+        _keyBias = LoadArray(file, prefix + "attention.key.bias", allowHalf);
+        _valueWeight = LoadArray(file, prefix + "attention.value.weight", allowHalf);
+        _valueBias = LoadArray(file, prefix + "attention.value.bias", allowHalf);
+        _denseWeight = LoadArray(file, prefix + "attention.dense.weight", allowHalf);
+        _denseBias = LoadArray(file, prefix + "attention.dense.bias", allowHalf);
+        _attnNormWeight = LoadArray(file, prefix + "attention.LayerNorm.weight", allowHalf);
+        _attnNormBias = LoadArray(file, prefix + "attention.LayerNorm.bias", allowHalf);
+
+        _ffnWeight = LoadArray(file, prefix + "ffn.weight", allowHalf);
+        _ffnBias = LoadArray(file, prefix + "ffn.bias", allowHalf);
+        _ffnOutWeight = LoadArray(file, prefix + "ffn_output.weight", allowHalf);
+        _ffnOutBias = LoadArray(file, prefix + "ffn_output.bias", allowHalf);
+        _fullNormWeight = LoadArray(file, prefix + "full_layer_layer_norm.weight", allowHalf);
+        _fullNormBias = LoadArray(file, prefix + "full_layer_layer_norm.bias", allowHalf);
+
+        _bertEncoderWeight = LoadArray(file, "bert_encoder.weight", allowHalf);
+        _bertEncoderBias = LoadArray(file, "bert_encoder.bias", allowHalf);
+
+        var wordShape = file.Tensors["bert.embeddings.word_embeddings.weight"].Shape;
+        var posShape = file.Tensors["bert.embeddings.position_embeddings.weight"].Shape;
+        var mapShape = file.Tensors["bert.encoder.embedding_hidden_mapping_in.weight"].Shape;
+        var ffnShape = file.Tensors[prefix + "ffn.weight"].Shape;
+        var outShape = file.Tensors["bert_encoder.weight"].Shape;
+
+        VocabSize = checked((int)wordShape[0]);
+        EmbedDim = checked((int)wordShape[1]);
+        MaxPos = checked((int)posShape[0]);
+        HiddenDim = checked((int)mapShape[0]);
+        FfnDim = checked((int)ffnShape[0]);
+        OutputDim = checked((int)outShape[0]);
+        NumLayers = config?.BertNumLayers > 0 ? config.BertNumLayers : 12;
+
+        int reqHeads = config?.BertNHeads > 0 ? config.BertNHeads : 12;
+        if (HiddenDim % reqHeads != 0)
+        {
+            reqHeads = Math.Max(1, HiddenDim / 64);
+            while (reqHeads > 1 && HiddenDim % reqHeads != 0) reqHeads--;
+        }
+        NumHeads = reqHeads;
+        HeadDim = HiddenDim / NumHeads;
+    }
+
+    private static float[] LoadArray(SafetensorsFile file, string tensorName, bool allowHalf)
+        => KittenSafetensorsLoader.LoadFloatArray(file, tensorName, allowHalfPrecision: allowHalf);
 
     /// <summary>
     /// Forward pass through ALBERT transformer encoder.
-    /// Returns output tensor [seqLen, 128].
+    /// Returns output tensor <c>[seqLen, OutputDim]</c>.
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public float[] Forward(ReadOnlySpan<int> inputIds)
     {
         int seqLen = inputIds.Length;
@@ -99,146 +136,166 @@ public sealed class AlbertEncoder
         int embLen = checked(seqLen * EmbedDim);
         int hiddenLen = checked(seqLen * HiddenDim);
         int ffnLen = checked(seqLen * FfnDim);
+        int outLen = checked(seqLen * OutputDim);
 
-        var pool = ArrayPool<float>.Shared;
-        float[] emb = pool.Rent(embLen);
-        float[] hidden = pool.Rent(hiddenLen);
-        float[] q = pool.Rent(hiddenLen);
-        float[] k = pool.Rent(hiddenLen);
-        float[] v = pool.Rent(hiddenLen);
-        float[] ctx = pool.Rent(hiddenLen);
-        float[] denseOut = pool.Rent(hiddenLen);
-        float[] attnNorm = pool.Rent(hiddenLen);
-        float[] ffnMid = pool.Rent(ffnLen);
-        float[] ffnOut = pool.Rent(hiddenLen);
-        float[] scores = pool.Rent(seqLen);
+        using var embBuf = AudioScratchPool.Rent(embLen);
+        using var hiddenBuf = AudioScratchPool.Rent(hiddenLen);
+        using var qBuf = AudioScratchPool.Rent(hiddenLen);
+        using var kBuf = AudioScratchPool.Rent(hiddenLen);
+        using var vBuf = AudioScratchPool.Rent(hiddenLen);
+        using var ctxBuf = AudioScratchPool.Rent(hiddenLen);
+        using var denseOutBuf = AudioScratchPool.Rent(hiddenLen);
+        using var attnNormBuf = AudioScratchPool.Rent(hiddenLen);
+        using var ffnMidBuf = AudioScratchPool.Rent(ffnLen);
+        using var ffnOutBuf = AudioScratchPool.Rent(hiddenLen);
 
-        try
+        Span<float> embSpan = embBuf.Span;
+        Span<float> hiddenSpan = hiddenBuf.Span;
+        Span<float> qSpanAll = qBuf.Span;
+        Span<float> kSpanAll = kBuf.Span;
+        Span<float> vSpanAll = vBuf.Span;
+        Span<float> ctxSpan = ctxBuf.Span;
+        Span<float> denseOutSpan = denseOutBuf.Span;
+        Span<float> attnNormSpan = attnNormBuf.Span;
+        Span<float> ffnMidSpan = ffnMidBuf.Span;
+        Span<float> ffnOutSpan = ffnOutBuf.Span;
+
+        int maxToken = VocabSize - 1;
+        int maxPosIdx = MaxPos - 1;
+
+        // 1. Embeddings: word + type (0) + position
+        for (int i = 0; i < seqLen; i++)
         {
-            Span<float> embSpan = emb.AsSpan(0, embLen);
-            Span<float> hiddenSpan = hidden.AsSpan(0, hiddenLen);
-            Span<float> qSpanAll = q.AsSpan(0, hiddenLen);
-            Span<float> kSpanAll = k.AsSpan(0, hiddenLen);
-            Span<float> vSpanAll = v.AsSpan(0, hiddenLen);
-            Span<float> ctxSpan = ctx.AsSpan(0, hiddenLen);
-            Span<float> denseOutSpan = denseOut.AsSpan(0, hiddenLen);
-            Span<float> attnNormSpan = attnNorm.AsSpan(0, hiddenLen);
-            Span<float> ffnMidSpan = ffnMid.AsSpan(0, ffnLen);
-            Span<float> ffnOutSpan = ffnOut.AsSpan(0, hiddenLen);
-            Span<float> scoresSpan = scores.AsSpan(0, seqLen);
+            int token = Math.Clamp(inputIds[i], 0, maxToken);
+            int pos = Math.Clamp(i, 0, maxPosIdx);
 
-            // 1. Embeddings: word + type (0) + position
-            for (int i = 0; i < seqLen; i++)
+            int embOffset = i * EmbedDim;
+            int wordOffset = token * EmbedDim;
+            int posOffset = pos * EmbedDim;
+
+            for (int d = 0; d < EmbedDim; d++)
             {
-                int token = Math.Clamp(inputIds[i], 0, 177);
-                int pos = Math.Clamp(i, 0, 511);
-
-                int embOffset = i * EmbedDim;
-                int wordOffset = token * EmbedDim;
-                int posOffset = pos * EmbedDim;
-
-                for (int d = 0; d < EmbedDim; d++)
-                {
-                    embSpan[embOffset + d] = _wordEmbeddings[wordOffset + d] +
-                                             _tokenTypeEmbeddings[d] +
-                                             _positionEmbeddings[posOffset + d];
-                }
+                embSpan[embOffset + d] = _wordEmbeddings[wordOffset + d] +
+                                         _tokenTypeEmbeddings[d] +
+                                         _positionEmbeddings[posOffset + d];
             }
-
-            // LayerNorm over embeddings
-            KittenTensorOps.LayerNorm(embSpan, _embedNormWeight, _embedNormBias, embSpan, seqLen, EmbedDim);
-
-            // 2. Embedding to Hidden Mapping (128 -> 768)
-            KittenTensorOps.BatchLinear(embSpan, _mappingWeight, _mappingBias, hiddenSpan, seqLen, EmbedDim, HiddenDim);
-
-            float scale = 1.0f / MathF.Sqrt(HeadDim); // 1.0 / 8.0 = 0.125f
-
-            // 3. 12 Shared Transformer Layers
-            for (int layer = 0; layer < NumLayers; layer++)
-            {
-                // Project Q, K, V
-                KittenTensorOps.BatchLinear(hiddenSpan, _queryWeight, _queryBias, qSpanAll, seqLen, HiddenDim, HiddenDim);
-                KittenTensorOps.BatchLinear(hiddenSpan, _keyWeight, _keyBias, kSpanAll, seqLen, HiddenDim, HiddenDim);
-                KittenTensorOps.BatchLinear(hiddenSpan, _valueWeight, _valueBias, vSpanAll, seqLen, HiddenDim, HiddenDim);
-
-                // Multi-head self-attention
-                for (int h = 0; h < NumHeads; h++)
-                {
-                    int headOffset = h * HeadDim;
-
-                    for (int qi = 0; qi < seqLen; qi++)
-                    {
-                        int qIdx = qi * HiddenDim + headOffset;
-                        var qSlice = qSpanAll.Slice(qIdx, HeadDim);
-
-                        for (int ki = 0; ki < seqLen; ki++)
-                        {
-                            int kIdx = ki * HiddenDim + headOffset;
-                            var kSlice = kSpanAll.Slice(kIdx, HeadDim);
-                            scoresSpan[ki] = KittenTensorOps.Dot(qSlice, kSlice) * scale;
-                        }
-
-                        // Softmax across keys for token qi (strictly sliced to seqLen!)
-                        KittenTensorOps.Softmax(scoresSpan);
-
-                        // Weighted sum of V
-                        int outIdx = qi * HiddenDim + headOffset;
-                        for (int d = 0; d < HeadDim; d++)
-                        {
-                            float sum = 0f;
-                            for (int ki = 0; ki < seqLen; ki++)
-                            {
-                                sum += scoresSpan[ki] * vSpanAll[ki * HiddenDim + headOffset + d];
-                            }
-                            ctxSpan[outIdx + d] = sum;
-                        }
-                    }
-                }
-
-                // Attention dense projection + residual add with hidden
-                KittenTensorOps.BatchLinear(ctxSpan, _denseWeight, _denseBias, denseOutSpan, seqLen, HiddenDim, HiddenDim);
-                for (int i = 0; i < hiddenLen; i++)
-                {
-                    denseOutSpan[i] += hiddenSpan[i];
-                }
-
-                // LayerNorm after attention
-                KittenTensorOps.LayerNorm(denseOutSpan, _attnNormWeight, _attnNormBias, attnNormSpan, seqLen, HiddenDim);
-
-                // FFN: 768 -> 2048 -> GELU -> 768
-                KittenTensorOps.BatchLinear(attnNormSpan, _ffnWeight, _ffnBias, ffnMidSpan, seqLen, HiddenDim, FfnDim);
-                KittenTensorOps.GeluInPlace(ffnMidSpan);
-                KittenTensorOps.BatchLinear(ffnMidSpan, _ffnOutWeight, _ffnOutBias, ffnOutSpan, seqLen, FfnDim, HiddenDim);
-
-                // Residual add with attnNorm
-                for (int i = 0; i < hiddenLen; i++)
-                {
-                    ffnOutSpan[i] += attnNormSpan[i];
-                }
-
-                // LayerNorm after FFN -> becomes hidden for next layer
-                KittenTensorOps.LayerNorm(ffnOutSpan, _fullNormWeight, _fullNormBias, hiddenSpan, seqLen, HiddenDim);
-            }
-
-            // 4. Output projection: 768 -> 128
-            float[] output = new float[embLen];
-            KittenTensorOps.BatchLinear(hiddenSpan, _bertEncoderWeight, _bertEncoderBias, output, seqLen, HiddenDim, EmbedDim);
-
-            return output;
         }
-        finally
+
+        KittenTensorOps.LayerNorm(embSpan, _embedNormWeight, _embedNormBias, embSpan, seqLen, EmbedDim);
+
+        // 2. Embedding to Hidden Mapping
+        KittenTensorOps.BatchLinear(embSpan, _mappingWeight, _mappingBias, hiddenSpan, seqLen, EmbedDim, HiddenDim);
+
+        float scale = 1.0f / MathF.Sqrt(HeadDim);
+
+        // 3. Shared Transformer Layers
+        for (int layer = 0; layer < NumLayers; layer++)
         {
-            pool.Return(scores);
-            pool.Return(ffnOut);
-            pool.Return(ffnMid);
-            pool.Return(attnNorm);
-            pool.Return(denseOut);
-            pool.Return(ctx);
-            pool.Return(v);
-            pool.Return(k);
-            pool.Return(q);
-            pool.Return(hidden);
-            pool.Return(emb);
+            KittenTensorOps.BatchLinear(hiddenSpan, _queryWeight, _queryBias, qSpanAll, seqLen, HiddenDim, HiddenDim);
+            KittenTensorOps.BatchLinear(hiddenSpan, _keyWeight, _keyBias, kSpanAll, seqLen, HiddenDim, HiddenDim);
+            KittenTensorOps.BatchLinear(hiddenSpan, _valueWeight, _valueBias, vSpanAll, seqLen, HiddenDim, HiddenDim);
+
+            // Parallel multi-head self-attention with contiguous SIMD FMA V-accumulation
+            ExecuteMultiHeadAttention(qBuf.RawArray, kBuf.RawArray, vBuf.RawArray, ctxBuf.RawArray, seqLen, scale);
+
+            KittenTensorOps.BatchLinear(ctxSpan, _denseWeight, _denseBias, denseOutSpan, seqLen, HiddenDim, HiddenDim);
+            SimdAudioMath.AddInPlace(denseOutSpan, hiddenSpan);
+            KittenTensorOps.LayerNorm(denseOutSpan, _attnNormWeight, _attnNormBias, attnNormSpan, seqLen, HiddenDim);
+
+            KittenTensorOps.BatchLinear(attnNormSpan, _ffnWeight, _ffnBias, ffnMidSpan, seqLen, HiddenDim, FfnDim);
+            KittenTensorOps.GeluInPlace(ffnMidSpan);
+            KittenTensorOps.BatchLinear(ffnMidSpan, _ffnOutWeight, _ffnOutBias, ffnOutSpan, seqLen, FfnDim, HiddenDim);
+
+            SimdAudioMath.AddInPlace(ffnOutSpan, attnNormSpan);
+            KittenTensorOps.LayerNorm(ffnOutSpan, _fullNormWeight, _fullNormBias, hiddenSpan, seqLen, HiddenDim);
+        }
+
+        // 4. Final output projection: HiddenDim -> OutputDim
+        float[] output = new float[outLen];
+        KittenTensorOps.BatchLinear(hiddenSpan, _bertEncoderWeight, _bertEncoderBias, output, seqLen, HiddenDim, OutputDim);
+        return output;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private void ExecuteMultiHeadAttention(float[] qArr, float[] kArr, float[] vArr, float[] ctxArr, int seqLen, float scale)
+    {
+        int numHeads = NumHeads;
+        int headDim = HeadDim;
+        int hiddenDim = HiddenDim;
+
+        fixed (float* pQ = qArr, pK = kArr, pV = vArr, pCtx = ctxArr)
+        {
+            float* qPtr = pQ, kPtr = pK, vPtr = pV, ctxPtr = pCtx;
+
+            if (numHeads >= 2 && seqLen >= 8)
+            {
+                Parallel.For(0, numHeads, h =>
+                {
+                    RunAttentionHead(qPtr, kPtr, vPtr, ctxPtr, h, seqLen, headDim, hiddenDim, scale);
+                });
+            }
+            else
+            {
+                for (int h = 0; h < numHeads; h++)
+                {
+                    RunAttentionHead(qPtr, kPtr, vPtr, ctxPtr, h, seqLen, headDim, hiddenDim, scale);
+                }
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void RunAttentionHead(
+        float* qPtr,
+        float* kPtr,
+        float* vPtr,
+        float* ctxPtr,
+        int head,
+        int seqLen,
+        int headDim,
+        int hiddenDim,
+        float scale)
+    {
+        int headOffset = head * headDim;
+        using var scoresBuf = AudioScratchPool.Rent(seqLen);
+        Span<float> scores = scoresBuf.Span;
+
+        for (int qi = 0; qi < seqLen; qi++)
+        {
+            float* qRow = qPtr + (nint)qi * hiddenDim + headOffset;
+            for (int ki = 0; ki < seqLen; ki++)
+            {
+                float* kRow = kPtr + (nint)ki * hiddenDim + headOffset;
+                scores[ki] = KittenTensorOps.DotPtr(qRow, kRow, headDim) * scale;
+            }
+
+            SimdAudioMath.SoftmaxInPlace(scores);
+
+            float* outRow = ctxPtr + (nint)qi * hiddenDim + headOffset;
+            new Span<float>(outRow, headDim).Clear();
+
+            for (int ki = 0; ki < seqLen; ki++)
+            {
+                float w = scores[ki];
+                if (w == 0.0f) continue;
+                float* vRow = vPtr + (nint)ki * hiddenDim + headOffset;
+
+                int d = 0;
+                if (Vector512.IsHardwareAccelerated && headDim >= 16)
+                {
+                    var vW = Vector512.Create(w);
+                    for (; d <= headDim - 16; d += 16)
+                        Vector512.FusedMultiplyAdd(Vector512.Load(vRow + d), vW, Vector512.Load(outRow + d)).Store(outRow + d);
+                }
+                if (Vector256.IsHardwareAccelerated && d <= headDim - 8)
+                {
+                    var vW = Vector256.Create(w);
+                    for (; d <= headDim - 8; d += 8)
+                        Vector256.FusedMultiplyAdd(Vector256.Load(vRow + d), vW, Vector256.Load(outRow + d)).Store(outRow + d);
+                }
+                for (; d < headDim; d++)
+                    outRow[d] += w * vRow[d];
+            }
         }
     }
 }

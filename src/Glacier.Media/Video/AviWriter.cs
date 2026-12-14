@@ -8,8 +8,8 @@ using Glacier.Media;
 
 /// <summary>
 /// Pure C# .NET 10 Audio Video Interleave (AVI) Container Serializer.
-/// Encodes raw 24-bit RGB frames into a standard RIFF/AVI container stream with
-/// index tables (idx1), compatible with standard desktop and mobile media players.
+/// Supports uncompressed 24-bit DIB RGB and compressed Motion-JPEG (<c>MJPG</c>) RIFF/AVI container streams
+/// with <c>idx1</c> keyframe index tables, compatible with standard desktop and mobile media players.
 /// </summary>
 public static class AviWriter
 {
@@ -146,6 +146,155 @@ public static class AviWriter
         }
 
         // 5. Update RIFF File Length
+        long totalLength = fs.Length;
+        fs.Seek(riffLengthPos, SeekOrigin.Begin);
+        bw.Write((uint)(totalLength - 8));
+    }
+
+    /// <summary>
+    /// Encodes 24-bit RGB frames into a Motion-JPEG (<c>MJPG</c>) RIFF/AVI container using pure-C#
+    /// <see cref="MjpegEncoder"/> (typically 10x-20x smaller than uncompressed RGB AVI).
+    /// </summary>
+    public static void SaveMjpegAvi(
+        string filePath,
+        IReadOnlyList<byte[]> frames,
+        int width,
+        int height,
+        int fps = 16,
+        int quality = 85,
+        bool subsample420 = true)
+    {
+        if (frames == null || frames.Count == 0)
+            throw new ArgumentException("Frames collection must contain at least one frame.", nameof(frames));
+        if (width <= 0 || height <= 0)
+            throw new ArgumentOutOfRangeException(nameof(width), "AVI dimensions must be positive.");
+
+        // Encode all frames to Baseline JPEG in parallel
+        byte[][] jpegFrames = new byte[frames.Count][];
+        System.Threading.Tasks.Parallel.For(0, frames.Count, f =>
+        {
+            jpegFrames[f] = MjpegEncoder.EncodeFrame(frames[f], width, height, quality, subsample420);
+        });
+
+        int maxFrameSize = 0;
+        for (int f = 0; f < jpegFrames.Length; f++)
+        {
+            if (jpegFrames[f].Length > maxFrameSize) maxFrameSize = jpegFrames[f].Length;
+        }
+
+        uint clampedFps = (uint)Math.Clamp(fps, 1, 120);
+        uint microSecPerFrame = 1_000_000u / clampedFps;
+
+        using var fs = new FileStream(filePath, FileMode.Create, FileAccess.Write, FileShare.None);
+        using var bw = new BinaryWriter(fs);
+
+        // 1. RIFF Header placeholder
+        bw.Write("RIFF"u8);
+        long riffLengthPos = fs.Position;
+        bw.Write((uint)0);
+        bw.Write("AVI "u8);
+
+        // 2. Main Header LIST 'hdrl'
+        using (RiffScope.StartList(fs, bw, "hdrl"u8))
+        {
+            using (RiffScope.StartChunk(fs, bw, "avih"u8))
+            {
+                bw.Write(microSecPerFrame);
+                bw.Write((uint)(maxFrameSize * clampedFps));
+                bw.Write((uint)0);
+                bw.Write((uint)0x10);                              // AVIF_HASINDEX
+                bw.Write((uint)frames.Count);
+                bw.Write((uint)0);
+                bw.Write((uint)1);
+                bw.Write((uint)maxFrameSize);
+                bw.Write((uint)width);
+                bw.Write((uint)height);
+                bw.Write((uint)0); bw.Write((uint)0);
+                bw.Write((uint)0); bw.Write((uint)0);
+            }
+
+            using (RiffScope.StartList(fs, bw, "strl"u8))
+            {
+                using (RiffScope.StartChunk(fs, bw, "strh"u8))
+                {
+                    bw.Write("vids"u8);
+                    bw.Write("MJPG"u8);
+                    bw.Write((uint)0);
+                    bw.Write((ushort)0);
+                    bw.Write((ushort)0);
+                    bw.Write((uint)0);
+                    bw.Write((uint)1);
+                    bw.Write(clampedFps);
+                    bw.Write((uint)0);
+                    bw.Write((uint)frames.Count);
+                    bw.Write((uint)maxFrameSize);
+                    bw.Write((uint)Math.Clamp(quality * 100, 0, 10000));
+                    bw.Write((uint)0);
+                    bw.Write((short)0); bw.Write((short)0);
+                    bw.Write((short)width); bw.Write((short)height);
+                }
+
+                using (RiffScope.StartChunk(fs, bw, "strf"u8))
+                {
+                    bw.Write((uint)40);
+                    bw.Write(width);
+                    bw.Write(height);
+                    bw.Write((ushort)1);
+                    bw.Write((ushort)24);
+                    bw.Write("MJPG"u8);                            // biCompression = MJPG FourCC
+                    bw.Write((uint)(width * height * 3));
+                    bw.Write(0); bw.Write(0);
+                    bw.Write((uint)0); bw.Write((uint)0);
+                }
+            }
+        }
+
+        // 3. 'movi' LIST with variable-length 00dc JPEG chunks (word-aligned)
+        var indexEntries = ArrayPool<(uint offset, uint size)>.Shared.Rent(frames.Count);
+        try
+        {
+            long moviBasePos;
+            using (RiffScope.StartList(fs, bw, "movi"u8))
+            {
+                moviBasePos = fs.Position;
+
+                for (int f = 0; f < jpegFrames.Length; f++)
+                {
+                    byte[] jf = jpegFrames[f];
+                    long chunkStart = fs.Position;
+                    uint relativeOffset = (uint)(chunkStart - moviBasePos);
+
+                    bw.Write("00dc"u8);
+                    bw.Write((uint)jf.Length);
+                    fs.Write(jf, 0, jf.Length);
+                    if ((jf.Length & 1) != 0)
+                    {
+                        bw.Write((byte)0); // RIFF word-alignment pad byte
+                    }
+
+                    indexEntries[f] = (relativeOffset, (uint)jf.Length);
+                }
+            }
+
+            // 4. 'idx1' Keyframe Index
+            using (RiffScope.StartChunk(fs, bw, "idx1"u8))
+            {
+                const uint flags = 0x10; // AVIIF_KEYFRAME
+                for (int f = 0; f < jpegFrames.Length; f++)
+                {
+                    bw.Write("00dc"u8);
+                    bw.Write(flags);
+                    bw.Write(indexEntries[f].offset);
+                    bw.Write(indexEntries[f].size);
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<(uint offset, uint size)>.Shared.Return(indexEntries);
+        }
+
+        // 5. Patch RIFF File Length
         long totalLength = fs.Length;
         fs.Seek(riffLengthPos, SeekOrigin.Begin);
         bw.Write((uint)(totalLength - 8));

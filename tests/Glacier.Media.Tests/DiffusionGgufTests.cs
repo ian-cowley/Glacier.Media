@@ -59,13 +59,13 @@ public class DiffusionGgufTests
     }
 #pragma warning restore GLACIER_EXP001
 
-    [Fact]
+    [LocalModelFact("flux1-schnell-Q4_K_S.gguf")]
     public void InspectFluxSchnellTensors()
     {
-        string path = @"C:\Users\spuri\source\repos\PolarsPlus\Glacier.Inference\models\flux1-schnell-Q4_K_S.gguf";
-        if (!File.Exists(path)) return;
+        string path = LocalModelFactAttribute.ResolveRequired("flux1-schnell-Q4_K_S.gguf");
 
         using var gguf = GgufFile.Open(path);
+        Assert.NotEmpty(gguf.Tensors);
         string report = $"[FLUX GGUF] Arch: {gguf.Architecture}, Tensors: {gguf.Tensors.Count}\n";
         foreach (var kvp in gguf.Tensors.Take(25))
         {
@@ -76,8 +76,7 @@ public class DiffusionGgufTests
             report += $"  {kvp.Key} => Type={kvp.Value.Type}, Dims=[{string.Join(", ", kvp.Value.Dimensions)}]\n";
         }
         report += "\n[CLIP_L SAFETENSORS]\n";
-        string clipPath = @"C:\Users\spuri\source\repos\PolarsPlus\Glacier.Inference\models\clip_l.safetensors";
-        if (File.Exists(clipPath))
+        if (LocalModelFactAttribute.TryResolve("clip_l.safetensors", out string clipPath))
         {
             using var clip = Glacier.Inference.Format.SafetensorsFile.Open(clipPath);
             report += $"Tensors count: {clip.Tensors.Count}\n";
@@ -89,12 +88,10 @@ public class DiffusionGgufTests
             {
                 report += $"  {kvp.Key} => Dims=[{string.Join(", ", kvp.Value.Shape)}], Dtype={kvp.Value.Dtype}\n";
             }
-
         }
 
         report += "\n[T5XXL GGUF]\n";
-        string t5Path = @"C:\Users\spuri\source\repos\PolarsPlus\Glacier.Inference\models\t5xxl.gguf";
-        if (File.Exists(t5Path))
+        if (LocalModelFactAttribute.TryResolve("t5xxl.gguf", out string t5Path))
         {
             using var t5 = GgufFile.Open(t5Path);
             report += $"Arch: {t5.Architecture}, Tensors: {t5.Tensors.Count}, Dim: {t5.EmbeddingLength}\n";
@@ -103,18 +100,26 @@ public class DiffusionGgufTests
                 report += $"  {kvp.Key} => Type={kvp.Value.Type}, Dims=[{string.Join(", ", kvp.Value.Dimensions)}]\n";
             }
         }
-        File.WriteAllText(@"C:\Users\spuri\source\repos\PolarsPlus\Glacier.Inference\flux_tensors.txt", report);
+
+        string outReport = Path.Combine(Path.GetTempPath(), $"glacier_flux_tensors_{Guid.NewGuid():N}.txt");
+        try
+        {
+            File.WriteAllText(outReport, report);
+            Assert.True(new FileInfo(outReport).Length > 0);
+        }
+        finally
+        {
+            if (File.Exists(outReport)) File.Delete(outReport);
+        }
     }
 
-    [Fact]
+    [LocalModelFact("flux1-schnell-Q4_K_S.gguf", "ae.safetensors", "clip_l.safetensors", "t5xxl.gguf")]
     public void DiffusionGgufPipeline_RunsFluxSchnellRealModelEndToEnd()
     {
-        string fluxPath = @"C:\Users\spuri\source\repos\PolarsPlus\Glacier.Inference\models\flux1-schnell-Q4_K_S.gguf";
-        string aePath = @"C:\Users\spuri\source\repos\PolarsPlus\Glacier.Inference\models\ae.safetensors";
-        string clipPath = @"C:\Users\spuri\source\repos\PolarsPlus\Glacier.Inference\models\clip_l.safetensors";
-        string t5Path = @"C:\Users\spuri\source\repos\PolarsPlus\Glacier.Inference\models\t5xxl.gguf";
-
-        if (!File.Exists(fluxPath) || !File.Exists(aePath)) return;
+        string fluxPath = LocalModelFactAttribute.ResolveRequired("flux1-schnell-Q4_K_S.gguf");
+        string aePath = LocalModelFactAttribute.ResolveRequired("ae.safetensors");
+        string clipPath = LocalModelFactAttribute.ResolveRequired("clip_l.safetensors");
+        string t5Path = LocalModelFactAttribute.ResolveRequired("t5xxl.gguf");
 
         using var model = DiffusionGgufModel.Open(fluxPath);
         using var pipeline = new DiffusionGgufPipeline(model, vaeSafetensorsPath: aePath, clipSafetensorsPath: clipPath, t5GgufPath: t5Path);
@@ -135,24 +140,29 @@ public class DiffusionGgufTests
         Assert.Equal(steps, result.Steps);
         Assert.Equal(w * h * 3, result.RgbPixels.Length);
 
-        string outPng = @"C:\Users\spuri\source\repos\PolarsPlus\Glacier.Inference\flux_crystal_orb.png";
-        Glacier.Media.Image.PngWriter.SavePng24(outPng, result.RgbPixels, w, h);
+        string outPng = Path.Combine(Path.GetTempPath(), $"glacier_flux_crystal_orb_{Guid.NewGuid():N}.png");
+        try
+        {
+            Glacier.Media.Image.PngWriter.SavePng24(outPng, result.RgbPixels, w, h);
 
-        Assert.True(File.Exists(outPng));
-        var fileInfo = new FileInfo(outPng);
-        Assert.True(fileInfo.Length > 1000);
-        Console.WriteLine($"[GENERATION SUCCESS] Output written to {outPng}, size: {fileInfo.Length} bytes, elapsed: {result.ElapsedMilliseconds} ms");
+            Assert.True(File.Exists(outPng));
+            var fileInfo = new FileInfo(outPng);
+            Assert.True(fileInfo.Length > 1000);
+            Console.WriteLine($"[GENERATION SUCCESS] Output written to {outPng}, size: {fileInfo.Length} bytes, elapsed: {result.ElapsedMilliseconds} ms");
+        }
+        finally
+        {
+            if (File.Exists(outPng)) File.Delete(outPng);
+        }
     }
 
-    [Fact]
+    [LocalModelFact("flux1-schnell-Q4_K_S.gguf", "ae.safetensors", "clip_l.safetensors", "t5xxl.gguf")]
     public void DiffusionGgufPipeline_RunsFluxSchnell512x512()
     {
-        string fluxPath = @"C:\Users\spuri\source\repos\PolarsPlus\Glacier.Inference\models\flux1-schnell-Q4_K_S.gguf";
-        string aePath = @"C:\Users\spuri\source\repos\PolarsPlus\Glacier.Inference\models\ae.safetensors";
-        string clipPath = @"C:\Users\spuri\source\repos\PolarsPlus\Glacier.Inference\models\clip_l.safetensors";
-        string t5Path = @"C:\Users\spuri\source\repos\PolarsPlus\Glacier.Inference\models\t5xxl.gguf";
-
-        if (!File.Exists(fluxPath) || !File.Exists(aePath)) return;
+        string fluxPath = LocalModelFactAttribute.ResolveRequired("flux1-schnell-Q4_K_S.gguf");
+        string aePath = LocalModelFactAttribute.ResolveRequired("ae.safetensors");
+        string clipPath = LocalModelFactAttribute.ResolveRequired("clip_l.safetensors");
+        string t5Path = LocalModelFactAttribute.ResolveRequired("t5xxl.gguf");
 
         using var model = DiffusionGgufModel.Open(fluxPath);
         using var pipeline = new DiffusionGgufPipeline(model, vaeSafetensorsPath: aePath, clipSafetensorsPath: clipPath, t5GgufPath: t5Path);
@@ -169,38 +179,43 @@ public class DiffusionGgufTests
         Assert.Equal(steps, result.Steps);
         Assert.Equal(w * h * 3, result.RgbPixels.Length);
 
-        string outPng = @"C:\Users\spuri\source\repos\PolarsPlus\Glacier.Inference\flux_crystal_orb_512.png";
-        Glacier.Media.Image.PngWriter.SavePng24(outPng, result.RgbPixels, w, h);
+        string outPng = Path.Combine(Path.GetTempPath(), $"glacier_flux_crystal_orb_512_{Guid.NewGuid():N}.png");
+        try
+        {
+            Glacier.Media.Image.PngWriter.SavePng24(outPng, result.RgbPixels, w, h);
 
-        Assert.True(File.Exists(outPng));
-        var fileInfo = new FileInfo(outPng);
-        Assert.True(fileInfo.Length > 1000);
-        Console.WriteLine($"[512x512 GENERATION SUCCESS] Output written to {outPng}, size: {fileInfo.Length} bytes, elapsed: {result.ElapsedMilliseconds} ms");
+            Assert.True(File.Exists(outPng));
+            var fileInfo = new FileInfo(outPng);
+            Assert.True(fileInfo.Length > 1000);
+            Console.WriteLine($"[512x512 GENERATION SUCCESS] Output written to {outPng}, size: {fileInfo.Length} bytes, elapsed: {result.ElapsedMilliseconds} ms");
+        }
+        finally
+        {
+            if (File.Exists(outPng)) File.Delete(outPng);
+        }
     }
 
-    [Fact]
+    [LocalModelFact("flux1-schnell-Q4_K_S.gguf", "ae.safetensors", "clip_l.safetensors", "t5xxl.gguf")]
     public void DiffusionGgufPipeline_Profile512x512SingleStep()
     {
-        string fluxPath = @"C:\Users\spuri\source\repos\PolarsPlus\Glacier.Inference\models\flux1-schnell-Q4_K_S.gguf";
-        string aePath = @"C:\Users\spuri\source\repos\PolarsPlus\Glacier.Inference\models\ae.safetensors";
-        string clipPath = @"C:\Users\spuri\source\repos\PolarsPlus\Glacier.Inference\models\clip_l.safetensors";
-        string t5Path = @"C:\Users\spuri\source\repos\PolarsPlus\Glacier.Inference\models\t5xxl.gguf";
-
-        if (!File.Exists(fluxPath) || !File.Exists(aePath)) return;
+        string fluxPath = LocalModelFactAttribute.ResolveRequired("flux1-schnell-Q4_K_S.gguf");
+        string aePath = LocalModelFactAttribute.ResolveRequired("ae.safetensors");
+        string clipPath = LocalModelFactAttribute.ResolveRequired("clip_l.safetensors");
+        string t5Path = LocalModelFactAttribute.ResolveRequired("t5xxl.gguf");
 
         using var model = DiffusionGgufModel.Open(fluxPath);
         using var pipeline = new DiffusionGgufPipeline(model, vaeSafetensorsPath: aePath, clipSafetensorsPath: clipPath, t5GgufPath: t5Path);
 
         string prompt = "a glowing crystal orb in an enchanted autumn forest";
         var result = pipeline.Generate(prompt, width: 512, height: 512, numSteps: 1, seed: 1337);
+        Assert.Equal(512 * 512 * 3, result.RgbPixels.Length);
         Console.WriteLine($"[PROFILE 1-STEP TOTAL] Elapsed: {result.ElapsedMilliseconds} ms");
     }
 
-    [Fact]
+    [LocalModelFact("t5xxl.gguf")]
     public void FluxT5Encoder_EncodesPromptSuccessfully()
     {
-        string t5Path = @"C:\Users\spuri\source\repos\PolarsPlus\Glacier.Inference\models\t5xxl.gguf";
-        if (!File.Exists(t5Path)) return;
+        string t5Path = LocalModelFactAttribute.ResolveRequired("t5xxl.gguf");
 
         using var encoder = Glacier.Media.Image.Flux.FluxT5Encoder.Open(t5Path);
         var (tokens, validCount) = encoder.Tokenize("a glowing crystal orb in an enchanted autumn forest", maxTokens: 64);
@@ -341,11 +356,10 @@ public class DiffusionGgufTests
         Assert.True(maxDiff < 1e-3f, $"MaxDiff too high: {maxDiff}");
     }
 
-    [Fact]
+    [LocalModelFact("flux1-schnell-Q4_K_S.gguf")]
     public void FluxDiT_InspectWeightBreakdown()
     {
-        string fluxPath = @"C:\Users\spuri\source\repos\PolarsPlus\Glacier.Inference\models\flux1-schnell-Q4_K_S.gguf";
-        if (!File.Exists(fluxPath)) return;
+        string fluxPath = LocalModelFactAttribute.ResolveRequired("flux1-schnell-Q4_K_S.gguf");
 
         using var gguf = Glacier.Inference.Gguf.GgufFile.Open(fluxPath);
         long doubleBytes = 0;
@@ -366,6 +380,7 @@ public class DiffusionGgufTests
             }
         }
 
+        Assert.True(doubleBytes + singleBytes > 0);
         Console.WriteLine($"[WEIGHT SIZES] Double Blocks: {doubleBytes / (1024 * 1024)} MB, Single Blocks: {singleBytes / (1024 * 1024)} MB, Other: {otherBytes / (1024 * 1024)} MB, Total: {(doubleBytes + singleBytes + otherBytes) / (1024 * 1024)} MB");
         foreach (var kvp in types) Console.WriteLine($"  Weight type {kvp.Key}: {kvp.Value} tensors");
     }
@@ -453,12 +468,11 @@ public class DiffusionGgufTests
         Glacier.Inference.Gpu.CuDriver.ModuleUnload(module);
     }
 
-    [CudaFact(false)]
+    [LocalModelFact("flux1-schnell-Q4_K_S.gguf", RequireCuda = true)]
     [Trait("Hardware", "Gpu")]
     public unsafe void GpuContext_VerifyRealGgufFluxGemm()
     {
-        string fluxPath = @"C:\Users\spuri\source\repos\PolarsPlus\Glacier.Inference\models\flux1-schnell-Q4_K_S.gguf";
-        if (!File.Exists(fluxPath) || !Glacier.Inference.Gpu.GpuContext.IsSupported) return;
+        string fluxPath = LocalModelFactAttribute.ResolveRequired("flux1-schnell-Q4_K_S.gguf");
 
         using var gguf = Glacier.Inference.Gguf.GgufFile.Open(fluxPath);
         var wTensor = gguf.Tensors["double_blocks.0.img_attn.qkv.weight"];

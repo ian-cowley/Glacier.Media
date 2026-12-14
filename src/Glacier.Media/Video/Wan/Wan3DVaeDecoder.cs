@@ -9,7 +9,6 @@ using System.Runtime.Intrinsics;
 using System.Threading.Tasks;
 using Glacier.Inference.Diagnostics;
 using Glacier.Inference.Format;
-using Glacier.Inference.Gpu;
 
 /// <summary>
 /// Production Pure C# 3D Spatio-Temporal Causal Variational Autoencoder (VAE) Decoder for Wan 2.1 Video.
@@ -42,47 +41,27 @@ public unsafe sealed partial class Wan3DVaeDecoder : IDisposable
     ];
 
     public Wan3DVaeDecoder(SafetensorsFile weights, bool enableGpu = true)
+        : this(weights, enableGpu ? MediaDevicePreference.Auto : MediaDevicePreference.Cpu)
+    {
+    }
+
+    public Wan3DVaeDecoder(SafetensorsFile weights, MediaDevicePreference devicePreference)
     {
         ArgumentNullException.ThrowIfNull(weights);
         _weights = weights;
-
-        if (enableGpu && GpuContext.IsSupported)
-        {
-            try
-            {
-                _gpu = new GpuContext(0);
-                byte[] cubin = KernelCompiler.GetOrCompileKernels(_gpu.ArchString);
-                CuDriver.Check(CuDriver.ModuleLoadData(out _gpuModule, cubin), "ModuleLoadData");
-                CuDriver.Check(CuDriver.ModuleGetFunction(out _fnConv2d3x3, _gpuModule, "conv2d_3x3"), "conv2d_3x3");
-                CuDriver.Check(CuDriver.ModuleGetFunction(out _fnConv2d1x1, _gpuModule, "conv2d_1x1"), "conv2d_1x1");
-                CuDriver.Check(CuDriver.ModuleGetFunction(out _fnUpsample2x, _gpuModule, "upsample2x_nearest"), "upsample2x_nearest");
-                CuDriver.Check(CuDriver.ModuleGetFunction(out _fnTensorAdd, _gpuModule, "tensor_add"), "tensor_add");
-                CuDriver.Check(CuDriver.ModuleGetFunction(out _fnVaeClampRgb, _gpuModule, "vae_clamp_rgb"), "vae_clamp_rgb");
-                CuDriver.Check(CuDriver.ModuleGetFunction(out _fnWanRmsNormSilu, _gpuModule, "wan_rmsnorm_silu"), "wan_rmsnorm_silu");
-                CuDriver.Check(CuDriver.ModuleGetFunction(out _fnWanSpatialAttn, _gpuModule, "wan_spatial_attention"), "wan_spatial_attention");
-                GlacierDiagnostics.LogInformation($"[Wan3DVaeDecoder] Initialized CUDA backend on {_gpu.DeviceName} ({_gpu.ArchString}).");
-            }
-            catch (Exception ex)
-            {
-                GlacierDiagnostics.LogWarning($"[Wan3DVaeDecoder] GPU init skipped [{ex.GetType().Name}]: {ex.Message}, falling back to CPU SIMD.", ex);
-                if (_gpuModule != IntPtr.Zero)
-                {
-                    CuDriver.ModuleUnload(_gpuModule);
-                    _gpuModule = IntPtr.Zero;
-                }
-                _gpu?.Dispose();
-                _gpu = null;
-            }
-        }
+        InitializeGpuRuntime(devicePreference);
     }
 
     public static Wan3DVaeDecoder Open(string safetensorsPath, bool enableGpu = true)
+        => Open(safetensorsPath, enableGpu ? MediaDevicePreference.Auto : MediaDevicePreference.Cpu);
+
+    public static Wan3DVaeDecoder Open(string safetensorsPath, MediaDevicePreference devicePreference)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(safetensorsPath);
         var sf = SafetensorsFile.Open(safetensorsPath);
         try
         {
-            return new Wan3DVaeDecoder(sf, enableGpu);
+            return new Wan3DVaeDecoder(sf, devicePreference);
         }
         catch
         {
@@ -701,28 +680,7 @@ public unsafe sealed partial class Wan3DVaeDecoder : IDisposable
         if (!_disposed)
         {
             _disposed = true;
-            if (_gpu != null)
-            {
-                foreach (var kvp in _gpuWeights)
-                {
-                    if (kvp.Value != IntPtr.Zero) _gpu.FreeDevice(kvp.Value);
-                }
-                _gpuWeights.Clear();
-
-                foreach (var kvp in _gpuDeinterleavedWeights)
-                {
-                    if (kvp.Value.W0 != IntPtr.Zero) _gpu.FreeDevice(kvp.Value.W0);
-                    if (kvp.Value.W1 != IntPtr.Zero) _gpu.FreeDevice(kvp.Value.W1);
-                    if (kvp.Value.W2 != IntPtr.Zero) _gpu.FreeDevice(kvp.Value.W2);
-                }
-                _gpuDeinterleavedWeights.Clear();
-
-                if (_gpuModule != IntPtr.Zero)
-                {
-                    CuDriver.ModuleUnload(_gpuModule);
-                }
-                _gpu.Dispose();
-            }
+            DisposeGpuResources();
             _tensorCache.Clear();
             _weights.Dispose();
         }

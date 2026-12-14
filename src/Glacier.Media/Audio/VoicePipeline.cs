@@ -9,10 +9,13 @@ using System.Threading;
 using System.Threading.Tasks;
 using Glacier.Inference.Hardware;
 using Glacier.Media.Audio.Kitten;
+using Glacier.Media.Audio.Streaming;
+using Glacier.Media.Audio.Vad;
 
 /// <summary>
 /// Experimental conversational voice pipeline linking local NPU/Whisper STT (<see cref="WhisperEngine"/>)
-/// with procedural formant TTS (<see cref="KokoroTtsEngine"/>) and optional neural TTS (<see cref="KittenTtsEngine"/>).
+/// with procedural formant TTS (<see cref="KokoroTtsEngine"/>), neural TTS (<see cref="KittenTtsEngine"/>),
+/// streaming clause synthesis, and full-duplex VAD + barge-in <see cref="StreamingVoiceSession"/>.
 /// </summary>
 [Experimental("GLACIER_EXP001")]
 public sealed class VoicePipeline : IDisposable
@@ -29,7 +32,8 @@ public sealed class VoicePipeline : IDisposable
     public WhisperEngine Stt => _stt;
     public KokoroTtsEngine Tts => _tts;
     public KittenTtsEngine? NeuralTts => _kittenTts;
-    public bool IsNeuralSynthesis => _kittenTts != null;
+    public bool IsNeuralSynthesis => _kittenTts != null || _tts.IsNeural;
+    public ISpeechSynthesizer ActiveSynthesizer => (ISpeechSynthesizer?)_kittenTts ?? _tts;
 
     public VoicePipeline()
     {
@@ -143,27 +147,18 @@ public sealed class VoicePipeline : IDisposable
         }
     }
 
-    /// <summary>
-    /// Transcribes 16kHz audio samples into text.
-    /// </summary>
     public string Listen(ReadOnlySpan<float> audio16kHz)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         return _stt.Transcribe(audio16kHz);
     }
 
-    /// <summary>
-    /// Transcribes audio samples at the given sample rate into text.
-    /// </summary>
     public string Listen(ReadOnlySpan<float> audio, int sampleRate, string? language = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         return _stt.Transcribe(audio, sampleRate, language);
     }
 
-    /// <summary>
-    /// Asynchronously transcribes 16kHz audio samples into text.
-    /// </summary>
     public Task<string> ListenAsync(
         ReadOnlyMemory<float> audio16kHz,
         CancellationToken cancellationToken = default)
@@ -172,9 +167,6 @@ public sealed class VoicePipeline : IDisposable
         return _stt.TranscribeAsync(audio16kHz, cancellationToken);
     }
 
-    /// <summary>
-    /// Asynchronously transcribes audio samples at the given sample rate into text.
-    /// </summary>
     public Task<string> ListenAsync(
         ReadOnlyMemory<float> audio,
         int sampleRate,
@@ -184,10 +176,32 @@ public sealed class VoicePipeline : IDisposable
         ObjectDisposedException.ThrowIf(_disposed, this);
         return _stt.TranscribeAsync(audio, sampleRate, language, cancellationToken);
     }
+
+    /// <summary>
+    /// Creates a full-duplex <see cref="StreamingVoiceSession"/> backed by this pipeline's STT and active neural/procedural TTS.
+    /// Defaults to zero-weight <see cref="SpectralVadEngine"/> and <see cref="AudioPlayer.CreateOutputSink"/> if unspecified.
+    /// </summary>
+    public StreamingVoiceSession CreateStreamingSession(
+        Func<string, CancellationToken, IAsyncEnumerable<string>> responseStreamFactory,
+        IVoiceActivityDetector? vad = null,
+        IAudioOutputSink? outputSink = null,
+        SpeechEndpointOptions? endpointOptions = null,
+        TtsSynthesisOptions? ttsOptions = null)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(responseStreamFactory);
+
+        bool ownsVad = vad == null;
+        IVoiceActivityDetector activeVad = vad ?? new SpectralVadEngine(_stt.SampleRate);
+        var endpoint = new SpeechEndpointDetector(activeVad, endpointOptions, ownsVad: ownsVad);
+        IAudioOutputSink sink = outputSink ?? AudioPlayer.CreateOutputSink(ActiveSynthesizer.SampleRate);
+
+        return new StreamingVoiceSession(endpoint, _stt, ActiveSynthesizer, sink, responseStreamFactory, ttsOptions);
+    }
 #pragma warning restore GLACIER_EXP001
 
     /// <summary>
-    /// Synthesizes text into 24kHz audio samples via procedural formant synthesis.
+    /// Synthesizes text into 24 kHz audio samples via <see cref="KokoroTtsEngine"/>.
     /// </summary>
     public float[] Speak(string text, KokoroVoice voice = KokoroVoice.AfHeart, float speed = 1.0f)
     {
@@ -208,17 +222,34 @@ public sealed class VoicePipeline : IDisposable
     }
 
     /// <summary>
+    /// Streams synthesized 24 kHz audio chunks clause-by-clause using the active neural synthesizer (if loaded) or procedural fallback.
+    /// </summary>
+    public IAsyncEnumerable<ReadOnlyMemory<float>> SpeakStreamAsync(
+        string text,
+        TtsSynthesisOptions? options = null,
+        CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        return ActiveSynthesizer.SynthesizeStreamAsync(text, options, cancellationToken);
+    }
+
+    /// <summary>
     /// Synthesizes text directly to a WAV file.
     /// </summary>
     public void SpeakToFile(string text, string outputPath, KokoroVoice voice = KokoroVoice.AfHeart, float speed = 1.0f)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_kittenTts != null)
+        {
+            _kittenTts.SynthesizeToFile(text, outputPath, MapKokoroVoiceToKitten(voice), speed);
+            return;
+        }
         _tts.SynthesizeToFile(text, outputPath, voice, speed);
     }
 
     /// <summary>
     /// Executes a conversational turn: ingests audio, transcribes to text, applies a response delegate,
-    /// and synthesizes spoken response audio.
+    /// and synthesizes spoken response audio (preferring loaded neural <see cref="KittenTtsEngine"/> when available).
     /// </summary>
     public (string TranscribedText, string ResponseText, float[] ResponseAudio) ConversationalTurn(
         ReadOnlySpan<float> userAudio16kHz,
@@ -230,13 +261,14 @@ public sealed class VoicePipeline : IDisposable
 
         string inputPrompt = Listen(userAudio16kHz);
         string response = responseGenerator(inputPrompt);
-        float[] audioOut = Speak(response, voice);
+        float[] audioOut = SynthesizeTurnAudio(response, voice);
 
         return (inputPrompt, response, audioOut);
     }
 
     /// <summary>
-    /// Asynchronously executes a conversational turn using a synchronous response generator.
+    /// Asynchronously executes a conversational turn using a synchronous response generator
+    /// (preferring loaded neural <see cref="KittenTtsEngine"/> when available).
     /// </summary>
     public async Task<(string TranscribedText, string ResponseText, float[] ResponseAudio)> ConversationalTurnAsync(
         ReadOnlyMemory<float> userAudio16kHz,
@@ -249,13 +281,14 @@ public sealed class VoicePipeline : IDisposable
 
         string inputPrompt = await ListenAsync(userAudio16kHz, cancellationToken).ConfigureAwait(false);
         string response = responseGenerator(inputPrompt);
-        float[] audioOut = Speak(response, voice);
+        float[] audioOut = SynthesizeTurnAudio(response, voice);
 
         return (inputPrompt, response, audioOut);
     }
 
     /// <summary>
-    /// Asynchronously executes a conversational turn using an asynchronous response generator.
+    /// Asynchronously executes a conversational turn using an asynchronous response generator
+    /// (preferring loaded neural <see cref="KittenTtsEngine"/> when available).
     /// </summary>
     public async Task<(string TranscribedText, string ResponseText, float[] ResponseAudio)> ConversationalTurnAsync(
         ReadOnlyMemory<float> userAudio16kHz,
@@ -268,9 +301,16 @@ public sealed class VoicePipeline : IDisposable
 
         string inputPrompt = await ListenAsync(userAudio16kHz, cancellationToken).ConfigureAwait(false);
         string response = await responseGenerator(inputPrompt, cancellationToken).ConfigureAwait(false);
-        float[] audioOut = Speak(response, voice);
+        float[] audioOut = SynthesizeTurnAudio(response, voice);
 
         return (inputPrompt, response, audioOut);
+    }
+
+    private float[] SynthesizeTurnAudio(string response, KokoroVoice voice)
+    {
+        if (_kittenTts != null)
+            return _kittenTts.Synthesize(response, MapKokoroVoiceToKitten(voice), speed: 1.0f);
+        return _tts.Synthesize(response, voice);
     }
 
     private static KokoroVoice MapKittenVoiceToKokoro(string? voice)
@@ -289,6 +329,22 @@ public sealed class VoicePipeline : IDisposable
             "leo" => KokoroVoice.AmEric,
             "hugo" => KokoroVoice.BmGeorge,
             _ => KokoroVoice.AfHeart
+        };
+    }
+
+    private static string MapKokoroVoiceToKitten(KokoroVoice voice)
+    {
+        return voice switch
+        {
+            KokoroVoice.AfBella => "bella",
+            KokoroVoice.AfSky => "luna",
+            KokoroVoice.BfEmma => "kiki",
+            KokoroVoice.BfAlice => "rosie",
+            KokoroVoice.AmAdam => "bruno",
+            KokoroVoice.AmMichael => "jasper",
+            KokoroVoice.AmEric => "leo",
+            KokoroVoice.BmGeorge => "hugo",
+            _ => "bella"
         };
     }
 

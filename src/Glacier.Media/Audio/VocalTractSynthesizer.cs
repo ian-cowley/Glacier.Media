@@ -28,25 +28,24 @@ public sealed class VoiceProfile
 
 /// <summary>
 /// High-fidelity acoustic vocal tract synthesizer implementing physical glottal flow dynamics (Liljencrants-Fant / Rosenberg),
-/// cascade recursive digital biquad resonators (F1-F5), nasal anti-resonance zero filters, diphthong formant trajectory glides,
-/// organic micro-perturbations (jitter/shimmer/breathiness), coarticulation smoothing, consonant transient shaping, and lip radiation impedance.
+/// cascade recursive digital biquad resonators (F1-F5) updated at 32-sample control rate (~1.33 ms at 24 kHz),
+/// nasal anti-resonance zero filters, diphthong formant trajectory glides, organic micro-perturbations,
+/// coarticulation smoothing, pause resonator ring-down draining, consonant transient shaping, and lip radiation impedance.
 /// </summary>
 public sealed class VocalTractSynthesizer
 {
     public const int DefaultSampleRate = 24000;
+    private const int ControlRateSamples = 32;
     private readonly int _sampleRate;
 
     public int SampleRate => _sampleRate;
 
     public VocalTractSynthesizer(int sampleRate = DefaultSampleRate)
     {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(sampleRate);
         _sampleRate = sampleRate;
     }
 
-    /// <summary>
-    /// Second-order recursive digital IIR biquad resonator filter.
-    /// Implements unity-DC gain resonator for series cascade vocal tract modeling.
-    /// </summary>
     private struct CascadeResonator
     {
         private float _b1;
@@ -65,7 +64,7 @@ public sealed class VocalTractSynthesizer
 
             _b1 = 2.0f * r * MathF.Cos(theta);
             _b2 = -r * r;
-            _gain = 1.0f - _b1 - _b2; // Unity DC gain: H(1) = 1.0
+            _gain = 1.0f - _b1 - _b2;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -84,9 +83,6 @@ public sealed class VocalTractSynthesizer
         }
     }
 
-    /// <summary>
-    /// Biquad anti-resonator (zero filter) for nasal cavity anti-resonance notch.
-    /// </summary>
     private struct AntiResonator
     {
         private float _a0;
@@ -117,11 +113,14 @@ public sealed class VocalTractSynthesizer
             _x1 = input;
             return output;
         }
+
+        public void Reset()
+        {
+            _x1 = 0.0f;
+            _x2 = 0.0f;
+        }
     }
 
-    /// <summary>
-    /// Bandpass resonator for fricative and aspiration noise shaping.
-    /// </summary>
     private struct BandpassResonator
     {
         private float _b1;
@@ -151,11 +150,18 @@ public sealed class VocalTractSynthesizer
             _y1 = output;
             return output;
         }
+
+        public void Reset()
+        {
+            _y1 = 0.0f;
+            _y2 = 0.0f;
+        }
     }
 
     /// <summary>
     /// Synthesizes high-fidelity 24kHz audio from a sequence of phonetic tokens and voice profile parameters.
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public float[] Render(List<SynthesizedToken> tokens, VoiceProfile profile, float speed = 1.0f)
     {
         if (tokens == null || tokens.Count == 0) return Array.Empty<float>();
@@ -171,7 +177,6 @@ public sealed class VocalTractSynthesizer
         var output = new float[totalSamples];
         int sampleCursor = 0;
 
-        // Series Cascade Resonators: F1 -> F2 -> F3 -> F4 -> F5 (Acoustic Waveguide)
         var r1 = new CascadeResonator();
         var r2 = new CascadeResonator();
         var r3 = new CascadeResonator();
@@ -179,12 +184,9 @@ public sealed class VocalTractSynthesizer
         var r5 = new CascadeResonator();
         var rNasalPole = new CascadeResonator();
         var rNasalZero = new AntiResonator();
-
-        // Parallel Resonators for turbulent friction & plosive bursts
         var rFricative = new BandpassResonator();
         var rBurst = new BandpassResonator();
 
-        // Initial setup
         r1.SetParameters(500, 70, _sampleRate);
         r2.SetParameters(1500, 100, _sampleRate);
         r3.SetParameters(2500, 140, _sampleRate);
@@ -201,15 +203,17 @@ public sealed class VocalTractSynthesizer
         float curF1 = 500f, curF2 = 1500f, curF3 = 2500f;
         float curPitch = profile.BaseF0;
 
-        // Physiological transition time constant (~32ms = 768 samples at 24kHz)
-        const float FormantAlpha = 0.0013f;
-        const float PitchAlpha = 0.0016f;
+        // Control-rate exponential smoothing coefficients equivalent to per-sample 0.0013 / 0.0016 over 32 samples
+        float formantControlAlpha = 1.0f - MathF.Pow(1.0f - 0.0013f, ControlRateSamples);
+        float pitchControlAlpha = 1.0f - MathF.Pow(1.0f - 0.0016f, ControlRateSamples);
 
         var prng = new Random(42);
-
         float oq = profile.OpenQuotient;
         const float K_ret = 6.0f;
         float aRet = (oq * (2.0f / MathF.PI)) / ((1.0f - oq) * (1.0f - MathF.Exp(-K_ret)) / K_ret);
+        float twoPi = 2.0f * MathF.PI;
+        float invTwoPi = 1.0f / twoPi;
+        float invSampleRate = 1.0f / _sampleRate;
 
         for (int tIdx = 0; tIdx < tokens.Count; tIdx++)
         {
@@ -220,18 +224,34 @@ public sealed class VocalTractSynthesizer
 
             if (tok.IsPause)
             {
-                int decay = Math.Min(tokenSamples, 100);
-                for (int s = 0; s < decay && (sampleCursor + s) < totalSamples; s++)
+                // Properly drain acoustic vocal tract resonators with smooth cosine fade-out so pauses never click
+                int drainSamples = Math.Min(tokenSamples, 96);
+                for (int s = 0; s < drainSamples && (sampleCursor + s) < totalSamples; s++)
                 {
-                    float fade = 1.0f - (float)s / decay;
-                    output[sampleCursor + s] *= fade;
+                    float ring = r5.Process(r4.Process(r3.Process(r2.Process(r1.Process(0.0f)))));
+                    float radiated = ring - 0.95f * lipPrev;
+                    lipPrev = ring;
+                    float fade = 0.5f * (1.0f + MathF.Cos(MathF.PI * (s + 1) / drainSamples));
+                    float val = MathF.Tanh(radiated * fade * 0.50f * profile.Warmth);
+                    output[sampleCursor + s] = Math.Clamp(val, -1.0f, 1.0f);
                 }
-                sampleCursor += tokenSamples;
+
+                r1.Reset();
+                r2.Reset();
+                r3.Reset();
+                r4.Reset();
+                r5.Reset();
+                rNasalPole.Reset();
+                rNasalZero.Reset();
+                rFricative.Reset();
+                rBurst.Reset();
+                lipPrev = 0.0f;
                 glottalPhase = 0.0f;
+
+                sampleCursor += tokenSamples;
                 continue;
             }
 
-            // Target formants with voice profile vocal-tract scaling
             float targetStartF1 = spec.F1 * (spec.IsVoiced ? profile.FormantScale : 1.0f);
             float targetStartF2 = spec.F2 * profile.FormantScale;
             float targetStartF3 = spec.F3 * profile.FormantScale;
@@ -247,166 +267,110 @@ public sealed class VocalTractSynthesizer
             r5.SetParameters(targetF5, 220, _sampleRate);
 
             if (spec.IsFricative)
-            {
                 rFricative.SetParameters(spec.FricativeFreq, 1000, _sampleRate);
-            }
 
             bool isPlosive = spec.IsPlosive;
             int closureSamples = isPlosive ? (int)(tokenSamples * 0.60f) : 0;
             int burstSamples = isPlosive ? Math.Min(tokenSamples - closureSamples, (int)(0.006f * _sampleRate)) : 0;
+            float invVotWindow = 1.0f / (0.015f * _sampleRate);
 
             if (isPlosive)
-            {
                 rBurst.SetParameters(spec.FricativeFreq, 900, _sampleRate);
-            }
+
+            int edgeSamples = Math.Min(tokenSamples / 4, 80);
+            float invEdge = edgeSamples > 0 ? 1.0f / edgeSamples : 1.0f;
+            float invTokenSamples = 1.0f / tokenSamples;
+            float vibFreqRad = twoPi * profile.VibratoRate * invSampleRate;
 
             for (int s = 0; s < tokenSamples && (sampleCursor + s) < totalSamples; s++)
             {
-                float tNorm = (float)s / tokenSamples;
-
-                // Diphthong dynamic formant glide across token duration
-                float targetF1 = spec.IsDiphthong ? (targetStartF1 + (targetEndF1 - targetStartF1) * tNorm) : targetStartF1;
-                float targetF2 = spec.IsDiphthong ? (targetStartF2 + (targetEndF2 - targetStartF2) * tNorm) : targetStartF2;
-                float targetF3 = spec.IsDiphthong ? (targetStartF3 + (targetEndF3 - targetStartF3) * tNorm) : targetStartF3;
-
-                // Smooth physiological articulatory tracking
-                curF1 += (targetF1 - curF1) * FormantAlpha;
-                curF2 += (targetF2 - curF2) * FormantAlpha;
-                curF3 += (targetF3 - curF3) * FormantAlpha;
-                curPitch += (targetPitch - curPitch) * PitchAlpha;
-
-                // Update cascade oral resonators
-                r1.SetParameters(curF1, spec.Bandwidth1, _sampleRate);
-                r2.SetParameters(curF2, spec.Bandwidth2, _sampleRate);
-                r3.SetParameters(curF3, spec.Bandwidth3, _sampleRate);
-
-                // --- 1. Glottal Flow Excitation (Liljencrants-Fant derivative) ---
-                float excitation = 0.0f;
-
-                if (spec.IsVoiced)
+                // Update F1/F2/F3 biquads at control rate (every 32 samples = 1.33 ms) instead of 72,000 trig+exp/sec
+                if ((s & (ControlRateSamples - 1)) == 0)
                 {
-                    // Organic pitch jitter & vibrato
-                    float vibrato = MathF.Sin(2.0f * MathF.PI * profile.VibratoRate * (sampleCursor + s) / _sampleRate) * profile.VibratoDepth;
-                    float jitter = ((float)prng.NextDouble() * 2.0f - 1.0f) * profile.JitterAmount * curPitch;
-                    float instPitch = Math.Max(50.0f, curPitch + vibrato + jitter);
+                    float tNorm = s * invTokenSamples;
+                    float targetF1 = spec.IsDiphthong ? (targetStartF1 + (targetEndF1 - targetStartF1) * tNorm) : targetStartF1;
+                    float targetF2 = spec.IsDiphthong ? (targetStartF2 + (targetEndF2 - targetStartF2) * tNorm) : targetStartF2;
+                    float targetF3 = spec.IsDiphthong ? (targetStartF3 + (targetEndF3 - targetStartF3) * tNorm) : targetStartF3;
 
-                    float phaseInc = 2.0f * MathF.PI * instPitch / _sampleRate;
-                    glottalPhase += phaseInc;
-                    if (glottalPhase >= 2.0f * MathF.PI)
-                    {
-                        glottalPhase -= 2.0f * MathF.PI;
-                    }
+                    curF1 += (targetF1 - curF1) * formantControlAlpha;
+                    curF2 += (targetF2 - curF2) * formantControlAlpha;
+                    curF3 += (targetF3 - curF3) * formantControlAlpha;
+                    curPitch += (targetPitch - curPitch) * pitchControlAlpha;
 
-                    float cyclePos = glottalPhase / (2.0f * MathF.PI);
-                    float glottalPulse;
-
-                    if (cyclePos < oq)
-                    {
-                        // Open phase: positive flow rise derivative
-                        float tau = cyclePos / oq;
-                        glottalPulse = MathF.Sin(MathF.PI * tau);
-                    }
-                    else
-                    {
-                        // Return phase: rapid closure spike exciting vocal tract
-                        float retPos = (cyclePos - oq) / (1.0f - oq);
-                        glottalPulse = -aRet * MathF.Exp(-retPos * K_ret);
-                    }
-
-                    // Shimmer: amplitude perturbation
-                    float shimmer = 1.0f + ((float)prng.NextDouble() * 2.0f - 1.0f) * profile.ShimmerAmount;
-
-                    // Transglottal breathiness (turbulent aspiration noise)
-                    float aspiration = ((float)prng.NextDouble() * 2.0f - 1.0f) * profile.Breathiness;
-
-                    excitation = (glottalPulse * shimmer + aspiration) * spec.VoicingGain;
-
-                    // Plosive closure voice bar
-                    if (isPlosive && s < closureSamples)
-                    {
-                        excitation *= 0.12f;
-                    }
+                    r1.SetParameters(curF1, spec.Bandwidth1, _sampleRate);
+                    r2.SetParameters(curF2, spec.Bandwidth2, _sampleRate);
+                    r3.SetParameters(curF3, spec.Bandwidth3, _sampleRate);
                 }
 
-                // --- 2. Cascade Vocal Tract Oral Filtering ---
                 float voicedAcoustic = 0.0f;
                 if (spec.IsVoiced)
                 {
-                    // Series cascade through F1 -> F2 -> F3 -> F4 -> F5
-                    float sOut = r1.Process(excitation);
-                    sOut = r2.Process(sOut);
-                    sOut = r3.Process(sOut);
-                    sOut = r4.Process(sOut);
-                    sOut = r5.Process(sOut);
+                    float vibrato = MathF.Sin(vibFreqRad * (sampleCursor + s)) * profile.VibratoDepth;
+                    float jitter = ((float)prng.NextDouble() * 2.0f - 1.0f) * profile.JitterAmount * curPitch;
+                    float instPitch = MathF.Max(50.0f, curPitch + vibrato + jitter);
 
-                    // Nasal coupling: nasal pole + anti-resonance zero notch
+                    glottalPhase += twoPi * instPitch * invSampleRate;
+                    if (glottalPhase >= twoPi) glottalPhase -= twoPi;
+
+                    float cyclePos = glottalPhase * invTwoPi;
+                    float glottalPulse = cyclePos < oq
+                        ? MathF.Sin(MathF.PI * (cyclePos / oq))
+                        : -aRet * MathF.Exp(-((cyclePos - oq) / (1.0f - oq)) * K_ret);
+
+                    float shimmer = 1.0f + ((float)prng.NextDouble() * 2.0f - 1.0f) * profile.ShimmerAmount;
+                    float aspiration = ((float)prng.NextDouble() * 2.0f - 1.0f) * profile.Breathiness;
+                    float excitation = (glottalPulse * shimmer + aspiration) * spec.VoicingGain;
+
+                    if (isPlosive && s < closureSamples)
+                        excitation *= 0.12f;
+
+                    float sOut = r5.Process(r4.Process(r3.Process(r2.Process(r1.Process(excitation)))));
                     if (spec.IsNasal)
                     {
                         float nasalP = rNasalPole.Process(sOut);
                         sOut = rNasalZero.Process(nasalP) * 0.65f;
                     }
-
                     voicedAcoustic = sOut;
                 }
 
-                // --- 3. Parallel Unvoiced Frication & Burst Generation ---
                 float unvoicedAcoustic = 0.0f;
                 if (spec.NoiseGain > 0.01f)
                 {
-                    float rawNoise = ((float)prng.NextDouble() * 2.0f - 1.0f);
-
+                    float rawNoise = (float)prng.NextDouble() * 2.0f - 1.0f;
                     if (isPlosive)
                     {
                         if (s >= closureSamples && s < closureSamples + burstSamples)
                         {
                             float burstEnv = 1.0f - (float)(s - closureSamples) / burstSamples;
-                            float burstNoise = rawNoise * burstEnv * spec.NoiseGain * 2.2f;
-                            unvoicedAcoustic = rBurst.Process(burstNoise);
+                            unvoicedAcoustic = rBurst.Process(rawNoise * burstEnv * spec.NoiseGain * 2.2f);
                         }
                         else if (s >= closureSamples + burstSamples)
                         {
-                            float votDecay = MathF.Max(0.0f, 1.0f - (float)(s - closureSamples - burstSamples) / (0.015f * _sampleRate));
+                            float votDecay = MathF.Max(0.0f, 1.0f - (s - closureSamples - burstSamples) * invVotWindow);
                             unvoicedAcoustic = rawNoise * votDecay * spec.NoiseGain * 0.35f;
                         }
                     }
                     else
                     {
-                        float fricNoise = rawNoise * spec.NoiseGain;
-                        unvoicedAcoustic = rFricative.Process(fricNoise);
+                        unvoicedAcoustic = rFricative.Process(rawNoise * spec.NoiseGain);
                     }
                 }
 
-                // --- 4. Acoustic Sum & Lip Radiation Differentiation ---
                 float acousticTotal = voicedAcoustic + unvoicedAcoustic;
-
-                // Lip radiation: +6dB/octave high-frequency acoustic differentiation
                 float radiated = acousticTotal - 0.95f * lipPrev;
                 lipPrev = acousticTotal;
 
-                // --- 5. Natural Syllable Dynamics & Envelope ---
                 float envelope = 1.0f;
-                int edgeSamples = Math.Min(tokenSamples / 4, 80);
-                if (s < edgeSamples)
-                {
-                    envelope = (float)s / edgeSamples;
-                }
-                else if (s > tokenSamples - edgeSamples)
-                {
-                    envelope = (float)(tokenSamples - s) / edgeSamples;
-                }
+                if (s < edgeSamples) envelope = s * invEdge;
+                else if (s > tokenSamples - edgeSamples) envelope = (tokenSamples - s) * invEdge;
 
                 float sampleVal = radiated * envelope * tok.StressEmphasis * 0.50f;
-
-                // --- 6. Soft Analogue Tube Saturation ---
-                float saturated = MathF.Tanh(sampleVal * profile.Warmth);
-
-                output[sampleCursor + s] = Math.Clamp(saturated, -1.0f, 1.0f);
+                output[sampleCursor + s] = Math.Clamp(MathF.Tanh(sampleVal * profile.Warmth), -1.0f, 1.0f);
             }
 
             sampleCursor += tokenSamples;
         }
 
-        // Gentle studio mastering de-emphasis to preserve warmth without sibilance harshness
         if (totalSamples > 4)
         {
             float prev = output[0];

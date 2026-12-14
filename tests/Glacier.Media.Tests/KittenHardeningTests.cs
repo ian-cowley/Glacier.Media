@@ -249,6 +249,43 @@ public class KittenHardeningTests
         }
     }
 
+    [LocalModelFact("kitten/kitten-nano.safetensors", "kitten/kitten-voices.safetensors")]
+    public void KittenTtsEngine_LocalWeights_LoadsViaLocatorAndCreateDefaultCleanly()
+    {
+        string modelPath = LocalModelFactAttribute.ResolveRequired("kitten/kitten-nano.safetensors");
+        string voicesPath = LocalModelFactAttribute.ResolveRequired("kitten/kitten-voices.safetensors");
+        string? configPath = LocalModelFactAttribute.TryResolve("kitten/config.json", out string foundCfg) ? foundCfg : null;
+
+        using var engine = new KittenTtsEngine(modelPath, voicesPath, configPath);
+        Assert.True(engine.IsNeural);
+        Assert.Equal(24000, engine.SampleRate);
+        Assert.Contains("bella", engine.AvailableVoices);
+
+        float[] samples = engine.Synthesize("Glacier neural speech ready.", "bella");
+        Assert.True(samples.Length >= 8000, $"Expected audible output >= 8000 samples, got {samples.Length}");
+
+        double sumSq = 0.0;
+        for (int i = 0; i < samples.Length; i++)
+        {
+            float s = samples[i];
+            Assert.False(float.IsNaN(s) || float.IsInfinity(s));
+            Assert.InRange(s, -1.0f, 1.0f);
+            sumSq += s * s;
+        }
+        double rms = Math.Sqrt(sumSq / samples.Length);
+        Assert.True(rms > 0.01, $"Real Kitten-Nano output unexpectedly silent (RMS={rms:F5}).");
+
+        byte[] wav = engine.SynthesizeToWavBytes("Ready.", "bella");
+        Assert.True(wav.Length > 44);
+        Assert.Equal("RIFF", Encoding.ASCII.GetString(wav, 0, 4));
+        Assert.Equal("WAVE", Encoding.ASCII.GetString(wav, 8, 4));
+
+        // Verify CreateDefault() auto-discovers Glacier.Inference/models/kitten from test output dir
+        using var autoEngine = KittenTtsEngine.CreateDefault();
+        Assert.True(autoEngine.IsNeural);
+        Assert.Contains("bella", autoEngine.AvailableVoices);
+    }
+
     private static void WriteMinimalAlbertSafetensors(string path, string dtype, int elemBytes)
     {
         string prefix = "bert.encoder.albert_layer_groups.0.albert_layers.0.";
