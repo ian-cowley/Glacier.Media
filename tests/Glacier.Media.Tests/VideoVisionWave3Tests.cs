@@ -191,21 +191,42 @@ public sealed class VideoVisionWave3Tests
         RadialBlockSparseAttention.Forward(q, k, v, sparseOut, numHeads, headDim, radialMask);
         Assert.All(sparseOut, x => Assert.True(float.IsFinite(x)));
 
-        const int iters = 3;
-        var swDense = Stopwatch.StartNew();
-        for (int it = 0; it < iters; it++)
-            RadialBlockSparseAttention.ForwardDense(q, k, v, denseOut, N, numHeads, headDim, blockSize);
-        swDense.Stop();
+        const int trials = 5;
+        long minDenseTicks = long.MaxValue;
+        long minSparseTicks = long.MaxValue;
 
-        var swSparse = Stopwatch.StartNew();
-        for (int it = 0; it < iters; it++)
-            RadialBlockSparseAttention.Forward(q, k, v, sparseOut, numHeads, headDim, radialMask);
-        swSparse.Stop();
+        for (int t = 0; t < trials; t++)
+        {
+            if ((t & 1) == 0)
+            {
+                long t0 = Stopwatch.GetTimestamp();
+                RadialBlockSparseAttention.ForwardDense(q, k, v, denseOut, N, numHeads, headDim, blockSize);
+                long t1 = Stopwatch.GetTimestamp();
+                RadialBlockSparseAttention.Forward(q, k, v, sparseOut, numHeads, headDim, radialMask);
+                long t2 = Stopwatch.GetTimestamp();
 
-        double speedup = swDense.Elapsed.TotalMilliseconds / Math.Max(swSparse.Elapsed.TotalMilliseconds, 0.001);
+                minDenseTicks = Math.Min(minDenseTicks, t1 - t0);
+                minSparseTicks = Math.Min(minSparseTicks, t2 - t1);
+            }
+            else
+            {
+                long t0 = Stopwatch.GetTimestamp();
+                RadialBlockSparseAttention.Forward(q, k, v, sparseOut, numHeads, headDim, radialMask);
+                long t1 = Stopwatch.GetTimestamp();
+                RadialBlockSparseAttention.ForwardDense(q, k, v, denseOut, N, numHeads, headDim, blockSize);
+                long t2 = Stopwatch.GetTimestamp();
+
+                minSparseTicks = Math.Min(minSparseTicks, t1 - t0);
+                minDenseTicks = Math.Min(minDenseTicks, t2 - t1);
+            }
+        }
+
+        double minDenseMs = (double)minDenseTicks * 1000.0 / Stopwatch.Frequency;
+        double minSparseMs = (double)minSparseTicks * 1000.0 / Stopwatch.Frequency;
+        double speedup = (double)minDenseTicks / Math.Max(minSparseTicks, 1);
         _output.WriteLine(
             $"[RadialAttention T={T} HW={HW} N={N} H={numHeads} D={headDim}] " +
-            $"Dense={swDense.Elapsed.TotalMilliseconds / iters:F2}ms, RadialSparse={swSparse.Elapsed.TotalMilliseconds / iters:F2}ms, " +
+            $"Dense={minDenseMs:F2}ms, RadialSparse={minSparseMs:F2}ms, " +
             $"Speedup={speedup:F2}x, Density={radialMask.Density * 100:F1}%, DenseParityMaxDiff={maxDiffVsNaive:E2}");
 
         Assert.True(speedup >= 2.0,
