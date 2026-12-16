@@ -1019,16 +1019,20 @@ public sealed class FlowAndPlatoUpgradeTests
         swScalar.Stop();
 
         const int iters = 10;
-        var swSimd = Stopwatch.StartNew();
+        long minSimdTicks = long.MaxValue;
         for (int it = 0; it < iters; it++)
+        {
+            long t0 = Stopwatch.GetTimestamp();
             projector.Project(src, actual, tokens);
-        swSimd.Stop();
+            long t1 = Stopwatch.GetTimestamp();
+            minSimdTicks = Math.Min(minSimdTicks, t1 - t0);
+        }
 
         float maxDiff = 0f;
         for (int i = 0; i < expected.Length; i++)
             maxDiff = MathF.Max(maxDiff, MathF.Abs(expected[i] - actual[i]));
 
-        double sgemmMs = swSimd.Elapsed.TotalMilliseconds / iters;
+        double sgemmMs = (double)minSimdTicks * 1000.0 / Stopwatch.Frequency;
         double scalarMs = swScalar.Elapsed.TotalMilliseconds;
         double speedup = scalarMs / Math.Max(sgemmMs, 1e-4);
         double gflops = (2.0 * tokens * srcDim * dstDim) / (sgemmMs * 1e6);

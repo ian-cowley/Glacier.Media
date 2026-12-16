@@ -376,18 +376,36 @@ public unsafe sealed class WanWorkflowUpgradeTests
             double relL2 = Math.Sqrt(diffSq / Math.Max(refSq, 1e-12));
             Assert.True(relL2 < 1e-4, $"Conv2D_1x1 SgemmNT vs Direct relL2={relL2:E3}, maxDiff={maxDiff:E3}");
 
-            // 2. Speedup benchmark (3 iterations each):
+            // 2. Speedup benchmark (5 interleaved paired trials taking per-mode min ticks):
             //    (a) Conv2D_1x1 (8x32 AVX-512 / 4x16 AVX2 register-blocked) vs Conv2D_1x1_Direct
-            const int iters = 3;
-            var swDirect = Stopwatch.StartNew();
-            for (int it = 0; it < iters; it++)
-                Wan3DVaeDecoder.Conv2D_1x1_Direct(pSrc, pDirect, pW, pB, inC, outC, spatial);
-            swDirect.Stop();
+            const int trials = 5;
+            long minDirectTicks = long.MaxValue;
+            long minOptTicks = long.MaxValue;
+            for (int t = 0; t < trials; t++)
+            {
+                if ((t & 1) == 0)
+                {
+                    long ts0 = Stopwatch.GetTimestamp();
+                    Wan3DVaeDecoder.Conv2D_1x1_Direct(pSrc, pDirect, pW, pB, inC, outC, spatial);
+                    long ts1 = Stopwatch.GetTimestamp();
+                    Wan3DVaeDecoder.Conv2D_1x1(pSrc, pSgemm, pW, pB, inC, outC, spatial);
+                    long ts2 = Stopwatch.GetTimestamp();
 
-            var swOpt = Stopwatch.StartNew();
-            for (int it = 0; it < iters; it++)
-                Wan3DVaeDecoder.Conv2D_1x1(pSrc, pSgemm, pW, pB, inC, outC, spatial);
-            swOpt.Stop();
+                    minDirectTicks = Math.Min(minDirectTicks, ts1 - ts0);
+                    minOptTicks = Math.Min(minOptTicks, ts2 - ts1);
+                }
+                else
+                {
+                    long ts0 = Stopwatch.GetTimestamp();
+                    Wan3DVaeDecoder.Conv2D_1x1(pSrc, pSgemm, pW, pB, inC, outC, spatial);
+                    long ts1 = Stopwatch.GetTimestamp();
+                    Wan3DVaeDecoder.Conv2D_1x1_Direct(pSrc, pDirect, pW, pB, inC, outC, spatial);
+                    long ts2 = Stopwatch.GetTimestamp();
+
+                    minOptTicks = Math.Min(minOptTicks, ts1 - ts0);
+                    minDirectTicks = Math.Min(minDirectTicks, ts2 - ts1);
+                }
+            }
 
             // Also verify Conv2D_1x1_Sgemm exact parity
             float[] dstSgemmExplicit = new float[outC * spatial];
@@ -404,10 +422,12 @@ public unsafe sealed class WanWorkflowUpgradeTests
             double sgemmRelL2 = Math.Sqrt(sgemmDiffSq / Math.Max(refSq, 1e-12));
             Assert.True(sgemmRelL2 < 1e-4, $"Conv2D_1x1_Sgemm vs Direct relL2={sgemmRelL2:E3}");
 
-            double speedup1x1 = swDirect.Elapsed.TotalMilliseconds / Math.Max(swOpt.Elapsed.TotalMilliseconds, 0.001);
+            double minDirectMs = (double)minDirectTicks * 1000.0 / Stopwatch.Frequency;
+            double minOptMs = (double)minOptTicks * 1000.0 / Stopwatch.Frequency;
+            double speedup1x1 = (double)minDirectTicks / Math.Max(minOptTicks, 1);
             _output.WriteLine(
-                $"[Wan Conv2D_1x1 {inC}->{outC} @ {spatial}] Direct={swDirect.Elapsed.TotalMilliseconds / iters:F2}ms, " +
-                $"Optimized={swOpt.Elapsed.TotalMilliseconds / iters:F2}ms, Speedup={speedup1x1:F2}x, RelL2={relL2:E2}, SgemmRelL2={sgemmRelL2:E2}");
+                $"[Wan Conv2D_1x1 {inC}->{outC} @ {spatial}] Direct={minDirectMs:F2}ms, " +
+                $"Optimized={minOptMs:F2}ms, Speedup={speedup1x1:F2}x, RelL2={relL2:E2}, SgemmRelL2={sgemmRelL2:E2}");
             Assert.True(speedup1x1 > 1.2, $"Expected optimized Conv2D_1x1 speedup > 1.2x over direct SIMD loop, got {speedup1x1:F2}x");
 
             //    (b) Conv3D_Causal (im2col + QuantKernels.SgemmNT) vs Conv3D_Causal_Direct (row-wise AccumulateConv3x3Row)
@@ -438,20 +458,40 @@ public unsafe sealed class WanWorkflowUpgradeTests
                 double rel3 = Math.Sqrt(d3Sq / Math.Max(r3Sq, 1e-12));
                 Assert.True(rel3 < 1e-4, $"Conv3D_Causal SgemmNT vs Direct relL2={rel3:E3}");
 
-                var sw3Direct = Stopwatch.StartNew();
-                for (int it = 0; it < iters; it++)
-                    Wan3DVaeDecoder.Conv3D_Causal_Direct(pT0, pT1, pT2, pO3D, pW3, pB3, c3In, c3Out, c3H, c3W);
-                sw3Direct.Stop();
+                long minDirect3Ticks = long.MaxValue;
+                long minSgemm3Ticks = long.MaxValue;
+                for (int t = 0; t < trials; t++)
+                {
+                    if ((t & 1) == 0)
+                    {
+                        long ts0 = Stopwatch.GetTimestamp();
+                        Wan3DVaeDecoder.Conv3D_Causal_Direct(pT0, pT1, pT2, pO3D, pW3, pB3, c3In, c3Out, c3H, c3W);
+                        long ts1 = Stopwatch.GetTimestamp();
+                        Wan3DVaeDecoder.Conv3D_Causal(pT0, pT1, pT2, pO3S, pW3, pB3, c3In, c3Out, c3H, c3W);
+                        long ts2 = Stopwatch.GetTimestamp();
 
-                var sw3Sgemm = Stopwatch.StartNew();
-                for (int it = 0; it < iters; it++)
-                    Wan3DVaeDecoder.Conv3D_Causal(pT0, pT1, pT2, pO3S, pW3, pB3, c3In, c3Out, c3H, c3W);
-                sw3Sgemm.Stop();
+                        minDirect3Ticks = Math.Min(minDirect3Ticks, ts1 - ts0);
+                        minSgemm3Ticks = Math.Min(minSgemm3Ticks, ts2 - ts1);
+                    }
+                    else
+                    {
+                        long ts0 = Stopwatch.GetTimestamp();
+                        Wan3DVaeDecoder.Conv3D_Causal(pT0, pT1, pT2, pO3S, pW3, pB3, c3In, c3Out, c3H, c3W);
+                        long ts1 = Stopwatch.GetTimestamp();
+                        Wan3DVaeDecoder.Conv3D_Causal_Direct(pT0, pT1, pT2, pO3D, pW3, pB3, c3In, c3Out, c3H, c3W);
+                        long ts2 = Stopwatch.GetTimestamp();
 
-                double speedup3d = sw3Direct.Elapsed.TotalMilliseconds / Math.Max(sw3Sgemm.Elapsed.TotalMilliseconds, 0.001);
+                        minSgemm3Ticks = Math.Min(minSgemm3Ticks, ts1 - ts0);
+                        minDirect3Ticks = Math.Min(minDirect3Ticks, ts2 - ts1);
+                    }
+                }
+
+                double minDirect3Ms = (double)minDirect3Ticks * 1000.0 / Stopwatch.Frequency;
+                double minSgemm3Ms = (double)minSgemm3Ticks * 1000.0 / Stopwatch.Frequency;
+                double speedup3d = (double)minDirect3Ticks / Math.Max(minSgemm3Ticks, 1);
                 _output.WriteLine(
-                    $"[Wan Conv3D_Causal {c3In}->{c3Out} @ {c3H}x{c3W}] Direct={sw3Direct.Elapsed.TotalMilliseconds / iters:F2}ms, " +
-                    $"SgemmNT={sw3Sgemm.Elapsed.TotalMilliseconds / iters:F2}ms, Speedup={speedup3d:F2}x, RelL2={rel3:E2}");
+                    $"[Wan Conv3D_Causal {c3In}->{c3Out} @ {c3H}x{c3W}] Direct={minDirect3Ms:F2}ms, " +
+                    $"SgemmNT={minSgemm3Ms:F2}ms, Speedup={speedup3d:F2}x, RelL2={rel3:E2}");
                 Assert.True(speedup3d > 1.2, $"Expected Conv3D_Causal SgemmNT speedup > 1.2x over direct loop, got {speedup3d:F2}x");
             }
 
