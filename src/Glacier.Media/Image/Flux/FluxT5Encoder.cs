@@ -45,6 +45,7 @@ public sealed unsafe class FluxT5Encoder : IPromptConditioningProvider
     public int LayerCount => _numLayers;
     public int HeadCount => _numHeads;
     public int FeedForwardDim => _intermediateDim;
+    internal int LastEncodedActiveTokenCount { get; private set; }
 
     private sealed class LayerWeights
     {
@@ -327,6 +328,7 @@ public sealed unsafe class FluxT5Encoder : IPromptConditioningProvider
         // strictly for validCount tokens — mathematically identical since attention masks out [validCount..outputSeqLen)
         // and final output zeroes pad rows.
         int activeLen = skipPadding ? validCount : outputSeqLen;
+        LastEncodedActiveTokenCount = activeLen;
 
         nuint hiddenBytes = checked((nuint)((long)activeLen * hiddenDim * sizeof(float)));
         nuint ffnBytes = checked((nuint)((long)validCount * interDim * sizeof(float)));

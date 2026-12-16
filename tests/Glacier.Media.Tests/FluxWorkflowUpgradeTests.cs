@@ -577,10 +577,13 @@ public class FluxWorkflowUpgradeTests
             var (_, validCount) = encoder.Tokenize(prompt, maxTokens: seqLen);
             Assert.True(validCount is > 3 and < 16);
 
-            // Warmup JIT
+            // Warmup JIT & verify deterministic PAD-skip active token counts
             float[] fastOut = encoder.Encode(prompt, seqLen);
+            Assert.Equal(validCount, encoder.LastEncodedActiveTokenCount);
             float[] refOut = encoder.EncodeWithPadSkipOption(prompt, seqLen, skipPadding: false);
+            Assert.Equal(seqLen, encoder.LastEncodedActiveTokenCount);
             var (validOnly, countOut) = encoder.EncodeWithCount(prompt, maxSeqLen: seqLen);
+            Assert.Equal(validCount, encoder.LastEncodedActiveTokenCount);
 
             Assert.Equal(validCount, countOut);
             Assert.Equal(seqLen * 64, fastOut.Length);
@@ -613,20 +616,45 @@ public class FluxWorkflowUpgradeTests
             for (int i = 0; i < provSeq.Length; i++)
                 Assert.True(MathF.Abs(provSeq[i] - fastOut[i]) < 1e-6f);
 
-            // Measured speedup on seqLen=256 with short prompt (validCount ~= 7)
-            var swFast = Stopwatch.StartNew();
-            for (int it = 0; it < 5; it++)
-                _ = encoder.EncodeWithPadSkipOption(prompt, seqLen, skipPadding: true);
-            swFast.Stop();
+            // Measured speedup on seqLen=256 with short prompt (validCount ~= 7):
+            // Interleave paired trials (flipping order each trial) and take per-mode minimum
+            // so shared CI runner preemption / GC pauses do not invert fast vs full timings.
+            const int trials = 9;
+            long minFastTicks = long.MaxValue;
+            long minFullTicks = long.MaxValue;
 
-            var swFull = Stopwatch.StartNew();
-            for (int it = 0; it < 5; it++)
-                _ = encoder.EncodeWithPadSkipOption(prompt, seqLen, skipPadding: false);
-            swFull.Stop();
+            for (int t = 0; t < trials; t++)
+            {
+                if ((t & 1) == 0)
+                {
+                    long t0 = Stopwatch.GetTimestamp();
+                    _ = encoder.EncodeWithPadSkipOption(prompt, seqLen, skipPadding: true);
+                    long t1 = Stopwatch.GetTimestamp();
+                    _ = encoder.EncodeWithPadSkipOption(prompt, seqLen, skipPadding: false);
+                    long t2 = Stopwatch.GetTimestamp();
+
+                    minFastTicks = Math.Min(minFastTicks, t1 - t0);
+                    minFullTicks = Math.Min(minFullTicks, t2 - t1);
+                }
+                else
+                {
+                    long t0 = Stopwatch.GetTimestamp();
+                    _ = encoder.EncodeWithPadSkipOption(prompt, seqLen, skipPadding: false);
+                    long t1 = Stopwatch.GetTimestamp();
+                    _ = encoder.EncodeWithPadSkipOption(prompt, seqLen, skipPadding: true);
+                    long t2 = Stopwatch.GetTimestamp();
+
+                    minFullTicks = Math.Min(minFullTicks, t1 - t0);
+                    minFastTicks = Math.Min(minFastTicks, t2 - t1);
+                }
+            }
+
+            double minFastMs = (double)minFastTicks * 1000.0 / Stopwatch.Frequency;
+            double minFullMs = (double)minFullTicks * 1000.0 / Stopwatch.Frequency;
 
             Assert.True(
-                swFast.ElapsedTicks < swFull.ElapsedTicks,
-                $"Expected PAD-skip ({swFast.Elapsed.TotalMilliseconds:F2} ms) to beat full-seqLen ({swFull.Elapsed.TotalMilliseconds:F2} ms).");
+                minFastTicks < minFullTicks,
+                $"Expected PAD-skip ({minFastMs:F2} ms) to beat full-seqLen ({minFullMs:F2} ms).");
         }
         finally
         {
