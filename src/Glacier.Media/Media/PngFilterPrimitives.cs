@@ -108,10 +108,16 @@ public static unsafe class PngFilterPrimitives
         Span<byte> scratch4Rows)
     {
         int rowLen = currRow.Length;
+        if (bytesPerPixel < 0)
+            throw new ArgumentOutOfRangeException(nameof(bytesPerPixel), "bytesPerPixel must be non-negative.");
         if (outFilteredRow.Length < rowLen + 1)
             throw new ArgumentException("Output filtered row buffer must be at least rowLen + 1 bytes.", nameof(outFilteredRow));
+        if (scratch4Rows.Length < checked(rowLen * 4))
+            throw new ArgumentException("Scratch buffer must be at least rowLen * 4 bytes.", nameof(scratch4Rows));
 
         bool hasPrev = !prevRow.IsEmpty;
+        if (hasPrev && prevRow.Length < rowLen)
+            throw new ArgumentException("Previous row buffer must be at least rowLen bytes.", nameof(prevRow));
         Span<byte> candSub = scratch4Rows.Slice(0, rowLen);
         Span<byte> candUp = scratch4Rows.Slice(rowLen, rowLen);
         Span<byte> candAvg = scratch4Rows.Slice(rowLen * 2, rowLen);
@@ -185,6 +191,12 @@ public static unsafe class PngFilterPrimitives
         int bytesPerPixel)
     {
         int len = rawRow.Length;
+        if (bytesPerPixel < 0)
+            throw new ArgumentOutOfRangeException(nameof(bytesPerPixel), "bytesPerPixel must be non-negative.");
+        if (currRow.Length < len)
+            throw new ArgumentException("Output row buffer must be at least rawRow.Length bytes.", nameof(currRow));
+        if (!prevRow.IsEmpty && prevRow.Length < len)
+            throw new ArgumentException("Previous row buffer must be at least rawRow.Length bytes.", nameof(prevRow));
         switch (filterType)
         {
             case 0: // None

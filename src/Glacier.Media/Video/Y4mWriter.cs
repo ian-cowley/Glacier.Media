@@ -129,8 +129,12 @@ public sealed class Y4mReader : IDisposable
             }
         }
 
+        const int MaxDimension = 16_384;
+        const long MaxFramePixels = 64_000_000L;
         if (w <= 0 || h <= 0)
             throw new InvalidDataException($"Invalid Y4M dimensions: {w}x{h}.");
+        if (w > MaxDimension || h > MaxDimension || (long)w * h > MaxFramePixels)
+            throw new InvalidDataException($"Y4M dimensions {w}x{h} exceed maximum supported limits.");
 
         Width = w;
         Height = h;

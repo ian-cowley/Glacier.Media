@@ -140,11 +140,15 @@ public static class SpatialTileBlender
         int canvasH,
         int canvasW)
     {
-        int tileSpatial = tileH * tileW;
-        int canvasSpatial = canvasH * canvasW;
-        if (tilePlanarRgb.Length < 3 * tileSpatial)
+        if (tileH <= 0 || tileW <= 0 || canvasH <= 0 || canvasW <= 0)
+            throw new ArgumentOutOfRangeException(nameof(tileH), "Tile and canvas dimensions must be positive.");
+        if (tileY < 0 || tileX < 0 || tileY > canvasH - tileH || tileX > canvasW - tileW)
+            throw new ArgumentOutOfRangeException(nameof(tileY), "Tile exceeds canvas bounds.");
+        int tileSpatial = checked(tileH * tileW);
+        int canvasSpatial = checked(canvasH * canvasW);
+        if (tilePlanarRgb.Length < checked(3 * tileSpatial))
             throw new ArgumentException("tilePlanarRgb buffer too small.", nameof(tilePlanarRgb));
-        if (canvasPlanarRgbAccum.Length < 3 * canvasSpatial)
+        if (canvasPlanarRgbAccum.Length < checked(3 * canvasSpatial))
             throw new ArgumentException("canvasPlanarRgbAccum buffer too small.", nameof(canvasPlanarRgbAccum));
         if (canvasWeightAccum.Length < canvasSpatial)
             throw new ArgumentException("canvasWeightAccum buffer too small.", nameof(canvasWeightAccum));
@@ -230,8 +234,14 @@ public static class SpatialTileBlender
         int canvasH,
         int canvasW)
     {
-        int spatial = canvasH * canvasW;
-        if (outputRgb24.Length < spatial * 3)
+        if (canvasH <= 0 || canvasW <= 0)
+            throw new ArgumentOutOfRangeException(nameof(canvasH), "Canvas dimensions must be positive.");
+        int spatial = checked(canvasH * canvasW);
+        if (canvasPlanarRgbAccum.Length < checked(3 * spatial))
+            throw new ArgumentException("canvasPlanarRgbAccum buffer too small.", nameof(canvasPlanarRgbAccum));
+        if (canvasWeightAccum.Length < spatial)
+            throw new ArgumentException("canvasWeightAccum buffer too small.", nameof(canvasWeightAccum));
+        if (outputRgb24.Length < checked(spatial * 3))
             throw new ArgumentException("outputRgb24 buffer too small.", nameof(outputRgb24));
 
         fixed (float* pCanvas = canvasPlanarRgbAccum)

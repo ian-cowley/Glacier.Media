@@ -67,6 +67,8 @@ public static partial class KittenTextPreprocess
     public static string NumberToWords(long n)
     {
         if (n == 0) return "zero";
+        if (n == long.MinValue)
+            return "negative nine quintillion two hundred twenty-three quadrillion three hundred seventy-two trillion thirty-six billion eight hundred fifty-four million seven hundred seventy-five thousand eight hundred eight";
         if (n < 0) return "negative " + NumberToWords(-n);
 
         var sb = new StringBuilder();

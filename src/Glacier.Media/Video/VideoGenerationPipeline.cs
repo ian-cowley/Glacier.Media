@@ -456,7 +456,7 @@ public sealed class VideoGenerationPipeline : IDisposable
 
         if (opts.EvictDiTBeforeVaeDecode)
         {
-            GlacierDiagnostics.LogInformation("[GLACIER VIDEO] Evicting WanDiT VRAM weights prior to tiled 3D VAE decoding...");
+            GlacierDiagnostics.LogInformation("[GLACIER VIDEO] Evicting WanDiT VRAM weights before tiled 3D VAE decoding...");
             wanDit.EvictGpuWeights();
         }
 

@@ -23,6 +23,9 @@ public static class VideoFrameSampler
             return all;
         }
 
+        if (targetKeyframes == 1)
+            return [0];
+
         int[] indices = new int[targetKeyframes];
         double step = (double)(totalFrames - 1) / (targetKeyframes - 1);
         for (int i = 0; i < targetKeyframes; i++)

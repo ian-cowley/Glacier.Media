@@ -269,10 +269,13 @@ public sealed unsafe partial class WaveOutAudioSink : IAudioOutputSink
             return;
 
         int byteLen = checked(samples.Length * sizeof(short));
-        byte* nativeBuf = (byte*)NativeMemory.Alloc((nuint)byteLen);
-        WAVEHDR* hdr = (WAVEHDR*)NativeMemory.AllocZeroed((nuint)sizeof(WAVEHDR));
+        byte* nativeBuf = null;
+        WAVEHDR* hdr = null;
+        bool prepared = false;
         try
         {
+            nativeBuf = (byte*)NativeMemory.Alloc((nuint)byteLen);
+            hdr = (WAVEHDR*)NativeMemory.AllocZeroed((nuint)sizeof(WAVEHDR));
             SimdAudioMath.Float32ToInt16(samples.Span, new Span<short>(nativeBuf, samples.Length));
 
             hdr->lpData = (IntPtr)nativeBuf;
@@ -285,35 +288,54 @@ public sealed unsafe partial class WaveOutAudioSink : IAudioOutputSink
                 hwo = _hWaveOut;
                 if (WaveOutPrepareHeader(hwo, hdr, (uint)sizeof(WAVEHDR)) != MMSYSERR_NOERROR)
                     return;
+                prepared = true;
                 if (WaveOutWrite(hwo, hdr, (uint)sizeof(WAVEHDR)) != MMSYSERR_NOERROR)
                 {
                     WaveOutUnprepareHeader(hwo, hdr, (uint)sizeof(WAVEHDR));
+                    prepared = false;
                     return;
                 }
             }
 
-            while ((hdr->dwFlags & WHDR_DONE) == 0)
+            try
             {
-                if (cancellationToken.IsCancellationRequested)
+                while ((Volatile.Read(ref hdr->dwFlags) & WHDR_DONE) == 0)
                 {
-                    Stop();
-                    break;
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        Stop();
+                        break;
+                    }
+                    await Task.Delay(5, cancellationToken).ConfigureAwait(false);
                 }
-                await Task.Delay(5, cancellationToken).ConfigureAwait(false);
             }
-
-            lock (_gate)
+            catch (OperationCanceledException)
             {
-                if (_hWaveOut != IntPtr.Zero && (hdr->dwFlags & WHDR_PREPARED) != 0)
-                {
-                    WaveOutUnprepareHeader(_hWaveOut, hdr, (uint)sizeof(WAVEHDR));
-                }
+                Stop();
+                throw;
             }
         }
         finally
         {
-            NativeMemory.Free(hdr);
-            NativeMemory.Free(nativeBuf);
+            if (prepared && hdr != null)
+            {
+                lock (_gate)
+                {
+                    if (_hWaveOut != IntPtr.Zero)
+                    {
+                        if ((Volatile.Read(ref hdr->dwFlags) & WHDR_DONE) == 0)
+                        {
+                            WaveOutReset(_hWaveOut);
+                        }
+                        if ((Volatile.Read(ref hdr->dwFlags) & WHDR_PREPARED) != 0)
+                        {
+                            WaveOutUnprepareHeader(_hWaveOut, hdr, (uint)sizeof(WAVEHDR));
+                        }
+                    }
+                }
+            }
+            if (hdr != null) NativeMemory.Free(hdr);
+            if (nativeBuf != null) NativeMemory.Free(nativeBuf);
         }
     }
 

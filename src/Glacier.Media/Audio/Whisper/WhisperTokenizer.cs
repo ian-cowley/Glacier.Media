@@ -196,6 +196,12 @@ public sealed class WhisperTokenizer
             ReadVocabObject(root, entries, ref maxId);
         }
 
+        const int MaxVocabSize = 1_048_576;
+        if (config.VocabSize <= 0 || config.VocabSize > MaxVocabSize)
+            throw new InvalidDataException($"Whisper vocab size {config.VocabSize} is out of allowed range [1..{MaxVocabSize}].");
+        if (maxId < -1 || maxId >= MaxVocabSize)
+            throw new InvalidDataException($"Whisper tokenizer max token ID {maxId} exceeds limit ({MaxVocabSize - 1}).");
+
         string[] table = new string[Math.Max(config.VocabSize, maxId + 1)];
         foreach (var (id, tok) in entries)
         {

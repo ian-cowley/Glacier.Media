@@ -960,7 +960,7 @@ public sealed class Mp4Reader
         var result = new List<byte[]>(_sampleLocations.Count);
         foreach (var (offset, size) in _sampleLocations)
         {
-            if (offset < 0 || size < 0 || offset + size > _data.Length)
+            if (offset < 0 || size < 0 || offset > _data.Length || size > _data.Length - offset)
                 throw new InvalidDataException($"MP4 sample span [{offset}..{offset + size}) exceeds file size ({_data.Length}).");
 
             byte[] sample = new byte[size];
@@ -1006,7 +1006,7 @@ public sealed class Mp4Reader
             }
             else if (type == "moov")
             {
-                ParseContainer(payloadStart, boxEnd, stszSizes, stcoOffsets, stscEntries, ref sampleDelta);
+                ParseContainer(payloadStart, boxEnd, stszSizes, stcoOffsets, stscEntries, ref sampleDelta, depth: 0);
             }
             else if (type == "moof")
             {
@@ -1051,12 +1051,19 @@ public sealed class Mp4Reader
         }
     }
 
+    private const int MaxBoxDepth = 32;
+    private const uint MaxSampleCount = 10_000_000u;
+
     private void ParseContainer(
         long start, long end,
         List<int> stszSizes, List<long> stcoOffsets,
         List<(uint FirstChunk, uint SamplesPerChunk)> stscEntries,
-        ref uint sampleDelta)
+        ref uint sampleDelta,
+        int depth)
     {
+        if (depth > MaxBoxDepth)
+            throw new InvalidDataException($"MP4 container nesting exceeds maximum depth ({MaxBoxDepth}).");
+
         long pos = start;
         while (pos + 8 <= end)
         {
@@ -1071,7 +1078,7 @@ public sealed class Mp4Reader
                 case "stbl":
                 case "mvex":
                     if (type == "mvex") IsFragmented = true;
-                    ParseContainer(pStart, boxEnd, stszSizes, stcoOffsets, stscEntries, ref sampleDelta);
+                    ParseContainer(pStart, boxEnd, stszSizes, stcoOffsets, stscEntries, ref sampleDelta, depth + 1);
                     break;
                 case "mdhd":
                     if (pStart + 20 <= boxEnd)
@@ -1120,8 +1127,14 @@ public sealed class Mp4Reader
                     {
                         uint uniform = BinaryPrimitives.ReadUInt32BigEndian(_data.AsSpan((int)pStart + 4, 4));
                         uint cnt = BinaryPrimitives.ReadUInt32BigEndian(_data.AsSpan((int)pStart + 8, 4));
+                        if (cnt > MaxSampleCount)
+                            throw new InvalidDataException($"MP4 stsz sample count {cnt} exceeds limit ({MaxSampleCount}).");
                         if (uniform > 0)
                         {
+                            if (uniform > _data.Length)
+                                throw new InvalidDataException($"MP4 stsz uniform sample size {uniform} exceeds file size ({_data.Length}).");
+                            if ((long)uniform * cnt > (long)_data.Length * 4L)
+                                throw new InvalidDataException("MP4 stsz uniform sample table exceeds plausible file bounds.");
                             for (uint i = 0; i < cnt; i++) stszSizes.Add((int)uniform);
                         }
                         else
@@ -1205,6 +1218,8 @@ public sealed class Mp4Reader
                         uint verFlags = BinaryPrimitives.ReadUInt32BigEndian(_data.AsSpan((int)tpStart, 4));
                         uint flags = verFlags & 0x00FFFFFFu;
                         uint sampleCount = BinaryPrimitives.ReadUInt32BigEndian(_data.AsSpan((int)tpStart + 4, 4));
+                        if (sampleCount > MaxSampleCount)
+                            throw new InvalidDataException($"MP4 trun sample count {sampleCount} exceeds limit ({MaxSampleCount}).");
                         long p = tpStart + 8;
 
                         int dataOffset = 0;
@@ -1221,13 +1236,19 @@ public sealed class Mp4Reader
                         bool hasCto = (flags & 0x000800u) != 0;
 
                         long curSampleOff = moofBoxStart + dataOffset;
+                        int entrySize = (hasDur ? 4 : 0) + (hasSize ? 4 : 0) + (hasFlags ? 4 : 0) + (hasCto ? 4 : 0);
                         for (uint i = 0; i < sampleCount; i++)
                         {
+                            if (entrySize > 0 && p > tpEnd - entrySize)
+                                break;
                             if (hasDur) p += 4;
                             int sz = 0;
-                            if (hasSize && p + 4 <= tpEnd)
+                            if (hasSize)
                             {
-                                sz = (int)BinaryPrimitives.ReadUInt32BigEndian(_data.AsSpan((int)p, 4));
+                                uint szU = BinaryPrimitives.ReadUInt32BigEndian(_data.AsSpan((int)p, 4));
+                                if (szU > int.MaxValue)
+                                    throw new InvalidDataException($"MP4 trun sample size {szU} exceeds supported limit.");
+                                sz = (int)szU;
                                 p += 4;
                             }
                             if (hasFlags) p += 4;
@@ -1235,6 +1256,8 @@ public sealed class Mp4Reader
 
                             if (sz > 0)
                             {
+                                if (curSampleOff < 0 || curSampleOff > _data.Length || sz > _data.Length - curSampleOff)
+                                    throw new InvalidDataException("MP4 trun sample offset exceeds file bounds.");
                                 _sampleLocations.Add((curSampleOff, sz));
                                 curSampleOff += sz;
                             }
@@ -1277,7 +1300,7 @@ public sealed class Mp4Reader
             size = size32;
         }
 
-        if (size < payloadStart - pos || pos + size > limit) return false;
+        if (size < payloadStart - pos || size > limit - pos) return false;
         boxEnd = pos + size;
         return true;
     }

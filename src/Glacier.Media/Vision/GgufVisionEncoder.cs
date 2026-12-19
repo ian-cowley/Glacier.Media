@@ -203,12 +203,14 @@ public sealed unsafe class GgufVisionEncoder : IDisposable
 
         HiddenDim = (int)gguf.GetMetadataUInt32("clip.vision.embedding_length", InferHiddenDim(gguf));
         NumHeads = (int)gguf.GetMetadataUInt32("clip.vision.attention.head_count", (uint)Math.Max(1, HiddenDim / 64));
-        if (NumHeads <= 0 || HiddenDim % NumHeads != 0)
+        if (HiddenDim <= 0 || NumHeads <= 0 || HiddenDim % NumHeads != 0)
             throw new InvalidDataException($"Invalid vision transformer dimensions: HiddenDim={HiddenDim}, NumHeads={NumHeads}.");
         HeadDim = HiddenDim / NumHeads;
         FfnDim = (int)gguf.GetMetadataUInt32("clip.vision.feed_forward_length", InferFfnDim(gguf, HiddenDim));
         PatchSize = (int)gguf.GetMetadataUInt32("clip.vision.patch_size", InferPatchSize(gguf));
         ImageSize = (int)gguf.GetMetadataUInt32("clip.vision.image_size", 224u);
+        if (FfnDim <= 0 || PatchSize <= 0 || ImageSize <= 0)
+            throw new InvalidDataException($"Invalid vision model metadata: FfnDim={FfnDim}, PatchSize={PatchSize}, ImageSize={ImageSize}.");
         SpatialPoolKernel = IsGemma4Vision ? 3 : (int)gguf.GetMetadataUInt32("clip.vision.spatial_merge_size", 1u);
         LayerNormEpsilon = gguf.GetMetadataSingle("clip.vision.attention.layer_norm_epsilon", 1e-6f);
         UseSigLipNormalization = IsGemma4Vision ||
@@ -228,12 +230,19 @@ public sealed unsafe class GgufVisionEncoder : IDisposable
             {
                 if (posInfo.Type != GgufType.F32)
                     throw new NotSupportedException($"Factorized 3D position table requires F32, got {posInfo.Type}.");
-                _posTableSize = (int)posInfo.Dimensions[1];
+                if (posInfo.Dimensions[0] != (ulong)HiddenDim)
+                    throw new InvalidDataException($"Factorized 3D position table hidden dim {posInfo.Dimensions[0]} != {HiddenDim}.");
+                _posTableSize = checked((int)posInfo.Dimensions[1]);
+                ulong requiredBytes = (ulong)_posTableSize * (ulong)HiddenDim * 2UL * sizeof(float);
+                if (posInfo.GetByteSize() < requiredBytes)
+                    throw new InvalidDataException($"Factorized 3D position table byte size {posInfo.GetByteSize()} < required {requiredBytes}.");
                 _posX = (float*)gguf.GetTensorPointer(posInfo);
                 _posY = _posX + (long)_posTableSize * HiddenDim;
             }
             else
             {
+                if (posInfo.ElementCount > int.MaxValue)
+                    throw new InvalidDataException($"Position embedding element count {posInfo.ElementCount} exceeds limit.");
                 int totalElems = (int)posInfo.ElementCount;
                 _posTable1D = LoadTensorAsFloats(gguf, posInfo, totalElems);
                 _posTableSize = totalElems / HiddenDim;
@@ -1081,7 +1090,21 @@ public sealed unsafe class GgufVisionEncoder : IDisposable
 
     private static float[] LoadTensorAsFloats(GgufFile gguf, GgufTensorInfo info, int expectedCount)
     {
-        int count = Math.Min(expectedCount, (int)info.ElementCount);
+        if (expectedCount < 0)
+            throw new ArgumentOutOfRangeException(nameof(expectedCount));
+        if (info.ElementCount < (ulong)expectedCount || info.ElementCount > int.MaxValue)
+            throw new InvalidDataException($"Tensor '{info.Name}' element count ({info.ElementCount}) does not satisfy expected count ({expectedCount}).");
+
+        int count = expectedCount;
+        ulong minBytes = info.Type switch
+        {
+            GgufType.F32 => (ulong)count * 4UL,
+            GgufType.F16 or GgufType.BF16 => (ulong)count * 2UL,
+            _ => 0UL
+        };
+        if (minBytes > 0 && info.GetByteSize() < minBytes)
+            throw new InvalidDataException($"Tensor '{info.Name}' byte size ({info.GetByteSize()}) is smaller than required ({minBytes}).");
+
         float[] dst = new float[expectedCount];
         byte* ptr = gguf.GetTensorPointer(info);
 

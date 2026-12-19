@@ -92,7 +92,17 @@ public unsafe sealed partial class Wan3DVaeDecoder : IDisposable
         if (!sf.Tensors.TryGetValue(name, out var info))
             throw new KeyNotFoundException($"Tensor '{name}' not found in Safetensors file.");
 
+        if (info.ElementCount > int.MaxValue)
+            throw new InvalidDataException($"Tensor '{name}' element count {info.ElementCount} exceeds supported limit.");
         int count = (int)info.ElementCount;
+        ulong elemBytes = info.Dtype switch
+        {
+            "BF16" or "F16" => 2UL,
+            "F32" => 4UL,
+            _ => throw new NotSupportedException($"Unsupported tensor dtype: {info.Dtype}")
+        };
+        if ((ulong)info.ByteSize < (ulong)count * elemBytes)
+            throw new InvalidDataException($"Tensor '{name}' byte size ({info.ByteSize}) is smaller than required ({(ulong)count * elemBytes}).");
         float[] result = new float[count];
         byte* ptr = sf.GetTensorPointer(name);
 

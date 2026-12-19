@@ -76,7 +76,15 @@ public static unsafe class MediaKernels
     [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
     public static void ConvertRgbToBgrRow(ReadOnlySpan<byte> srcRow, Span<byte> dstRow, int width, int rowStride)
     {
-        int rowBytes = width * 3;
+        if (width < 0)
+            throw new ArgumentOutOfRangeException(nameof(width), "width must be non-negative.");
+        int rowBytes = checked(width * 3);
+        if (rowStride < rowBytes)
+            throw new ArgumentOutOfRangeException(nameof(rowStride), "rowStride must be at least width * 3.");
+        if (srcRow.Length < rowBytes)
+            throw new ArgumentException("srcRow buffer too small.", nameof(srcRow));
+        if (dstRow.Length < rowStride)
+            throw new ArgumentException("dstRow buffer too small.", nameof(dstRow));
         int x = 0;
 
         if (rowBytes >= 16)
@@ -153,7 +161,15 @@ public static unsafe class MediaKernels
         int height,
         int rowStride)
     {
-        int srcRowStride = width * 3;
+        if (width < 0 || height < 0)
+            throw new ArgumentOutOfRangeException(nameof(width), "Dimensions must be non-negative.");
+        int srcRowStride = checked(width * 3);
+        if (rowStride < srcRowStride)
+            throw new ArgumentOutOfRangeException(nameof(rowStride), "rowStride must be at least width * 3.");
+        if (srcRgb.Length < checked((long)srcRowStride * height))
+            throw new ArgumentException("srcRgb buffer too small.", nameof(srcRgb));
+        if (dstBgrFrame.Length < checked((long)rowStride * height))
+            throw new ArgumentException("dstBgrFrame buffer too small.", nameof(dstBgrFrame));
         for (int y = 0; y < height; y++)
         {
             int srcY = height - 1 - y; // Bottom-up
