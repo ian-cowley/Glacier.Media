@@ -17,6 +17,8 @@ public static unsafe class KittenTensorOps
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static float Dot(ReadOnlySpan<float> a, ReadOnlySpan<float> b)
     {
+        if (b.Length < a.Length)
+            throw new ArgumentException($"Span b length ({b.Length}) must be at least a length ({a.Length}).", nameof(b));
         int length = a.Length;
         fixed (float* pA = a, pB = b)
         {
@@ -118,6 +120,14 @@ public static unsafe class KittenTensorOps
         int outFeatures)
     {
         if (inFeatures <= 0 || outFeatures <= 0) return;
+        if (input.Length < inFeatures)
+            throw new ArgumentException("input span too small.", nameof(input));
+        if (weight.Length < checked((long)outFeatures * inFeatures))
+            throw new ArgumentException("weight span too small.", nameof(weight));
+        if (!bias.IsEmpty && bias.Length < outFeatures)
+            throw new ArgumentException("bias span too small.", nameof(bias));
+        if (output.Length < outFeatures)
+            throw new ArgumentException("output span too small.", nameof(output));
 
         fixed (float* pIn = input)
         fixed (float* pW = weight)
@@ -237,6 +247,14 @@ public static unsafe class KittenTensorOps
         int outFeatures)
     {
         if (seqLen <= 0 || inFeatures <= 0 || outFeatures <= 0) return;
+        if (input.Length < checked((long)seqLen * inFeatures))
+            throw new ArgumentException("input span too small.", nameof(input));
+        if (weight.Length < checked((long)outFeatures * inFeatures))
+            throw new ArgumentException("weight span too small.", nameof(weight));
+        if (!bias.IsEmpty && bias.Length < outFeatures)
+            throw new ArgumentException("bias span too small.", nameof(bias));
+        if (output.Length < checked((long)seqLen * outFeatures))
+            throw new ArgumentException("output span too small.", nameof(output));
 
         fixed (float* pIn = input)
         fixed (float* pW = weight)
@@ -276,8 +294,19 @@ public static unsafe class KittenTensorOps
         int stride = 1,
         int dilation = 1)
     {
-        int effKernel = (kernelSize - 1) * dilation + 1;
+        if (inChannels <= 0 || outChannels <= 0 || length <= 0 || kernelSize <= 0 || padding < 0 || stride <= 0 || dilation <= 0)
+            throw new ArgumentOutOfRangeException(nameof(kernelSize), "Conv1D dimensions, stride, and dilation must be positive and padding non-negative.");
+        int effKernel = checked((kernelSize - 1) * dilation + 1);
         int outLength = (length + 2 * padding - effKernel) / stride + 1;
+        if (outLength <= 0) return;
+        if (input.Length < checked((long)inChannels * length))
+            throw new ArgumentException("input span too small.", nameof(input));
+        if (weight.Length < checked((long)outChannels * inChannels * kernelSize))
+            throw new ArgumentException("weight span too small.", nameof(weight));
+        if (!bias.IsEmpty && bias.Length < outChannels)
+            throw new ArgumentException("bias span too small.", nameof(bias));
+        if (output.Length < checked((long)outChannels * outLength))
+            throw new ArgumentException("output span too small.", nameof(output));
         if (outLength <= 0 || inChannels <= 0 || outChannels <= 0) return;
 
         int kDim = checked(inChannels * kernelSize);

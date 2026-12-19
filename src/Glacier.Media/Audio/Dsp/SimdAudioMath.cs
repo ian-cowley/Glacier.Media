@@ -308,6 +308,10 @@ public static unsafe class SimdAudioMath
     public static void SnakeInPlace(Span<float> x, ReadOnlySpan<float> alpha, int channels, int time)
     {
         if (channels <= 0 || time <= 0) return;
+        if (alpha.Length < channels)
+            throw new ArgumentException($"alpha span length ({alpha.Length}) must be at least channels ({channels}).", nameof(alpha));
+        if (x.Length < checked((long)channels * time))
+            throw new ArgumentException($"x span length ({x.Length}) must be at least channels * time ({(long)channels * time}).", nameof(x));
 
         fixed (float* pX = x)
         fixed (float* pAlpha = alpha)

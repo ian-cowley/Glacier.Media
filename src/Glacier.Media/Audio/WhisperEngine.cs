@@ -309,29 +309,45 @@ public sealed class WhisperEngine : ISpeechRecognizer
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(sampleRate);
 
+        Interlocked.Increment(ref _activeLocalUsers);
         WhisperModel? localModel = Volatile.Read(ref _localModel);
-        if (localModel != null)
+        if (localModel != null && Volatile.Read(ref _disposed) == 0)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            var baseOpts = _localDecodeOptions ?? new WhisperDecodeOptions();
-            var effectiveOpts = new WhisperDecodeOptions
+            try
             {
-                Language = language ?? _defaultLanguage ?? baseOpts.Language,
-                Translate = baseOpts.Translate,
-                IncludeTimestamps = baseOpts.IncludeTimestamps,
-                BeamSize = baseOpts.BeamSize,
-                LengthPenalty = baseOpts.LengthPenalty,
-                MaxNewTokens = baseOpts.MaxNewTokens,
-                RepetitionNgramSize = baseOpts.RepetitionNgramSize,
-                MaxRepetitionCount = baseOpts.MaxRepetitionCount,
-                NoSpeechThreshold = baseOpts.NoSpeechThreshold,
-                PadToWindowLength = baseOpts.PadToWindowLength,
-                CaptureCrossAttention = baseOpts.CaptureCrossAttention,
-                AlignAttLayer = baseOpts.AlignAttLayer
-            };
+                cancellationToken.ThrowIfCancellationRequested();
+                var baseOpts = _localDecodeOptions ?? new WhisperDecodeOptions();
+                var effectiveOpts = new WhisperDecodeOptions
+                {
+                    Language = language ?? _defaultLanguage ?? baseOpts.Language,
+                    Translate = baseOpts.Translate,
+                    IncludeTimestamps = baseOpts.IncludeTimestamps,
+                    BeamSize = baseOpts.BeamSize,
+                    LengthPenalty = baseOpts.LengthPenalty,
+                    MaxNewTokens = baseOpts.MaxNewTokens,
+                    RepetitionNgramSize = baseOpts.RepetitionNgramSize,
+                    MaxRepetitionCount = baseOpts.MaxRepetitionCount,
+                    NoSpeechThreshold = baseOpts.NoSpeechThreshold,
+                    PadToWindowLength = baseOpts.PadToWindowLength,
+                    CaptureCrossAttention = baseOpts.CaptureCrossAttention,
+                    AlignAttLayer = baseOpts.AlignAttLayer
+                };
 
-            return await Task.Run(() => localModel.Transcribe(audio.Span, sampleRate, effectiveOpts), cancellationToken).ConfigureAwait(false);
+                return await Task.Run(() => localModel.Transcribe(audio.Span, sampleRate, effectiveOpts), cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                if (Interlocked.Decrement(ref _activeLocalUsers) == 0 && Volatile.Read(ref _disposed) != 0 && _ownsLocalModel)
+                {
+                    Interlocked.Exchange(ref _localModel, null)?.Dispose();
+                }
+            }
         }
+        if (Interlocked.Decrement(ref _activeLocalUsers) == 0 && Volatile.Read(ref _disposed) != 0 && _ownsLocalModel)
+        {
+            Interlocked.Exchange(ref _localModel, null)?.Dispose();
+        }
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
         OpenAiWhisperClient? client = await ResolveClientAsync(cancellationToken).ConfigureAwait(false);
         if (client == null)
@@ -448,6 +464,8 @@ public sealed class WhisperEngine : ISpeechRecognizer
         }
     }
 
+    private int _activeLocalUsers;
+
     private void TryDisposeDiscoveryResources()
     {
         if (Interlocked.CompareExchange(ref _lockDisposed, 1, 0) == 0)
@@ -466,7 +484,7 @@ public sealed class WhisperEngine : ISpeechRecognizer
 
         if (_ownsClient)
             Interlocked.Exchange(ref _client, null)?.Dispose();
-        if (_ownsLocalModel)
+        if (_ownsLocalModel && Volatile.Read(ref _activeLocalUsers) == 0)
             Interlocked.Exchange(ref _localModel, null)?.Dispose();
 
         // Only dispose _discoveryLock / _disposeCts immediately if no ResolveClientAsync caller is active;
