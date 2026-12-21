@@ -5,6 +5,7 @@ using System.Buffers;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.Arm;
 using System.Runtime.Intrinsics.X86;
 
 /// <summary>
@@ -104,7 +105,29 @@ public static unsafe class MediaKernels
                 }
             }
 
-            if (Vector128.IsHardwareAccelerated)
+            if (AdvSimd.Arm64.IsSupported)
+            {
+                var mask = RgbToBgrShuffleMask15;
+
+                int limit2 = rowBytes - 31;
+                while (x <= limit2)
+                {
+                    var v0 = Vector128.LoadUnsafe(ref rSrc, (nuint)x);
+                    var v1 = Vector128.LoadUnsafe(ref rSrc, (nuint)(x + 15));
+                    AdvSimd.Arm64.VectorTableLookup(v0, mask).StoreUnsafe(ref rDst, (nuint)x);
+                    AdvSimd.Arm64.VectorTableLookup(v1, mask).StoreUnsafe(ref rDst, (nuint)(x + 15));
+                    x += 30;
+                }
+
+                int limit1 = rowBytes - 16;
+                while (x <= limit1)
+                {
+                    var v = Vector128.LoadUnsafe(ref rSrc, (nuint)x);
+                    AdvSimd.Arm64.VectorTableLookup(v, mask).StoreUnsafe(ref rDst, (nuint)x);
+                    x += 15;
+                }
+            }
+            else if (Vector128.IsHardwareAccelerated)
             {
                 var mask = RgbToBgrShuffleMask15;
 
@@ -373,6 +396,44 @@ public static unsafe class MediaKernels
                         }
                     }
                 }
+                else if (AdvSimd.IsSupported && evenChromaPairs >= 4)
+                {
+                    var vUr = Vector128.Create(c.Ur); var vUg = Vector128.Create(c.Ug); var vUb = Vector128.Create(c.Ub);
+                    var vVr = Vector128.Create(c.Vr); var vVg = Vector128.Create(c.Vg); var vVb = Vector128.Create(c.Vb);
+                    var vRound = Vector128.Create(16384);
+                    var v128 = Vector128.Create(128);
+                    var vMin = Vector128.Create(c.UvMin);
+                    var vMax = Vector128.Create(c.UvMax);
+
+                    for (; cx <= evenChromaPairs - 4; cx += 4)
+                    {
+                        for (int k = 0; k < 4; k++)
+                        {
+                            int o0 = ((cx + k) << 1) * 3;
+                            rAvgBuf[k] = (row0[o0] + row0[o0 + 3] + row1[o0] + row1[o0 + 3] + 2) >> 2;
+                            gAvgBuf[k] = (row0[o0 + 1] + row0[o0 + 4] + row1[o0 + 1] + row1[o0 + 4] + 2) >> 2;
+                            bAvgBuf[k] = (row0[o0 + 2] + row0[o0 + 5] + row1[o0 + 2] + row1[o0 + 5] + 2) >> 2;
+                        }
+
+                        var vr = Vector128.Load(rAvgBuf);
+                        var vg = Vector128.Load(gAvgBuf);
+                        var vb = Vector128.Load(bAvgBuf);
+
+                        var vuSum = AdvSimd.Add(AdvSimd.Add(AdvSimd.Add(AdvSimd.Multiply(vr, vUr), AdvSimd.Multiply(vg, vUg)), AdvSimd.Multiply(vb, vUb)), vRound);
+                        var vvSum = AdvSimd.Add(AdvSimd.Add(AdvSimd.Add(AdvSimd.Multiply(vr, vVr), AdvSimd.Multiply(vg, vVg)), AdvSimd.Multiply(vb, vVb)), vRound);
+                        var vu = AdvSimd.Add(AdvSimd.ShiftRightArithmetic(vuSum, 15), v128);
+                        var vv = AdvSimd.Add(AdvSimd.ShiftRightArithmetic(vvSum, 15), v128);
+
+                        AdvSimd.Min(AdvSimd.Max(vu, vMin), vMax).Store(uOutBuf);
+                        AdvSimd.Min(AdvSimd.Max(vv, vMin), vMax).Store(vOutBuf);
+
+                        for (int k = 0; k < 4; k++)
+                        {
+                            dstU[cx + k] = (byte)uOutBuf[k];
+                            dstV[cx + k] = (byte)vOutBuf[k];
+                        }
+                    }
+                }
 
                 for (; cx < chromaW; cx++)
                 {
@@ -515,6 +576,45 @@ public static unsafe class MediaKernels
                         }
                     }
                 }
+                else if (AdvSimd.IsSupported && evenChromaPairs >= 4)
+                {
+                    var vUr = Vector128.Create(c.Ur); var vUg = Vector128.Create(c.Ug); var vUb = Vector128.Create(c.Ub);
+                    var vVr = Vector128.Create(c.Vr); var vVg = Vector128.Create(c.Vg); var vVb = Vector128.Create(c.Vb);
+                    var vRound = Vector128.Create(16384);
+                    var v128 = Vector128.Create(128);
+                    var vMin = Vector128.Create(c.UvMin);
+                    var vMax = Vector128.Create(c.UvMax);
+
+                    for (; cx <= evenChromaPairs - 4; cx += 4)
+                    {
+                        for (int k = 0; k < 4; k++)
+                        {
+                            int o0 = ((cx + k) << 1) * 3;
+                            rAvgBuf[k] = (row0[o0] + row0[o0 + 3] + row1[o0] + row1[o0 + 3] + 2) >> 2;
+                            gAvgBuf[k] = (row0[o0 + 1] + row0[o0 + 4] + row1[o0 + 1] + row1[o0 + 4] + 2) >> 2;
+                            bAvgBuf[k] = (row0[o0 + 2] + row0[o0 + 5] + row1[o0 + 2] + row1[o0 + 5] + 2) >> 2;
+                        }
+
+                        var vr = Vector128.Load(rAvgBuf);
+                        var vg = Vector128.Load(gAvgBuf);
+                        var vb = Vector128.Load(bAvgBuf);
+
+                        var vuSum = AdvSimd.Add(AdvSimd.Add(AdvSimd.Add(AdvSimd.Multiply(vr, vUr), AdvSimd.Multiply(vg, vUg)), AdvSimd.Multiply(vb, vUb)), vRound);
+                        var vvSum = AdvSimd.Add(AdvSimd.Add(AdvSimd.Add(AdvSimd.Multiply(vr, vVr), AdvSimd.Multiply(vg, vVg)), AdvSimd.Multiply(vb, vVb)), vRound);
+                        var vu = AdvSimd.Add(AdvSimd.ShiftRightArithmetic(vuSum, 15), v128);
+                        var vv = AdvSimd.Add(AdvSimd.ShiftRightArithmetic(vvSum, 15), v128);
+
+                        AdvSimd.Min(AdvSimd.Max(vu, vMin), vMax).Store(uOutBuf);
+                        AdvSimd.Min(AdvSimd.Max(vv, vMin), vMax).Store(vOutBuf);
+
+                        for (int k = 0; k < 4; k++)
+                        {
+                            int o = (cx + k) << 1;
+                            dstUv[o] = (byte)uOutBuf[k];
+                            dstUv[o + 1] = (byte)vOutBuf[k];
+                        }
+                    }
+                }
 
                 for (; cx < chromaW; cx++)
                 {
@@ -590,6 +690,35 @@ public static unsafe class MediaKernels
                 var vy = ((Vector256.Load(rBuf) * vYr + Vector256.Load(gBuf) * vYg + Vector256.Load(bBuf) * vYb + vRound) >> 15) + vOff;
                 Vector256.Min(Vector256.Max(vy, vMin), vMax).Store(yBuf);
                 for (int k = 0; k < 8; k++) yRow[x + k] = (byte)yBuf[k];
+            }
+        }
+        else if (AdvSimd.IsSupported && width >= 4)
+        {
+            var vYr = Vector128.Create(c.Yr);
+            var vYg = Vector128.Create(c.Yg);
+            var vYb = Vector128.Create(c.Yb);
+            var vRound = Vector128.Create(16384);
+            var vOff = Vector128.Create(c.YOff);
+            var vMin = Vector128.Create(c.YMin);
+            var vMax = Vector128.Create(c.YMax);
+
+            for (; x <= width - 4; x += 4)
+            {
+                byte* p = rgbRow + x * 3;
+                for (int k = 0; k < 4; k++)
+                {
+                    rBuf[k] = p[k * 3];
+                    gBuf[k] = p[k * 3 + 1];
+                    bBuf[k] = p[k * 3 + 2];
+                }
+                var sum = AdvSimd.Add(
+                    AdvSimd.Add(
+                        AdvSimd.Add(AdvSimd.Multiply(Vector128.Load(rBuf), vYr), AdvSimd.Multiply(Vector128.Load(gBuf), vYg)),
+                        AdvSimd.Multiply(Vector128.Load(bBuf), vYb)),
+                    vRound);
+                var vy = AdvSimd.Add(AdvSimd.ShiftRightArithmetic(sum, 15), vOff);
+                AdvSimd.Min(AdvSimd.Max(vy, vMin), vMax).Store(yBuf);
+                for (int k = 0; k < 4; k++) yRow[x + k] = (byte)yBuf[k];
             }
         }
 
@@ -726,6 +855,50 @@ public static unsafe class MediaKernels
 
                         byte* dst = rgbRow + x * 3;
                         for (int k = 0; k < 8; k++)
+                        {
+                            dst[k * 3] = (byte)rOut[k];
+                            dst[k * 3 + 1] = (byte)gOut[k];
+                            dst[k * 3 + 2] = (byte)bOut[k];
+                        }
+                    }
+                }
+                else if (AdvSimd.IsSupported && width >= 4)
+                {
+                    var vYScale = Vector128.Create(c.YScale);
+                    var vYOff = Vector128.Create(c.YOff);
+                    var v128 = Vector128.Create(128);
+                    var vRv = Vector128.Create(c.Rv);
+                    var vGu = Vector128.Create(c.Gu);
+                    var vGv = Vector128.Create(c.Gv);
+                    var vBu = Vector128.Create(c.Bu);
+                    var vRound = Vector128.Create(8192);
+                    var vZero = Vector128<int>.Zero;
+                    var v255 = Vector128.Create(255);
+
+                    for (; x <= width - 4; x += 4)
+                    {
+                        for (int k = 0; k < 4; k++)
+                        {
+                            int cx = (x + k) >> 1;
+                            yBuf[k] = yRow[x + k];
+                            uBuf[k] = uRow[cx];
+                            vBuf[k] = vRow[cx];
+                        }
+
+                        var vy = AdvSimd.Add(AdvSimd.Multiply(AdvSimd.Subtract(Vector128.Load(yBuf), vYOff), vYScale), vRound);
+                        var vu = AdvSimd.Subtract(Vector128.Load(uBuf), v128);
+                        var vv = AdvSimd.Subtract(Vector128.Load(vBuf), v128);
+
+                        var vr = AdvSimd.ShiftRightArithmetic(AdvSimd.Add(vy, AdvSimd.Multiply(vv, vRv)), 14);
+                        var vg = AdvSimd.ShiftRightArithmetic(AdvSimd.Add(AdvSimd.Add(vy, AdvSimd.Multiply(vu, vGu)), AdvSimd.Multiply(vv, vGv)), 14);
+                        var vb = AdvSimd.ShiftRightArithmetic(AdvSimd.Add(vy, AdvSimd.Multiply(vu, vBu)), 14);
+
+                        AdvSimd.Min(AdvSimd.Max(vr, vZero), v255).Store(rOut);
+                        AdvSimd.Min(AdvSimd.Max(vg, vZero), v255).Store(gOut);
+                        AdvSimd.Min(AdvSimd.Max(vb, vZero), v255).Store(bOut);
+
+                        byte* dst = rgbRow + x * 3;
+                        for (int k = 0; k < 4; k++)
                         {
                             dst[k * 3] = (byte)rOut[k];
                             dst[k * 3 + 1] = (byte)gOut[k];
@@ -1048,6 +1221,22 @@ public static unsafe class MediaKernels
                 acc.Store(pOut + i);
             }
         }
+        if (AdvSimd.IsSupported && i <= rowFloats - 4)
+        {
+            var vw0 = Vector128.Create(w0);
+            for (; i <= rowFloats - 4; i += 4)
+            {
+                var acc = AdvSimd.Multiply(Vector128.Load(src0 + i), vw0);
+                for (int t = 1; t < tapCount; t++)
+                {
+                    acc = AdvSimd.FusedMultiplyAdd(
+                        acc,
+                        Vector128.Load(pTmp + (nint)(y0 + t) * rowFloats + i),
+                        Vector128.Create(weights[t]));
+                }
+                acc.Store(pOut + i);
+            }
+        }
         for (; i < rowFloats; i++)
         {
             float acc = src0[i] * w0;
@@ -1086,6 +1275,18 @@ public static unsafe class MediaKernels
                 var v = Vector256.Min(Vector256.Max(Vector256.Load(src + i), vZero), v255) + vHalf;
                 Vector256.ConvertToInt32(v).Store(tmp);
                 for (int k = 0; k < 8; k++) dst[i + k] = (byte)tmp[k];
+            }
+        }
+        if (AdvSimd.IsSupported && i <= count - 4)
+        {
+            var vZero = Vector128<float>.Zero;
+            var v255 = Vector128.Create(255f);
+            var vHalf = Vector128.Create(0.5f);
+            for (; i <= count - 4; i += 4)
+            {
+                var v = AdvSimd.Add(AdvSimd.Min(AdvSimd.Max(Vector128.Load(src + i), vZero), v255), vHalf);
+                AdvSimd.ConvertToInt32RoundToZero(v).Store(tmp);
+                for (int k = 0; k < 4; k++) dst[i + k] = (byte)tmp[k];
             }
         }
         for (; i < count; i++)
@@ -1265,6 +1466,26 @@ public static unsafe class MediaKernels
                     Vector256.FusedMultiplyAdd(Vector256.ConvertToSingle(Vector256.Load(bInt)), vSb, vBb).Store(dstB + s);
                 }
             }
+            if (AdvSimd.IsSupported && s <= spatial - 4)
+            {
+                var vSr = Vector128.Create(scaleR); var vBr = Vector128.Create(biasR);
+                var vSg = Vector128.Create(scaleG); var vBg = Vector128.Create(biasG);
+                var vSb = Vector128.Create(scaleB); var vBb = Vector128.Create(biasB);
+
+                for (; s <= spatial - 4; s += 4)
+                {
+                    byte* p = pSrc + (nint)s * channels;
+                    for (int k = 0; k < 4; k++)
+                    {
+                        rInt[k] = p[k * channels];
+                        gInt[k] = p[k * channels + 1];
+                        bInt[k] = p[k * channels + 2];
+                    }
+                    AdvSimd.FusedMultiplyAdd(vBr, AdvSimd.ConvertToSingle(Vector128.Load(rInt)), vSr).Store(dstR + s);
+                    AdvSimd.FusedMultiplyAdd(vBg, AdvSimd.ConvertToSingle(Vector128.Load(gInt)), vSg).Store(dstG + s);
+                    AdvSimd.FusedMultiplyAdd(vBb, AdvSimd.ConvertToSingle(Vector128.Load(bInt)), vSb).Store(dstB + s);
+                }
+            }
             for (; s < spatial; s++)
             {
                 byte* p = pSrc + (nint)s * channels;
@@ -1352,6 +1573,33 @@ public static unsafe class MediaKernels
 
                     byte* dst = pDst + (nint)s * 3;
                     for (int k = 0; k < 8; k++)
+                    {
+                        dst[k * 3] = (byte)rOut[k];
+                        dst[k * 3 + 1] = (byte)gOut[k];
+                        dst[k * 3 + 2] = (byte)bOut[k];
+                    }
+                }
+            }
+            if (AdvSimd.IsSupported && s <= spatial - 4)
+            {
+                var vScale = Vector128.Create(scale);
+                var vBias = Vector128.Create(bias);
+                var vZero = Vector128<float>.Zero;
+                var v255 = Vector128.Create(255.0f);
+                var vHalf = Vector128.Create(0.5f);
+
+                for (; s <= spatial - 4; s += 4)
+                {
+                    var vr = AdvSimd.Add(AdvSimd.Min(AdvSimd.Max(AdvSimd.FusedMultiplyAdd(vBias, Vector128.Load(srcR + s), vScale), vZero), v255), vHalf);
+                    var vg = AdvSimd.Add(AdvSimd.Min(AdvSimd.Max(AdvSimd.FusedMultiplyAdd(vBias, Vector128.Load(srcG + s), vScale), vZero), v255), vHalf);
+                    var vb = AdvSimd.Add(AdvSimd.Min(AdvSimd.Max(AdvSimd.FusedMultiplyAdd(vBias, Vector128.Load(srcB + s), vScale), vZero), v255), vHalf);
+
+                    AdvSimd.ConvertToInt32RoundToZero(vr).Store(rOut);
+                    AdvSimd.ConvertToInt32RoundToZero(vg).Store(gOut);
+                    AdvSimd.ConvertToInt32RoundToZero(vb).Store(bOut);
+
+                    byte* dst = pDst + (nint)s * 3;
+                    for (int k = 0; k < 4; k++)
                     {
                         dst[k * 3] = (byte)rOut[k];
                         dst[k * 3 + 1] = (byte)gOut[k];
@@ -1462,6 +1710,33 @@ public static unsafe class MediaKernels
                     for (int k = 0; k < 8; k++) pDst[i + k] = (byte)tmpOut[k];
                 }
             }
+            if (AdvSimd.IsSupported && i <= len - 4)
+            {
+                var vw0 = Vector128.Create(w0);
+                var vw1 = Vector128.Create(w1);
+                var vw2 = Vector128.Create(w2);
+                var vw3 = Vector128.Create(w3);
+                var vZero = Vector128<float>.Zero;
+                var v255 = Vector128.Create(255.0f);
+                var vHalf = Vector128.Create(0.5f);
+
+                for (; i <= len - 4; i += 4)
+                {
+                    var v0 = AdvSimd.ConvertToSingle(WidenByte4ToInt128(p0 + i));
+                    var v1 = AdvSimd.ConvertToSingle(WidenByte4ToInt128(p1 + i));
+                    var v2 = AdvSimd.ConvertToSingle(WidenByte4ToInt128(p2 + i));
+                    var v3 = AdvSimd.ConvertToSingle(WidenByte4ToInt128(p3 + i));
+
+                    var acc = AdvSimd.Multiply(v0, vw0);
+                    acc = AdvSimd.FusedMultiplyAdd(acc, v1, vw1);
+                    acc = AdvSimd.FusedMultiplyAdd(acc, v2, vw2);
+                    acc = AdvSimd.FusedMultiplyAdd(acc, v3, vw3);
+
+                    acc = AdvSimd.Add(AdvSimd.Min(AdvSimd.Max(acc, vZero), v255), vHalf);
+                    AdvSimd.ConvertToInt32RoundToZero(acc).Store(tmpOut);
+                    for (int k = 0; k < 4; k++) pDst[i + k] = (byte)tmpOut[k];
+                }
+            }
             for (; i < len; i++)
             {
                 float val = w0 * p0[i] + w1 * p1[i] + w2 * p2[i] + w3 * p3[i];
@@ -1494,6 +1769,12 @@ public static unsafe class MediaKernels
         return Vector256.Create(
             (int)ptr[0], ptr[1], ptr[2], ptr[3],
             ptr[4], ptr[5], ptr[6], ptr[7]);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<int> WidenByte4ToInt128(byte* ptr)
+    {
+        return Vector128.Create((int)ptr[0], ptr[1], ptr[2], ptr[3]);
     }
 
     // -------------------------------------------------------------------------
@@ -1545,6 +1826,18 @@ public static unsafe class MediaKernels
                     var va = Vector128.Load(pA + i);
                     var vb = Vector128.Load(pB + i);
                     acc += Sse2.SumAbsoluteDifferences(va, vb).AsUInt64();
+                }
+                totalDiff += acc.GetElement(0) + acc.GetElement(1);
+            }
+            if (AdvSimd.IsSupported && i <= len - 16)
+            {
+                var acc = Vector128<ulong>.Zero;
+                for (; i <= len - 16; i += 16)
+                {
+                    var diff = AdvSimd.AbsoluteDifference(Vector128.Load(pA + i), Vector128.Load(pB + i));
+                    var sum16 = AdvSimd.AddPairwiseWidening(diff);
+                    var sum32 = AdvSimd.AddPairwiseWidening(sum16);
+                    acc = AdvSimd.Add(acc, AdvSimd.AddPairwiseWidening(sum32));
                 }
                 totalDiff += acc.GetElement(0) + acc.GetElement(1);
             }

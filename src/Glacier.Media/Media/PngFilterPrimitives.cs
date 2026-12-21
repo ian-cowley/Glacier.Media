@@ -3,6 +3,7 @@ namespace Glacier.Media;
 using System;
 using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.Arm;
 using System.Runtime.Intrinsics.X86;
 
 /// <summary>
@@ -234,7 +235,12 @@ public static unsafe class PngFilterPrimitives
                         for (; i <= len - 32; i += 32)
                             (Vector256.Load(pRaw + i) + Vector256.Load(pPrev + i)).Store(pCurr + i);
                     }
-                    if (Vector128.IsHardwareAccelerated && i <= len - 16)
+                    if (AdvSimd.IsSupported && i <= len - 16)
+                    {
+                        for (; i <= len - 16; i += 16)
+                            AdvSimd.Add(Vector128.Load(pRaw + i), Vector128.Load(pPrev + i)).Store(pCurr + i);
+                    }
+                    else if (Vector128.IsHardwareAccelerated && i <= len - 16)
                     {
                         for (; i <= len - 16; i += 16)
                             (Vector128.Load(pRaw + i) + Vector128.Load(pPrev + i)).Store(pCurr + i);
@@ -312,6 +318,11 @@ public static unsafe class PngFilterPrimitives
                 for (; i2 <= len - 32; i2 += 32)
                     (Vector256.Load(pCurr + i2) - Vector256.Load(pCurr + i2 - bpp)).Store(pDst + i2);
             }
+            if (AdvSimd.IsSupported && len - i2 >= 16)
+            {
+                for (; i2 <= len - 16; i2 += 16)
+                    AdvSimd.Subtract(Vector128.Load(pCurr + i2), Vector128.Load(pCurr + i2 - bpp)).Store(pDst + i2);
+            }
             for (; i2 < len; i2++) pDst[i2] = (byte)(pCurr[i2] - pCurr[i2 - bpp]);
         }
     }
@@ -333,7 +344,12 @@ public static unsafe class PngFilterPrimitives
                 for (; i <= len - 32; i += 32)
                     (Vector256.Load(pCurr + i) - Vector256.Load(pPrev + i)).Store(pDst + i);
             }
-            if (Vector128.IsHardwareAccelerated && i <= len - 16)
+            if (AdvSimd.IsSupported && i <= len - 16)
+            {
+                for (; i <= len - 16; i += 16)
+                    AdvSimd.Subtract(Vector128.Load(pCurr + i), Vector128.Load(pPrev + i)).Store(pDst + i);
+            }
+            else if (Vector128.IsHardwareAccelerated && i <= len - 16)
             {
                 for (; i <= len - 16; i += 16)
                     (Vector128.Load(pCurr + i) - Vector128.Load(pPrev + i)).Store(pDst + i);
@@ -408,6 +424,20 @@ public static unsafe class PngFilterPrimitives
                     acc += Avx2.SumAbsoluteDifferences(absB, zero).AsUInt64();
                 }
                 sum += Vector256.Sum(acc);
+            }
+            if (AdvSimd.IsSupported && i <= len - 16)
+            {
+                var acc = Vector128<ulong>.Zero;
+                for (; i <= len - 16; i += 16)
+                {
+                    var v = Vector128.Load((sbyte*)(p + i));
+                    // Abs(sbyte) handles -128 -> 0x80u = 128 correctly in unsigned byte space.
+                    var absB = AdvSimd.Abs(v).AsByte();
+                    var sum16 = AdvSimd.AddPairwiseWidening(absB);
+                    var sum32 = AdvSimd.AddPairwiseWidening(sum16);
+                    acc = AdvSimd.Add(acc, AdvSimd.AddPairwiseWidening(sum32));
+                }
+                sum += acc.GetElement(0) + acc.GetElement(1);
             }
             for (; i < len; i++)
             {
