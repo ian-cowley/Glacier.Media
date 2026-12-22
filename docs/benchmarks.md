@@ -4,11 +4,17 @@ Every number below was measured directly on local hardware in Release mode (`.NE
 
 ## Test Hardware
 
+### Workstation 1 — Windows 11 x64 + Dual GPU
 - **CPU:** AMD Ryzen AI 9 HX 370 (12 physical cores / 24 logical threads, Zen 5, AVX-512F)
 - **Discrete GPU:** NVIDIA GeForce RTX 4060 Laptop GPU (`sm_89`, 8 GB GDDR6, WDDM safe budget `6,464 MiB`)
 - **Integrated GPU:** AMD Radeon 890M (`gfx1150`, `amdhip64_7.dll` ROCm/HIP UMA, safe budget `11,424 MiB`)
 - **Memory & OS:** 31 GB RAM, Windows 11 (`10.0.26300`)
 - **Runtime:** `.NET 10.0.15` (`.NET SDK 11.0.100`, Native AOT / Trim / SingleFile analyzers active with `0` warnings)
+
+### Workstation 2 — Apple Silicon M6 (`AdvSimd.Arm64`)
+- **SoC / CPU:** Apple M6 (12 cores: 2 Super + 4 Performance + 6 Efficiency)
+- **Unified Memory & OS:** `32 GiB` UMA, `macOS 27.3.0` (`Arm64`)
+- **Runtime:** `.NET 10.0.16` (Release `Arm64`, `AdvSimd=True`, `AdvSimd.Arm64=True`, `Crc32.Arm64=True`, `0` warnings)
 
 ---
 
@@ -117,3 +123,16 @@ Verified live on both NVIDIA RTX 4060 (CUDA) and AMD Radeon 890M (ROCm/HIP) with
 | `RadialBlockSparseAttention` (NeurIPS 2025) | `T=32, HW=64, N=2048` (`82.2%` sparsity; `93.96%` @ `T=128`) | **`24.18 ms` (`3.91x`)** | Down from `94.61 ms` dense (`DenseParityMaxDiff = 8.20e-8`) |
 | `Mp4Muxer` -> `Mp4Reader` -> `JpegDecoder` | `128x96x6` progressive & fragmented ISO-BMFF | **`minPSNR = 43.87 dB`** | Progressive `13,388 B`, Fragmented (`3 moof`) `13,700 B`, PhotoJpeg `12,793 B`; H.264 `avc1`/`avcC` & HEVC `hvc1`/`hvcC` passthrough |
 | `GgufVisionEncoder` (Production ViT) | Real local `mmproj-embeddinggemma-2-Q8_0.gguf` (`144x144`) | **`774 ms` (`81 -> 9x512`)** | `SelfCos = 1.000000`, `SunsetVsOcean = 0.8718 > SunsetVsChecker = 0.3332`, `DivPrune` & `ToMe` integrated |
+
+---
+
+## 7. Apple Silicon M6 ARM64 NEON Pixel & PNG Filter Kernels (`v1.3.0`)
+
+Measured in `Release` on Apple M6 (`macOS 27.3.0`, `.NET 10.0.16` `Arm64`, `AdvSimd.Arm64`, `Glacier.Inference 1.16.0`):
+
+| Benchmark | Shape | Warmup/Iters | Median (ms) | Mean (ms) | p95 (ms) | Primary Throughput | Secondary | vs Base | Notes |
+| :--- | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| `convert_rgb_to_bgr_row` | `1920x1080` | `5/40` | `0.0790` | `0.0872` | `0.0825` | **26,248.1 MP/s** | `78.74 GB/s` | `0.96x` | `VectorTableLookup` RGB/BGR shuffle |
+| `rgb_to_yuv420p` | `1920x1080` | `5/30` | `0.8317` | `0.8268` | `0.8448` | **2,493.36 MP/s** | `7.480 GB/s` | **2.86x** | Vectorized NEON BT.601 luma/chroma |
+| `png_select_apply_best_filter` | `1920x1080 RGBA` | `5/25` | `2.6122` | `2.6204` | `2.6436` | **3.175 GB/s** | `2.612 ms` | **6.89x** | Vectorized NEON filter scoring + encode |
+| `png_unfilter_paeth` | `1920x1080 RGBA` | `5/30` | `7.7722` | `7.7942` | `8.1644` | **1.067 GB/s** | `7.772 ms` | **2.13x** | `ZeroExtendWideningLower` + libpng Paeth identity |
