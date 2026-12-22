@@ -336,32 +336,26 @@ public static unsafe class PngFilterPrimitives
                     int idx = bpp;
                     if (hasPrev && bytesPerPixel == 4 && AdvSimd.IsSupported && idx < len)
                     {
-                        // Register-recurrent 4-channel RGBA Paeth: zero reloads of pCurr[i-4] or pPrev[i-4].
-                        Vector64<short> vA = Vector64.Create(
-                            (short)pCurr[0], (short)pCurr[1], (short)pCurr[2], (short)pCurr[3]);
-                        Vector64<short> vC = Vector64.Create(
-                            (short)pPrev[0], (short)pPrev[1], (short)pPrev[2], (short)pPrev[3]);
+                        // Register-recurrent 4-channel RGBA Paeth using NEON widening load and libpng identity:
+                        // pa = |b - c|, pb = |a - c|, pc = |(b - c) + (a - c)|.
+                        Vector64<short> vA = AdvSimd.ZeroExtendWideningLower(
+                            Vector64.CreateScalar(*(uint*)pCurr).AsByte()).GetLower().AsInt16();
+                        Vector64<short> vC = AdvSimd.ZeroExtendWideningLower(
+                            Vector64.CreateScalar(*(uint*)pPrev).AsByte()).GetLower().AsInt16();
                         var byteMask = Vector64.Create((short)0x00FF);
 
                         for (; idx <= len - 4; idx += 4)
                         {
-                            uint prevU32 = *(uint*)(pPrev + idx);
-                            uint rawU32 = *(uint*)(pRaw + idx);
-                            Vector64<short> vB = Vector64.Create(
-                                (short)(prevU32 & 0xFFu),
-                                (short)((prevU32 >> 8) & 0xFFu),
-                                (short)((prevU32 >> 16) & 0xFFu),
-                                (short)(prevU32 >> 24));
-                            Vector64<short> vRaw = Vector64.Create(
-                                (short)(rawU32 & 0xFFu),
-                                (short)((rawU32 >> 8) & 0xFFu),
-                                (short)((rawU32 >> 16) & 0xFFu),
-                                (short)(rawU32 >> 24));
+                            Vector64<short> vB = AdvSimd.ZeroExtendWideningLower(
+                                Vector64.CreateScalar(*(uint*)(pPrev + idx)).AsByte()).GetLower().AsInt16();
+                            Vector64<short> vRaw = AdvSimd.ZeroExtendWideningLower(
+                                Vector64.CreateScalar(*(uint*)(pRaw + idx)).AsByte()).GetLower().AsInt16();
 
-                            Vector64<short> p = AdvSimd.Subtract(AdvSimd.Add(vA, vB), vC);
-                            Vector64<short> pa = AdvSimd.Abs(AdvSimd.Subtract(p, vA)).AsInt16();
-                            Vector64<short> pb = AdvSimd.Abs(AdvSimd.Subtract(p, vB)).AsInt16();
-                            Vector64<short> pc = AdvSimd.Abs(AdvSimd.Subtract(p, vC)).AsInt16();
+                            Vector64<short> bc = AdvSimd.Subtract(vB, vC);
+                            Vector64<short> ac = AdvSimd.Subtract(vA, vC);
+                            Vector64<short> pa = AdvSimd.Abs(bc).AsInt16();
+                            Vector64<short> pb = AdvSimd.Abs(ac).AsInt16();
+                            Vector64<short> pc = AdvSimd.Abs(AdvSimd.Add(bc, ac)).AsInt16();
 
                             Vector64<short> maskA = AdvSimd.Not(AdvSimd.Or(AdvSimd.CompareGreaterThan(pa, pb), AdvSimd.CompareGreaterThan(pa, pc)));
                             Vector64<short> maskB = AdvSimd.Not(AdvSimd.CompareGreaterThan(pb, pc));
@@ -369,7 +363,7 @@ public static unsafe class PngFilterPrimitives
 
                             vA = AdvSimd.And(AdvSimd.Add(vRaw, pred), byteMask);
                             vC = vB;
-                            Vector64<byte> out4 = AdvSimd.ExtractNarrowingLower(Vector128.Create(vA.AsUInt16(), vA.AsUInt16()));
+                            Vector64<byte> out4 = AdvSimd.ExtractNarrowingLower(vA.AsUInt16().ToVector128());
                             *(uint*)(pCurr + idx) = out4.AsUInt32().ToScalar();
                         }
                     }
@@ -517,10 +511,11 @@ public static unsafe class PngFilterPrimitives
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Vector128<short> PaethPredict16Arm64(Vector128<short> a, Vector128<short> b, Vector128<short> c)
     {
-        var p = AdvSimd.Subtract(AdvSimd.Add(a, b), c);
-        var pa = AdvSimd.Abs(AdvSimd.Subtract(p, a));
-        var pb = AdvSimd.Abs(AdvSimd.Subtract(p, b));
-        var pc = AdvSimd.Abs(AdvSimd.Subtract(p, c));
+        var bc = AdvSimd.Subtract(b, c);
+        var ac = AdvSimd.Subtract(a, c);
+        var pa = AdvSimd.Abs(bc);
+        var pb = AdvSimd.Abs(ac);
+        var pc = AdvSimd.Abs(AdvSimd.Add(bc, ac));
 
         var maskA = AdvSimd.Not(AdvSimd.Or(AdvSimd.CompareGreaterThan(pa, pb), AdvSimd.CompareGreaterThan(pa, pc))).AsInt16();
         var maskB = AdvSimd.Not(AdvSimd.CompareGreaterThan(pb, pc)).AsInt16();
