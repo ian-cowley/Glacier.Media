@@ -396,43 +396,9 @@ public static unsafe class MediaKernels
                         }
                     }
                 }
-                else if (AdvSimd.IsSupported && evenChromaPairs >= 4)
+                else if (AdvSimd.Arm64.IsSupported && evenChromaPairs >= 8)
                 {
-                    var vUr = Vector128.Create(c.Ur); var vUg = Vector128.Create(c.Ug); var vUb = Vector128.Create(c.Ub);
-                    var vVr = Vector128.Create(c.Vr); var vVg = Vector128.Create(c.Vg); var vVb = Vector128.Create(c.Vb);
-                    var vRound = Vector128.Create(16384);
-                    var v128 = Vector128.Create(128);
-                    var vMin = Vector128.Create(c.UvMin);
-                    var vMax = Vector128.Create(c.UvMax);
-
-                    for (; cx <= evenChromaPairs - 4; cx += 4)
-                    {
-                        for (int k = 0; k < 4; k++)
-                        {
-                            int o0 = ((cx + k) << 1) * 3;
-                            rAvgBuf[k] = (row0[o0] + row0[o0 + 3] + row1[o0] + row1[o0 + 3] + 2) >> 2;
-                            gAvgBuf[k] = (row0[o0 + 1] + row0[o0 + 4] + row1[o0 + 1] + row1[o0 + 4] + 2) >> 2;
-                            bAvgBuf[k] = (row0[o0 + 2] + row0[o0 + 5] + row1[o0 + 2] + row1[o0 + 5] + 2) >> 2;
-                        }
-
-                        var vr = Vector128.Load(rAvgBuf);
-                        var vg = Vector128.Load(gAvgBuf);
-                        var vb = Vector128.Load(bAvgBuf);
-
-                        var vuSum = AdvSimd.Add(AdvSimd.Add(AdvSimd.Add(AdvSimd.Multiply(vr, vUr), AdvSimd.Multiply(vg, vUg)), AdvSimd.Multiply(vb, vUb)), vRound);
-                        var vvSum = AdvSimd.Add(AdvSimd.Add(AdvSimd.Add(AdvSimd.Multiply(vr, vVr), AdvSimd.Multiply(vg, vVg)), AdvSimd.Multiply(vb, vVb)), vRound);
-                        var vu = AdvSimd.Add(AdvSimd.ShiftRightArithmetic(vuSum, 15), v128);
-                        var vv = AdvSimd.Add(AdvSimd.ShiftRightArithmetic(vvSum, 15), v128);
-
-                        AdvSimd.Min(AdvSimd.Max(vu, vMin), vMax).Store(uOutBuf);
-                        AdvSimd.Min(AdvSimd.Max(vv, vMin), vMax).Store(vOutBuf);
-
-                        for (int k = 0; k < 4; k++)
-                        {
-                            dstU[cx + k] = (byte)uOutBuf[k];
-                            dstV[cx + k] = (byte)vOutBuf[k];
-                        }
-                    }
+                    cx = ComputeChromaRowYuv420pArm64(row0, row1, dstU, dstV, evenChromaPairs, in c);
                 }
 
                 for (; cx < chromaW; cx++)
@@ -576,44 +542,9 @@ public static unsafe class MediaKernels
                         }
                     }
                 }
-                else if (AdvSimd.IsSupported && evenChromaPairs >= 4)
+                else if (AdvSimd.Arm64.IsSupported && evenChromaPairs >= 8)
                 {
-                    var vUr = Vector128.Create(c.Ur); var vUg = Vector128.Create(c.Ug); var vUb = Vector128.Create(c.Ub);
-                    var vVr = Vector128.Create(c.Vr); var vVg = Vector128.Create(c.Vg); var vVb = Vector128.Create(c.Vb);
-                    var vRound = Vector128.Create(16384);
-                    var v128 = Vector128.Create(128);
-                    var vMin = Vector128.Create(c.UvMin);
-                    var vMax = Vector128.Create(c.UvMax);
-
-                    for (; cx <= evenChromaPairs - 4; cx += 4)
-                    {
-                        for (int k = 0; k < 4; k++)
-                        {
-                            int o0 = ((cx + k) << 1) * 3;
-                            rAvgBuf[k] = (row0[o0] + row0[o0 + 3] + row1[o0] + row1[o0 + 3] + 2) >> 2;
-                            gAvgBuf[k] = (row0[o0 + 1] + row0[o0 + 4] + row1[o0 + 1] + row1[o0 + 4] + 2) >> 2;
-                            bAvgBuf[k] = (row0[o0 + 2] + row0[o0 + 5] + row1[o0 + 2] + row1[o0 + 5] + 2) >> 2;
-                        }
-
-                        var vr = Vector128.Load(rAvgBuf);
-                        var vg = Vector128.Load(gAvgBuf);
-                        var vb = Vector128.Load(bAvgBuf);
-
-                        var vuSum = AdvSimd.Add(AdvSimd.Add(AdvSimd.Add(AdvSimd.Multiply(vr, vUr), AdvSimd.Multiply(vg, vUg)), AdvSimd.Multiply(vb, vUb)), vRound);
-                        var vvSum = AdvSimd.Add(AdvSimd.Add(AdvSimd.Add(AdvSimd.Multiply(vr, vVr), AdvSimd.Multiply(vg, vVg)), AdvSimd.Multiply(vb, vVb)), vRound);
-                        var vu = AdvSimd.Add(AdvSimd.ShiftRightArithmetic(vuSum, 15), v128);
-                        var vv = AdvSimd.Add(AdvSimd.ShiftRightArithmetic(vvSum, 15), v128);
-
-                        AdvSimd.Min(AdvSimd.Max(vu, vMin), vMax).Store(uOutBuf);
-                        AdvSimd.Min(AdvSimd.Max(vv, vMin), vMax).Store(vOutBuf);
-
-                        for (int k = 0; k < 4; k++)
-                        {
-                            int o = (cx + k) << 1;
-                            dstUv[o] = (byte)uOutBuf[k];
-                            dstUv[o + 1] = (byte)vOutBuf[k];
-                        }
-                    }
+                    cx = ComputeChromaRowNv12Arm64(row0, row1, dstUv, evenChromaPairs, in c);
                 }
 
                 for (; cx < chromaW; cx++)
@@ -633,6 +564,125 @@ public static unsafe class MediaKernels
                 }
             }
         }
+    }
+
+    private static readonly Vector128<byte> RgbDeinterleaveR0 = Vector128.Create((byte)0, 3, 6, 9, 12, 15, 18, 21, 0, 0, 0, 0, 0, 0, 0, 0);
+    private static readonly Vector128<byte> RgbDeinterleaveG0 = Vector128.Create((byte)1, 4, 7, 10, 13, 16, 19, 22, 0, 0, 0, 0, 0, 0, 0, 0);
+    private static readonly Vector128<byte> RgbDeinterleaveB0 = Vector128.Create((byte)2, 5, 8, 11, 14, 17, 20, 23, 0, 0, 0, 0, 0, 0, 0, 0);
+    private static readonly Vector128<byte> RgbDeinterleaveR1 = Vector128.Create((byte)8, 11, 14, 17, 20, 23, 26, 29, 0, 0, 0, 0, 0, 0, 0, 0);
+    private static readonly Vector128<byte> RgbDeinterleaveG1 = Vector128.Create((byte)9, 12, 15, 18, 21, 24, 27, 30, 0, 0, 0, 0, 0, 0, 0, 0);
+    private static readonly Vector128<byte> RgbDeinterleaveB1 = Vector128.Create((byte)10, 13, 16, 19, 22, 25, 28, 31, 0, 0, 0, 0, 0, 0, 0, 0);
+
+    // Uses 3x 16-byte loads + ARM64 TBL2 (avoids multi-register LD3 hazard in RyuJIT ARM64 when two LD3s share a loop).
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void LoadRgb16Arm64(byte* p, out Vector128<byte> r, out Vector128<byte> g, out Vector128<byte> b)
+    {
+        var v0 = Vector128.Load(p);
+        var v1 = Vector128.Load(p + 16);
+        var v2 = Vector128.Load(p + 32);
+        r = Vector128.Create(
+            AdvSimd.Arm64.VectorTableLookup((v0, v1), RgbDeinterleaveR0).GetLower(),
+            AdvSimd.Arm64.VectorTableLookup((v1, v2), RgbDeinterleaveR1).GetLower());
+        g = Vector128.Create(
+            AdvSimd.Arm64.VectorTableLookup((v0, v1), RgbDeinterleaveG0).GetLower(),
+            AdvSimd.Arm64.VectorTableLookup((v1, v2), RgbDeinterleaveG1).GetLower());
+        b = Vector128.Create(
+            AdvSimd.Arm64.VectorTableLookup((v0, v1), RgbDeinterleaveB0).GetLower(),
+            AdvSimd.Arm64.VectorTableLookup((v1, v2), RgbDeinterleaveB1).GetLower());
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private static int ComputeChromaRowYuv420pArm64(
+        byte* row0,
+        byte* row1,
+        byte* dstU,
+        byte* dstV,
+        int evenChromaPairs,
+        in RgbToYuvCoeffs c)
+    {
+        var vUr = Vector128.Create(c.Ur); var vUg = Vector128.Create(c.Ug); var vUb = Vector128.Create(c.Ub);
+        var vVr = Vector128.Create(c.Vr); var vVg = Vector128.Create(c.Vg); var vVb = Vector128.Create(c.Vb);
+        var vRound = Vector128.Create(16384);
+        var v128 = Vector128.Create(128);
+        var vMin = Vector128.Create(c.UvMin);
+        var vMax = Vector128.Create(c.UvMax);
+        var vTwo = Vector128.Create((ushort)2);
+
+        int cx = 0;
+        for (; cx <= evenChromaPairs - 8; cx += 8)
+        {
+            int off = (cx << 1) * 3;
+            LoadRgb16Arm64(row0 + off, out var r0, out var g0, out var b0);
+            LoadRgb16Arm64(row1 + off, out var r1, out var g1, out var b1);
+            var rAvg = AdvSimd.ShiftRightLogical(AdvSimd.Add(AdvSimd.Add(AdvSimd.AddPairwiseWidening(r0), AdvSimd.AddPairwiseWidening(r1)), vTwo), 2);
+            var gAvg = AdvSimd.ShiftRightLogical(AdvSimd.Add(AdvSimd.Add(AdvSimd.AddPairwiseWidening(g0), AdvSimd.AddPairwiseWidening(g1)), vTwo), 2);
+            var bAvg = AdvSimd.ShiftRightLogical(AdvSimd.Add(AdvSimd.Add(AdvSimd.AddPairwiseWidening(b0), AdvSimd.AddPairwiseWidening(b1)), vTwo), 2);
+
+            var rLo = AdvSimd.ZeroExtendWideningLower(rAvg.GetLower()).AsInt32();
+            var rHi = AdvSimd.ZeroExtendWideningUpper(rAvg).AsInt32();
+            var gLo = AdvSimd.ZeroExtendWideningLower(gAvg.GetLower()).AsInt32();
+            var gHi = AdvSimd.ZeroExtendWideningUpper(gAvg).AsInt32();
+            var bLo = AdvSimd.ZeroExtendWideningLower(bAvg.GetLower()).AsInt32();
+            var bHi = AdvSimd.ZeroExtendWideningUpper(bAvg).AsInt32();
+
+            var uLo = AdvSimd.Min(AdvSimd.Max(AdvSimd.Add(AdvSimd.ShiftRightArithmetic(AdvSimd.Add(AdvSimd.Add(AdvSimd.Add(AdvSimd.Multiply(rLo, vUr), AdvSimd.Multiply(gLo, vUg)), AdvSimd.Multiply(bLo, vUb)), vRound), 15), v128), vMin), vMax);
+            var uHi = AdvSimd.Min(AdvSimd.Max(AdvSimd.Add(AdvSimd.ShiftRightArithmetic(AdvSimd.Add(AdvSimd.Add(AdvSimd.Add(AdvSimd.Multiply(rHi, vUr), AdvSimd.Multiply(gHi, vUg)), AdvSimd.Multiply(bHi, vUb)), vRound), 15), v128), vMin), vMax);
+            var vLo = AdvSimd.Min(AdvSimd.Max(AdvSimd.Add(AdvSimd.ShiftRightArithmetic(AdvSimd.Add(AdvSimd.Add(AdvSimd.Add(AdvSimd.Multiply(rLo, vVr), AdvSimd.Multiply(gLo, vVg)), AdvSimd.Multiply(bLo, vVb)), vRound), 15), v128), vMin), vMax);
+            var vHi = AdvSimd.Min(AdvSimd.Max(AdvSimd.Add(AdvSimd.ShiftRightArithmetic(AdvSimd.Add(AdvSimd.Add(AdvSimd.Add(AdvSimd.Multiply(rHi, vVr), AdvSimd.Multiply(gHi, vVg)), AdvSimd.Multiply(bHi, vVb)), vRound), 15), v128), vMin), vMax);
+
+            var u16 = AdvSimd.ExtractNarrowingSaturateUnsignedUpper(AdvSimd.ExtractNarrowingSaturateUnsignedLower(uLo), uHi);
+            var v16 = AdvSimd.ExtractNarrowingSaturateUnsignedUpper(AdvSimd.ExtractNarrowingSaturateUnsignedLower(vLo), vHi);
+            AdvSimd.ExtractNarrowingLower(u16).Store(dstU + cx);
+            AdvSimd.ExtractNarrowingLower(v16).Store(dstV + cx);
+        }
+        return cx;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private static int ComputeChromaRowNv12Arm64(
+        byte* row0,
+        byte* row1,
+        byte* dstUv,
+        int evenChromaPairs,
+        in RgbToYuvCoeffs c)
+    {
+        var vUr = Vector128.Create(c.Ur); var vUg = Vector128.Create(c.Ug); var vUb = Vector128.Create(c.Ub);
+        var vVr = Vector128.Create(c.Vr); var vVg = Vector128.Create(c.Vg); var vVb = Vector128.Create(c.Vb);
+        var vRound = Vector128.Create(16384);
+        var v128 = Vector128.Create(128);
+        var vMin = Vector128.Create(c.UvMin);
+        var vMax = Vector128.Create(c.UvMax);
+        var vTwo = Vector128.Create((ushort)2);
+
+        int cx = 0;
+        for (; cx <= evenChromaPairs - 8; cx += 8)
+        {
+            int off = (cx << 1) * 3;
+            LoadRgb16Arm64(row0 + off, out var r0, out var g0, out var b0);
+            LoadRgb16Arm64(row1 + off, out var r1, out var g1, out var b1);
+            var rAvg = AdvSimd.ShiftRightLogical(AdvSimd.Add(AdvSimd.Add(AdvSimd.AddPairwiseWidening(r0), AdvSimd.AddPairwiseWidening(r1)), vTwo), 2);
+            var gAvg = AdvSimd.ShiftRightLogical(AdvSimd.Add(AdvSimd.Add(AdvSimd.AddPairwiseWidening(g0), AdvSimd.AddPairwiseWidening(g1)), vTwo), 2);
+            var bAvg = AdvSimd.ShiftRightLogical(AdvSimd.Add(AdvSimd.Add(AdvSimd.AddPairwiseWidening(b0), AdvSimd.AddPairwiseWidening(b1)), vTwo), 2);
+
+            var rLo = AdvSimd.ZeroExtendWideningLower(rAvg.GetLower()).AsInt32();
+            var rHi = AdvSimd.ZeroExtendWideningUpper(rAvg).AsInt32();
+            var gLo = AdvSimd.ZeroExtendWideningLower(gAvg.GetLower()).AsInt32();
+            var gHi = AdvSimd.ZeroExtendWideningUpper(gAvg).AsInt32();
+            var bLo = AdvSimd.ZeroExtendWideningLower(bAvg.GetLower()).AsInt32();
+            var bHi = AdvSimd.ZeroExtendWideningUpper(bAvg).AsInt32();
+
+            var uLo = AdvSimd.Min(AdvSimd.Max(AdvSimd.Add(AdvSimd.ShiftRightArithmetic(AdvSimd.Add(AdvSimd.Add(AdvSimd.Add(AdvSimd.Multiply(rLo, vUr), AdvSimd.Multiply(gLo, vUg)), AdvSimd.Multiply(bLo, vUb)), vRound), 15), v128), vMin), vMax);
+            var uHi = AdvSimd.Min(AdvSimd.Max(AdvSimd.Add(AdvSimd.ShiftRightArithmetic(AdvSimd.Add(AdvSimd.Add(AdvSimd.Add(AdvSimd.Multiply(rHi, vUr), AdvSimd.Multiply(gHi, vUg)), AdvSimd.Multiply(bHi, vUb)), vRound), 15), v128), vMin), vMax);
+            var vLo = AdvSimd.Min(AdvSimd.Max(AdvSimd.Add(AdvSimd.ShiftRightArithmetic(AdvSimd.Add(AdvSimd.Add(AdvSimd.Add(AdvSimd.Multiply(rLo, vVr), AdvSimd.Multiply(gLo, vVg)), AdvSimd.Multiply(bLo, vVb)), vRound), 15), v128), vMin), vMax);
+            var vHi = AdvSimd.Min(AdvSimd.Max(AdvSimd.Add(AdvSimd.ShiftRightArithmetic(AdvSimd.Add(AdvSimd.Add(AdvSimd.Add(AdvSimd.Multiply(rHi, vVr), AdvSimd.Multiply(gHi, vVg)), AdvSimd.Multiply(bHi, vVb)), vRound), 15), v128), vMin), vMax);
+
+            var u16 = AdvSimd.ExtractNarrowingSaturateUnsignedUpper(AdvSimd.ExtractNarrowingSaturateUnsignedLower(uLo), uHi);
+            var v16 = AdvSimd.ExtractNarrowingSaturateUnsignedUpper(AdvSimd.ExtractNarrowingSaturateUnsignedLower(vLo), vHi);
+            var u8 = AdvSimd.ExtractNarrowingLower(u16);
+            var v8 = AdvSimd.ExtractNarrowingLower(v16);
+            AdvSimd.Arm64.ZipLow(u8.ToVector128(), v8.ToVector128()).Store(dstUv + (cx << 1));
+        }
+        return cx;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
@@ -692,7 +742,7 @@ public static unsafe class MediaKernels
                 for (int k = 0; k < 8; k++) yRow[x + k] = (byte)yBuf[k];
             }
         }
-        else if (AdvSimd.IsSupported && width >= 4)
+        else if (AdvSimd.Arm64.IsSupported && width >= 16)
         {
             var vYr = Vector128.Create(c.Yr);
             var vYg = Vector128.Create(c.Yg);
@@ -702,23 +752,25 @@ public static unsafe class MediaKernels
             var vMin = Vector128.Create(c.YMin);
             var vMax = Vector128.Create(c.YMax);
 
-            for (; x <= width - 4; x += 4)
+            for (; x <= width - 16; x += 16)
             {
-                byte* p = rgbRow + x * 3;
-                for (int k = 0; k < 4; k++)
-                {
-                    rBuf[k] = p[k * 3];
-                    gBuf[k] = p[k * 3 + 1];
-                    bBuf[k] = p[k * 3 + 2];
-                }
-                var sum = AdvSimd.Add(
-                    AdvSimd.Add(
-                        AdvSimd.Add(AdvSimd.Multiply(Vector128.Load(rBuf), vYr), AdvSimd.Multiply(Vector128.Load(gBuf), vYg)),
-                        AdvSimd.Multiply(Vector128.Load(bBuf), vYb)),
-                    vRound);
-                var vy = AdvSimd.Add(AdvSimd.ShiftRightArithmetic(sum, 15), vOff);
-                AdvSimd.Min(AdvSimd.Max(vy, vMin), vMax).Store(yBuf);
-                for (int k = 0; k < 4; k++) yRow[x + k] = (byte)yBuf[k];
+                LoadRgb16Arm64(rgbRow + x * 3, out var r8, out var g8, out var b8);
+
+                var rLo16 = AdvSimd.ZeroExtendWideningLower(r8.GetLower());
+                var rHi16 = AdvSimd.ZeroExtendWideningUpper(r8);
+                var gLo16 = AdvSimd.ZeroExtendWideningLower(g8.GetLower());
+                var gHi16 = AdvSimd.ZeroExtendWideningUpper(g8);
+                var bLo16 = AdvSimd.ZeroExtendWideningLower(b8.GetLower());
+                var bHi16 = AdvSimd.ZeroExtendWideningUpper(b8);
+
+                var y0 = AdvSimd.Min(AdvSimd.Max(AdvSimd.Add(AdvSimd.ShiftRightArithmetic(AdvSimd.Add(AdvSimd.Add(AdvSimd.Add(AdvSimd.Multiply(AdvSimd.ZeroExtendWideningLower(rLo16.GetLower()).AsInt32(), vYr), AdvSimd.Multiply(AdvSimd.ZeroExtendWideningLower(gLo16.GetLower()).AsInt32(), vYg)), AdvSimd.Multiply(AdvSimd.ZeroExtendWideningLower(bLo16.GetLower()).AsInt32(), vYb)), vRound), 15), vOff), vMin), vMax);
+                var y1 = AdvSimd.Min(AdvSimd.Max(AdvSimd.Add(AdvSimd.ShiftRightArithmetic(AdvSimd.Add(AdvSimd.Add(AdvSimd.Add(AdvSimd.Multiply(AdvSimd.ZeroExtendWideningUpper(rLo16).AsInt32(), vYr), AdvSimd.Multiply(AdvSimd.ZeroExtendWideningUpper(gLo16).AsInt32(), vYg)), AdvSimd.Multiply(AdvSimd.ZeroExtendWideningUpper(bLo16).AsInt32(), vYb)), vRound), 15), vOff), vMin), vMax);
+                var y2 = AdvSimd.Min(AdvSimd.Max(AdvSimd.Add(AdvSimd.ShiftRightArithmetic(AdvSimd.Add(AdvSimd.Add(AdvSimd.Add(AdvSimd.Multiply(AdvSimd.ZeroExtendWideningLower(rHi16.GetLower()).AsInt32(), vYr), AdvSimd.Multiply(AdvSimd.ZeroExtendWideningLower(gHi16.GetLower()).AsInt32(), vYg)), AdvSimd.Multiply(AdvSimd.ZeroExtendWideningLower(bHi16.GetLower()).AsInt32(), vYb)), vRound), 15), vOff), vMin), vMax);
+                var y3 = AdvSimd.Min(AdvSimd.Max(AdvSimd.Add(AdvSimd.ShiftRightArithmetic(AdvSimd.Add(AdvSimd.Add(AdvSimd.Add(AdvSimd.Multiply(AdvSimd.ZeroExtendWideningUpper(rHi16).AsInt32(), vYr), AdvSimd.Multiply(AdvSimd.ZeroExtendWideningUpper(gHi16).AsInt32(), vYg)), AdvSimd.Multiply(AdvSimd.ZeroExtendWideningUpper(bHi16).AsInt32(), vYb)), vRound), 15), vOff), vMin), vMax);
+
+                var sLo = AdvSimd.ExtractNarrowingSaturateUnsignedUpper(AdvSimd.ExtractNarrowingSaturateUnsignedLower(y0), y1);
+                var sHi = AdvSimd.ExtractNarrowingSaturateUnsignedUpper(AdvSimd.ExtractNarrowingSaturateUnsignedLower(y2), y3);
+                AdvSimd.ExtractNarrowingUpper(AdvSimd.ExtractNarrowingLower(sLo), sHi).Store(yRow + x);
             }
         }
 

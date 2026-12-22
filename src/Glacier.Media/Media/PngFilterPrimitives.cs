@@ -55,40 +55,62 @@ public static unsafe class PngFilterPrimitives
         if (len == 0) return crc;
 
         fixed (byte* pData = data)
-        fixed (uint* t = CrcSliceTables)
         {
-            uint* t0 = t;
-            uint* t1 = t + 256;
-            uint* t2 = t + 512;
-            uint* t3 = t + 768;
-            uint* t4 = t + 1024;
-            uint* t5 = t + 1280;
-            uint* t6 = t + 1536;
-            uint* t7 = t + 1792;
-
             int i = 0;
-            if (BitConverter.IsLittleEndian)
+            if (Crc32.Arm64.IsSupported)
             {
                 while (i <= len - 8)
                 {
-                    uint one = *(uint*)(pData + i) ^ crc;
-                    uint two = *(uint*)(pData + i + 4);
-                    crc = t7[one & 0xFF] ^
-                          t6[(one >> 8) & 0xFF] ^
-                          t5[(one >> 16) & 0xFF] ^
-                          t4[(one >> 24) & 0xFF] ^
-                          t3[two & 0xFF] ^
-                          t2[(two >> 8) & 0xFF] ^
-                          t1[(two >> 16) & 0xFF] ^
-                          t0[(two >> 24) & 0xFF];
+                    crc = Crc32.Arm64.ComputeCrc32(crc, *(ulong*)(pData + i));
                     i += 8;
                 }
+                while (i <= len - 4)
+                {
+                    crc = Crc32.ComputeCrc32(crc, *(uint*)(pData + i));
+                    i += 4;
+                }
+                while (i < len)
+                {
+                    crc = Crc32.ComputeCrc32(crc, pData[i]);
+                    i++;
+                }
+                return crc;
             }
 
-            while (i < len)
+            fixed (uint* t = CrcSliceTables)
             {
-                crc = (crc >> 8) ^ t0[(crc ^ pData[i]) & 0xFF];
-                i++;
+                uint* t0 = t;
+                uint* t1 = t + 256;
+                uint* t2 = t + 512;
+                uint* t3 = t + 768;
+                uint* t4 = t + 1024;
+                uint* t5 = t + 1280;
+                uint* t6 = t + 1536;
+                uint* t7 = t + 1792;
+
+                if (BitConverter.IsLittleEndian)
+                {
+                    while (i <= len - 8)
+                    {
+                        uint one = *(uint*)(pData + i) ^ crc;
+                        uint two = *(uint*)(pData + i + 4);
+                        crc = t7[one & 0xFF] ^
+                              t6[(one >> 8) & 0xFF] ^
+                              t5[(one >> 16) & 0xFF] ^
+                              t4[(one >> 24) & 0xFF] ^
+                              t3[two & 0xFF] ^
+                              t2[(two >> 8) & 0xFF] ^
+                              t1[(two >> 16) & 0xFF] ^
+                              t0[(two >> 24) & 0xFF];
+                        i += 8;
+                    }
+                }
+
+                while (i < len)
+                {
+                    crc = (crc >> 8) ^ t0[(crc ^ pData[i]) & 0xFF];
+                    i++;
+                }
             }
         }
 
@@ -210,7 +232,22 @@ public static unsafe class PngFilterPrimitives
                 {
                     int bpp = Math.Min(bytesPerPixel, len);
                     for (int i = 0; i < bpp; i++) pCurr[i] = pRaw[i];
-                    for (int i = bpp; i < len; i++) pCurr[i] = (byte)(pRaw[i] + pCurr[i - bpp]);
+                    int idx = bpp;
+                    if (bytesPerPixel == 4 && AdvSimd.IsSupported && len - idx >= 16)
+                    {
+                        var zero = Vector128<byte>.Zero;
+                        var prevBroadcast = AdvSimd.DuplicateToVector128(*(uint*)pCurr).AsByte();
+                        for (; idx <= len - 16; idx += 16)
+                        {
+                            var x = Vector128.Load(pRaw + idx);
+                            x = AdvSimd.Add(x, AdvSimd.ExtractVector128(zero, x, 12));
+                            x = AdvSimd.Add(x, AdvSimd.ExtractVector128(zero, x, 8));
+                            x = AdvSimd.Add(x, prevBroadcast);
+                            x.Store(pCurr + idx);
+                            prevBroadcast = AdvSimd.DuplicateSelectedScalarToVector128(x.AsUInt32(), 3).AsByte();
+                        }
+                    }
+                    for (; idx < len; idx++) pCurr[idx] = (byte)(pRaw[idx] + pCurr[idx - bpp]);
                 }
                 return;
             }
@@ -261,11 +298,25 @@ public static unsafe class PngFilterPrimitives
                         byte b = hasPrev ? pPrev[i] : (byte)0;
                         pCurr[i] = (byte)(pRaw[i] + (b >> 1));
                     }
-                    for (int i = bpp; i < len; i++)
+                    int idx = bpp;
+                    if (hasPrev && bytesPerPixel == 4 && AdvSimd.IsSupported && idx < len)
                     {
-                        byte a = pCurr[i - bpp];
-                        byte b = hasPrev ? pPrev[i] : (byte)0;
-                        pCurr[i] = (byte)(pRaw[i] + ((a + b) >> 1));
+                        Vector64<byte> vA = Vector64.CreateScalar(*(uint*)pCurr).AsByte();
+                        for (; idx <= len - 4; idx += 4)
+                        {
+                            Vector64<byte> vB = Vector64.CreateScalar(*(uint*)(pPrev + idx)).AsByte();
+                            Vector64<byte> vR = Vector64.CreateScalar(*(uint*)(pRaw + idx)).AsByte();
+                            // Average filter uses floor((a + b) / 2) = (a & b) + ((a ^ b) >> 1) (exact unsigned floor avg).
+                            var vAvg = AdvSimd.Add(AdvSimd.And(vA, vB), AdvSimd.ShiftRightLogical(AdvSimd.Xor(vA, vB), 1));
+                            vA = AdvSimd.Add(vR, vAvg);
+                            *(uint*)(pCurr + idx) = vA.AsUInt32().ToScalar();
+                        }
+                    }
+                    for (; idx < len; idx++)
+                    {
+                        byte a = pCurr[idx - bpp];
+                        byte b = hasPrev ? pPrev[idx] : (byte)0;
+                        pCurr[idx] = (byte)(pRaw[idx] + ((a + b) >> 1));
                     }
                 }
                 return;
@@ -282,12 +333,52 @@ public static unsafe class PngFilterPrimitives
                         byte b = hasPrev ? pPrev[i] : (byte)0;
                         pCurr[i] = (byte)(pRaw[i] + b);
                     }
-                    for (int i = bpp; i < len; i++)
+                    int idx = bpp;
+                    if (hasPrev && bytesPerPixel == 4 && AdvSimd.IsSupported && idx < len)
                     {
-                        byte a = pCurr[i - bpp];
-                        byte b = hasPrev ? pPrev[i] : (byte)0;
-                        byte c = hasPrev ? pPrev[i - bpp] : (byte)0;
-                        pCurr[i] = (byte)(pRaw[i] + PaethPredictor(a, b, c));
+                        // Register-recurrent 4-channel RGBA Paeth: zero reloads of pCurr[i-4] or pPrev[i-4].
+                        Vector64<short> vA = Vector64.Create(
+                            (short)pCurr[0], (short)pCurr[1], (short)pCurr[2], (short)pCurr[3]);
+                        Vector64<short> vC = Vector64.Create(
+                            (short)pPrev[0], (short)pPrev[1], (short)pPrev[2], (short)pPrev[3]);
+                        var byteMask = Vector64.Create((short)0x00FF);
+
+                        for (; idx <= len - 4; idx += 4)
+                        {
+                            uint prevU32 = *(uint*)(pPrev + idx);
+                            uint rawU32 = *(uint*)(pRaw + idx);
+                            Vector64<short> vB = Vector64.Create(
+                                (short)(prevU32 & 0xFFu),
+                                (short)((prevU32 >> 8) & 0xFFu),
+                                (short)((prevU32 >> 16) & 0xFFu),
+                                (short)(prevU32 >> 24));
+                            Vector64<short> vRaw = Vector64.Create(
+                                (short)(rawU32 & 0xFFu),
+                                (short)((rawU32 >> 8) & 0xFFu),
+                                (short)((rawU32 >> 16) & 0xFFu),
+                                (short)(rawU32 >> 24));
+
+                            Vector64<short> p = AdvSimd.Subtract(AdvSimd.Add(vA, vB), vC);
+                            Vector64<short> pa = AdvSimd.Abs(AdvSimd.Subtract(p, vA)).AsInt16();
+                            Vector64<short> pb = AdvSimd.Abs(AdvSimd.Subtract(p, vB)).AsInt16();
+                            Vector64<short> pc = AdvSimd.Abs(AdvSimd.Subtract(p, vC)).AsInt16();
+
+                            Vector64<short> maskA = AdvSimd.Not(AdvSimd.Or(AdvSimd.CompareGreaterThan(pa, pb), AdvSimd.CompareGreaterThan(pa, pc)));
+                            Vector64<short> maskB = AdvSimd.Not(AdvSimd.CompareGreaterThan(pb, pc));
+                            Vector64<short> pred = AdvSimd.BitwiseSelect(maskA, vA, AdvSimd.BitwiseSelect(maskB, vB, vC));
+
+                            vA = AdvSimd.And(AdvSimd.Add(vRaw, pred), byteMask);
+                            vC = vB;
+                            Vector64<byte> out4 = AdvSimd.ExtractNarrowingLower(Vector128.Create(vA.AsUInt16(), vA.AsUInt16()));
+                            *(uint*)(pCurr + idx) = out4.AsUInt32().ToScalar();
+                        }
+                    }
+                    for (; idx < len; idx++)
+                    {
+                        byte a = pCurr[idx - bpp];
+                        byte b = hasPrev ? pPrev[idx] : (byte)0;
+                        byte c = hasPrev ? pPrev[idx - bpp] : (byte)0;
+                        pCurr[idx] = (byte)(pRaw[idx] + PaethPredictor(a, b, c));
                     }
                 }
                 return;
@@ -368,8 +459,20 @@ public static unsafe class PngFilterPrimitives
             for (int i = 0; i < head; i++)
                 pDst[i] = (byte)(pCurr[i] - (pPrev[i] >> 1));
 
-            for (int i = head; i < len; i++)
-                pDst[i] = (byte)(pCurr[i] - ((pCurr[i - bpp] + pPrev[i]) >> 1));
+            int idx = head;
+            if (AdvSimd.IsSupported && len - idx >= 16)
+            {
+                for (; idx <= len - 16; idx += 16)
+                {
+                    var vCur = Vector128.Load(pCurr + idx);
+                    var vA = Vector128.Load(pCurr + idx - bpp);
+                    var vB = Vector128.Load(pPrev + idx);
+                    var vAvg = AdvSimd.Add(AdvSimd.And(vA, vB), AdvSimd.ShiftRightLogical(AdvSimd.Xor(vA, vB), 1));
+                    AdvSimd.Subtract(vCur, vAvg).Store(pDst + idx);
+                }
+            }
+            for (; idx < len; idx++)
+                pDst[idx] = (byte)(pCurr[idx] - ((pCurr[idx - bpp] + pPrev[idx]) >> 1));
         }
     }
 
@@ -383,9 +486,45 @@ public static unsafe class PngFilterPrimitives
             for (int i = 0; i < head; i++)
                 pDst[i] = (byte)(pCurr[i] - pPrev[i]);
 
-            for (int i = head; i < len; i++)
-                pDst[i] = (byte)(pCurr[i] - PaethPredictor(pCurr[i - bpp], pPrev[i], pPrev[i - bpp]));
+            int idx = head;
+            if (AdvSimd.IsSupported && len - idx >= 16)
+            {
+                for (; idx <= len - 16; idx += 16)
+                {
+                    var vCur = Vector128.Load(pCurr + idx);
+                    var vA = Vector128.Load(pCurr + idx - bpp);
+                    var vB = Vector128.Load(pPrev + idx);
+                    var vC = Vector128.Load(pPrev + idx - bpp);
+
+                    var aLo = AdvSimd.ZeroExtendWideningLower(vA.GetLower()).AsInt16();
+                    var aHi = AdvSimd.ZeroExtendWideningUpper(vA).AsInt16();
+                    var bLo = AdvSimd.ZeroExtendWideningLower(vB.GetLower()).AsInt16();
+                    var bHi = AdvSimd.ZeroExtendWideningUpper(vB).AsInt16();
+                    var cLo = AdvSimd.ZeroExtendWideningLower(vC.GetLower()).AsInt16();
+                    var cHi = AdvSimd.ZeroExtendWideningUpper(vC).AsInt16();
+
+                    var predLo = PaethPredict16Arm64(aLo, bLo, cLo).AsUInt16();
+                    var predHi = PaethPredict16Arm64(aHi, bHi, cHi).AsUInt16();
+                    var vPred = AdvSimd.ExtractNarrowingUpper(AdvSimd.ExtractNarrowingLower(predLo), predHi);
+                    AdvSimd.Subtract(vCur, vPred).Store(pDst + idx);
+                }
+            }
+            for (; idx < len; idx++)
+                pDst[idx] = (byte)(pCurr[idx] - PaethPredictor(pCurr[idx - bpp], pPrev[idx], pPrev[idx - bpp]));
         }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<short> PaethPredict16Arm64(Vector128<short> a, Vector128<short> b, Vector128<short> c)
+    {
+        var p = AdvSimd.Subtract(AdvSimd.Add(a, b), c);
+        var pa = AdvSimd.Abs(AdvSimd.Subtract(p, a));
+        var pb = AdvSimd.Abs(AdvSimd.Subtract(p, b));
+        var pc = AdvSimd.Abs(AdvSimd.Subtract(p, c));
+
+        var maskA = AdvSimd.Not(AdvSimd.Or(AdvSimd.CompareGreaterThan(pa, pb), AdvSimd.CompareGreaterThan(pa, pc))).AsInt16();
+        var maskB = AdvSimd.Not(AdvSimd.CompareGreaterThan(pb, pc)).AsInt16();
+        return AdvSimd.BitwiseSelect(maskA, a, AdvSimd.BitwiseSelect(maskB, b, c));
     }
 
     /// <summary>
