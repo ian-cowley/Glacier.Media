@@ -10,9 +10,9 @@
 [![Website](https://img.shields.io/badge/Website-glaciersoftware.dev-06b6d4.svg)](https://glaciersoftware.dev/)
 [![Glacier Ecosystem](https://img.shields.io/badge/Glacier-Ecosystem-0891b2.svg)](https://github.com/ian-cowley/Glacier.Ecosystem)
 
-`Glacier.Media` is a pure C# generative audio, image, video, and vision library for `.NET 10+` built on `Glacier.Inference`. It runs local neural speech synthesis (KittenTTS Nano, Kokoro-82M, and Vocos), local SafeTensors/GGUF Whisper speech recognition with streaming LocalAgreement-2 and AlignAtt, on-device Silero/spectral VAD with barge-in, FLUX.1 image generation, editing, and decoupled multi-LoRA, Wan 2.1 video generation with Radial Sparse Attention and I2V/FLF2V, and GGUF Vision Transformer encoding inside Native AOT-compatible managed code.
+`Glacier.Media` (`v1.3.0`) is a pure C# generative audio, image, video, and vision library for `.NET 10+` built on `Glacier.Inference` (`1.16.0`). It runs local neural speech synthesis (KittenTTS Nano, Kokoro-82M, and Vocos), local SafeTensors/GGUF Whisper speech recognition with streaming LocalAgreement-2 and AlignAtt, on-device Silero/spectral VAD with barge-in, FLUX.1 image generation, editing, and decoupled multi-LoRA, Wan 2.1 video generation with Radial Sparse Attention and I2V/FLF2V, and GGUF Vision Transformer encoding inside Native AOT-compatible managed code.
 
-Execution targets AVX-512/AVX2 CPU kernels (`QuantKernels.SgemmNT`, `MediaKernels`, `SimdAudioMath`) and dual-vendor GPU offload (`MediaGpuRuntime` on NVIDIA CUDA and AMD ROCm/HIP with WMMA/MMA quantized GEMMs and tiled VAE decoding). Container and image codecs (`WAV`, `PNG`, `APNG`, `JPEG` decode, progressive/fragmented `MP4`, `MJPEG AVI`, `Y4M`, `QOI`, `BMP`, Wu+Oklab `GIF`) require no FFmpeg, libjpeg, libpng, or ONNX Runtime binaries.
+Execution targets AVX-512/AVX2 and ARM64 NEON (`AdvSimd.Arm64` / `Crc32.Arm64`) CPU kernels (`QuantKernels.SgemmNT`, `MediaKernels`, `PngFilterPrimitives`, `SimdAudioMath`) and dual-vendor GPU offload (`MediaGpuRuntime` on NVIDIA CUDA and AMD ROCm/HIP with WMMA/MMA quantized GEMMs and tiled VAE decoding). Container and image codecs (`WAV`, `PNG`, `APNG`, `JPEG` decode, progressive/fragmented `MP4`, `MJPEG AVI`, `Y4M`, `QOI`, `BMP`, Wu+Oklab `GIF`) require no FFmpeg, libjpeg, libpng, or ONNX Runtime binaries.
 
 ![Glacier.Media Overview](assets/overview.jpg)
 
@@ -65,11 +65,11 @@ PngWriter.SavePng24("fjord.png", img.RgbPixels, img.Width, img.Height);
 | **Image Generation, Editing & LoRA** | `DiffusionGgufPipeline`, `FluxDiT`, `FluxLoraAdapter`, `FluxLoraStack`, `FluxVaeDecoder`, `FluxVaeEncoder`, `FluxClipEncoder`, `FluxT5Encoder`, `PlatoKeyProjector`, `LlmPlatoConditioningProvider` | FLUX.1 T2I, SDEdit Img2Img, Soft-Mask Inpainting, RF-Inversion, zero-dequant decoupled Kohya/Diffusers multi-LoRA (`CPU` + `CUDA` + `HIP`), T5 PAD-skip, LLM-to-DiT conditioning via `PlatoKeyProjector` v2 (centered LOOCV auto-$\lambda$ + Debiased CKA), dynamic FLUX $\mu$-shift |
 | **Video Generation, Sparse Attention & Flow Core** | `VideoGenerationPipeline`, `VideoGenerationResult`, `WanDiT`, `Wan3DVaeDecoder`, `Wan3DVaeEncoder`, `RadialAttentionMask`, `RadialBlockSparseAttention`, `FlowMatchingScheduler`, `FlowGuidance`, `DiTStepForecaster`, `VideoRoPE` | Wan 2.1 T2V, VAE-backed SDEdit I2V & FLF2V (`41.56 dB` 1-frame / `38.71 dB` min 5-frame causal), 36-ch I2V detection, NeurIPS 2025 $O(N \log N)$ Radial Block-Sparse FlashAttention (`3.91x`), `UniPc2M`/`DpmSolverPlusPlus2M`, `CFG-Zero*`/`APG`, `TeaCache`/`TaylorSeer`/`FBCache`, `RIFLEx` extrapolation, `.mp4`/`.avi`/`.y4m`/`.apng`/`.gif` export |
 | **Dual-GPU Runtime & Orchestration** | `MediaGpuRuntime`, `WddmVramGuard`, `SpatialTileBlender`, `MediaStageOrchestrator`, `AsyncBlockStreamer`, `MediaRagInterop` | Unified NVIDIA CUDA + AMD ROCm/HIP backend with WMMA/MMA quantized GEMMs (`Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`), raised-cosine tiled VAE decode, dual-GPU stage placement (`1.47x` concurrent CUDA+HIP), 2-slot async DiT block streaming (`< 2.5 GB` VRAM cap), zero-copy multimodal RAG bridge |
-| **Codecs & Production Vision** | `Mp4Muxer`, `Mp4Reader`, `MediaKernels`, `PngWriter`, `ApngWriter`, `JpegDecoder`, `MjpegEncoder`, `AviWriter`, `Y4mWriter`, `Y4mReader`, `QoiCodec`, `GifWriter`, `GgufVisionEncoder`, `VisionPreprocessor`, `VisualTokenCompressor` | Progressive & fragmented ISO-BMFF MP4 (`43.87 dB` MJPEG + H.264/HEVC NAL passthrough), AVX-512/AVX2 YUV420p/NV12 & RGB kernels, adaptive SIMD PNG/APNG, JPEG decode, MJPEG AVI, Y4M, QOI, Wu+Oklab delta GIF, production `GgufVisionEncoder` (`mmproj-*.gguf`), NaViT dynamic grid, `DivPrune` & `ToMe` token compression |
+| **Codecs & Production Vision** | `Mp4Muxer`, `Mp4Reader`, `MediaKernels`, `PngFilterPrimitives`, `PngWriter`, `ApngWriter`, `JpegDecoder`, `MjpegEncoder`, `AviWriter`, `Y4mWriter`, `Y4mReader`, `QoiCodec`, `GifWriter`, `GgufVisionEncoder`, `VisionPreprocessor`, `VisualTokenCompressor` | Progressive & fragmented ISO-BMFF MP4 (`43.87 dB` MJPEG + H.264/HEVC NAL passthrough), AVX-512/AVX2/ARM64 NEON YUV420p/NV12 & RGB/BGR kernels, vectorized SIMD PNG/APNG filter scoring & Paeth unfilter, JPEG decode, MJPEG AVI, Y4M, QOI, Wu+Oklab delta GIF, production `GgufVisionEncoder` (`mmproj-*.gguf`), NaViT dynamic grid, `DivPrune` & `ToMe` token compression |
 
 ## Verified Benchmarks
 
-Measured in Release (`.NET 10`, `TreatWarningsAsErrors=true`, AOT/Trim/SingleFile clean; `333` passed / `15` honest `[LocalModelFact]` missing-weight skips in `Glacier.Media.Tests`) on `AMD Ryzen AI 9 HX 370` (Zen 5 AVX-512), `NVIDIA RTX 4060 Laptop` (`sm_89`, 8 GB), and `AMD Radeon 890M` (`gfx1150`, ROCm/HIP UMA):
+Measured in Release (`.NET 10`, `TreatWarningsAsErrors=true`, AOT/Trim/SingleFile clean; `333` passed / `15` honest `[LocalModelFact]` missing-weight skips in `Glacier.Media.Tests`) on `AMD Ryzen AI 9 HX 370` (Zen 5 AVX-512), `NVIDIA RTX 4060 Laptop` (`sm_89`, 8 GB), `AMD Radeon 890M` (`gfx1150`, ROCm/HIP UMA), and `Apple M6` (`macOS 27.3.0`, `.NET 10.0.16`, `AdvSimd.Arm64`):
 
 | Workload | Scope / Hardware | Result | Notes |
 | :--- | :--- | ---: | :--- |
@@ -87,7 +87,11 @@ Measured in Release (`.NET 10`, `TreatWarningsAsErrors=true`, AOT/Trim/SingleFil
 | `DiTStepForecaster` (TaylorSeer Order-2) | 20-step flow trajectory | **55.0% step skip (`11/20`)** | `MaxTaylorErr = 3.34e-6` (`75,700x` tighter than naive reuse) |
 | `FlowMatchingScheduler` (`UniPc2M`) | Predictor-corrector convergence order | **Order 3.06 (`1.29e-4`)** | `584x` lower terminal error than `Euler` (`7.53e-2`) |
 | `PlatoKeyProjector` v2 (`SgemmNT` + LOOCV) | Ridge calibration + batched projection | **42.6x–154.4x faster** | Centered LOOCV auto-$\lambda$ cut test MSE `2.37x` (`0.3615 -> 0.1528`) |
-| `MelSpectrogram.Process` / `MediaKernels` | `30 s` Whisper mel / `1080p` RGB -> BGR | **1.115 ms / 237.4 us** | Exact `80 x 3,000` Slaney mel; `4,212 FPS` (`0 B` heap alloc) |
+| `MelSpectrogram.Process` / `MediaKernels` | `30 s` Whisper mel / `1080p` RGB -> BGR (HX 370) | **1.115 ms / 237.4 us** | Exact `80 x 3,000` Slaney mel; `4,212 FPS` (`0 B` heap alloc) |
+| `MediaKernels` RGB -> BGR (`convert_rgb_to_bgr_row`) | `1920x1080` on Apple M6 ARM64 NEON | **26,248.1 MP/s (`78.74 GB/s`)** | `0.0790 ms` median (`AdvSimd.Arm64` `VectorTableLookup`) |
+| `MediaKernels` RGB -> YUV420p (`rgb_to_yuv420p`) | `1920x1080` on Apple M6 ARM64 NEON | **2,493.36 MP/s (`0.832 ms`)** | `7.480 GB/s` (`0.8317 ms` median, `2.86x` vectorized NEON BT.601) |
+| `PngFilterPrimitives` Best-Filter (`png_select_apply_best_filter`) | `1920x1080` RGBA on Apple M6 ARM64 NEON | **3.175 GB/s (`2.612 ms`)** | `2.6122 ms` median (`6.89x` vectorized NEON filter scoring + encode) |
+| `PngFilterPrimitives` Unfilter Paeth (`png_unfilter_paeth`) | `1920x1080` RGBA on Apple M6 ARM64 NEON | **1.067 GB/s (`7.772 ms`)** | `7.7722 ms` median (`2.13x`, `ZeroExtendWideningLower` + libpng Paeth identity) |
 
 Full per-kernel breakdowns and cross-suite numbers are in [Benchmarks](docs/benchmarks.md).
 
@@ -100,7 +104,7 @@ Full per-kernel breakdowns and cross-suite numbers are in [Benchmarks](docs/benc
 
 ## Part of the Glacier Ecosystem
 
-`Glacier.Media` sits on top of `Glacier.Inference` (`1.15.0`) and feeds multimodal serving, tools, and retrieval across the [Glacier Ecosystem](https://github.com/ian-cowley/Glacier.Ecosystem):
+`Glacier.Media` sits on top of `Glacier.Inference` (`1.16.0`) and feeds multimodal serving, tools, and retrieval across the [Glacier Ecosystem](https://github.com/ian-cowley/Glacier.Ecosystem):
 
 - [Glacier.Inference](https://github.com/ian-cowley/Glacier.Inference) — GGUF/SafeTensors loaders, `QuantKernels.SgemmNT` (`155.1 GFLOPS`), Gemma4 multimodal SIMD (`7.77x` audio / `0.999942` HF vision cosine), and CUDA/ROCm native drivers
 - [Glacier.Serve](https://github.com/ian-cowley/Glacier.Serve) — Native AOT OpenAI multimodal HTTP endpoints (`POST /v1/audio/speech` at `9.19x` RT on `kitten-nano`, `/v1/audio/transcriptions`, `/v1/images/generations`, `/v1/videos/generations`, multimodal `/v1/embeddings`)
