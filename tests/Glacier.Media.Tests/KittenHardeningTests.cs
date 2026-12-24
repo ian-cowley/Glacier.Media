@@ -286,6 +286,53 @@ public class KittenHardeningTests
         Assert.Contains("bella", autoEngine.AvailableVoices);
     }
 
+    [Fact]
+    public void KittenPhonemizer_BritishRpAndTechTerms_MapCleanlyToPhonemeIds()
+    {
+        Assert.True(KittenPhonemizer.IsBritishVoice("bm_george", null));
+        Assert.True(KittenPhonemizer.IsBritishVoice("bf_emma", null));
+        Assert.True(KittenPhonemizer.IsBritishVoice("BmGeorge", null));
+        Assert.False(KittenPhonemizer.IsBritishVoice("af_heart", null));
+        Assert.True(KittenPhonemizer.IsBritishVoice("bella", "en-GB"));
+        Assert.False(KittenPhonemizer.IsBritishVoice("bm_george", "en-US"));
+
+        string rp = KittenPhonemizer.ApplyBritishRpTransform("ɡlˈeɪʃɚ hˈɑːɹdwɛɹ kˈoʊd");
+        Assert.DoesNotContain('ɚ', rp);
+        Assert.Contains("əʊ", rp);
+        Assert.Contains("ɑː", rp);
+
+        // Stressed NURSE vowel (ˈɚ -> ˈɜː), prevocalic linking r (memory), coda r after ː (forty), hyphen split (fine-tune)
+        Assert.Equal("θˈɜːdiː", KittenPhonemizer.ApplyBritishRpTransform("θˈɚdiː"));
+        Assert.Equal("mˈɛməɹiː", KittenPhonemizer.ApplyBritishRpTransform("mˈɛmɚiː"));
+        Assert.Equal("fˈɔːtiː", KittenPhonemizer.ApplyBritishRpTransform("fˈɔːɹtiː"));
+        string fineTuneIpa = KittenPhonemizer.Phonemize("fine-tune", britishRp: true);
+        Assert.Equal(KittenPhonemizer.Phonemize("fine tune", britishRp: true), fineTuneIpa);
+
+        // Verify all key Glacier & systems tokens produce non-empty valid IPA and map cleanly
+        string[] techTerms =
+        [
+            "Glacier", "Vector512", "Q4_K_M", "LittleBit", "Qwen",
+            "CUDA", "ROCm", "Vulkan", "Malé", "Sculta", "Baku", "Gerstner", "Parquet"
+        ];
+        var allowedChars = new HashSet<char>();
+        foreach (string s in KittenPhonemeMap.Symbols)
+        {
+            if (!string.IsNullOrEmpty(s)) allowedChars.Add(s[0]);
+        }
+
+        foreach (string term in techTerms)
+        {
+            string ipa = KittenPhonemizer.Phonemize(term, britishRp: true);
+            Assert.False(string.IsNullOrWhiteSpace(ipa), $"Empty IPA for '{term}'");
+            int[] ids = KittenPhonemeMap.Map(ipa);
+            Assert.True(ids.Length >= 3, $"Too few mapped IDs for '{term}' (ipa='{ipa}')");
+            foreach (char ch in ipa)
+            {
+                Assert.True(allowedChars.Contains(ch), $"Unmapped IPA char U+{(int)ch:X4} ('{ch}') in '{term}' -> '{ipa}'");
+            }
+        }
+    }
+
     private static void WriteMinimalAlbertSafetensors(string path, string dtype, int elemBytes)
     {
         string prefix = "bert.encoder.albert_layer_groups.0.albert_layers.0.";

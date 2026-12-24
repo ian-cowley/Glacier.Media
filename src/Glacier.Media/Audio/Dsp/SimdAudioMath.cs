@@ -76,6 +76,26 @@ public static unsafe class SimdAudioMath
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static Vector128<float> FastSin128(Vector128<float> x)
+    {
+        var q = Vector128.Round(x * Vector128.Create(InvPi));
+        var y = Vector128.FusedMultiplyAdd(-q, Vector128.Create(Pi1), x);
+        y = Vector128.FusedMultiplyAdd(-q, Vector128.Create(Pi2), y);
+        y = Vector128.FusedMultiplyAdd(-q, Vector128.Create(Pi3), y);
+
+        var y2 = y * y;
+        var poly = Vector128.Create(SinC9);
+        poly = Vector128.FusedMultiplyAdd(poly, y2, Vector128.Create(SinC7));
+        poly = Vector128.FusedMultiplyAdd(poly, y2, Vector128.Create(SinC5));
+        poly = Vector128.FusedMultiplyAdd(poly, y2, Vector128.Create(SinC3));
+        var s = Vector128.FusedMultiplyAdd(poly, y2 * y, y);
+
+        var qInt = Vector128.ConvertToInt32(q);
+        var signMask = Vector128.ShiftLeft(Vector128.BitwiseAnd(qInt, Vector128.Create(1)), 31);
+        return Vector128.Xor(s, signMask.AsSingle());
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static Vector512<float> FastExp512(Vector512<float> x)
     {
         var clamped = Vector512.Min(Vector512.Max(x, Vector512.Create(-87.33654f)), Vector512.Create(88.37626f));

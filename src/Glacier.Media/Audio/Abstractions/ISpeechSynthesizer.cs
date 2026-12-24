@@ -36,6 +36,26 @@ public sealed class TtsSynthesisOptions
     /// Equal-power cosine-squared overlap-add crossfade duration between adjacent synthesized chunks in milliseconds.
     /// </summary>
     public float CrossfadeMs { get; init; } = 20.0f;
+
+    /// <summary>
+    /// Optional natural-language delivery instructions (forward-compatible with Speech-LLM engines such as Qwen3-TTS).
+    /// </summary>
+    public string? Instructions { get; init; }
+
+    /// <summary>
+    /// Optional pronunciation locale hint (e.g. "en-GB" or "en-US"). When <see langword="null"/>, auto-detects from voice prefix.
+    /// </summary>
+    public string? Locale { get; init; }
+
+    /// <summary>
+    /// Optional reference WAV bytes for zero-shot voice cloning (e.g. 3–15 s clip for Qwen3-TTS-Base).
+    /// </summary>
+    public byte[]? ReferenceAudioWav { get; init; }
+
+    /// <summary>
+    /// Optional verbatim transcript of <see cref="ReferenceAudioWav"/> for in-context cloning.
+    /// </summary>
+    public string? ReferenceText { get; init; }
 }
 
 /// <summary>

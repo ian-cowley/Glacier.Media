@@ -13,8 +13,9 @@
 
     <!-- NuGet Package Properties -->
     <PackageId>Glacier.Media</PackageId>
-    <Version>1.3.0</Version>
-    <PackageReleaseNotes>v1.3.0: Added ARM64 NEON (AdvSimd) SIMD hot paths in MediaKernels and PngFilterPrimitives with M6 parity tests; aligned Glacier.Inference 1.16.0 dependency.
+    <Version>1.4.0</Version>
+    <PackageReleaseNotes>v1.4.0: Added pure-C# Qwen3-TTS-12Hz-1.7B speech synthesis and zero-shot voice cloning engine (Qwen3TtsEngine, Qwen3TalkerModel, Qwen3CodePredictor, Qwen3SpeakerEncoder, Qwen3GpuSpeechDecoder, Qwen3MetalSpeechDecoder) with CUDA/HIP Graph capture, FP16 GPU/Metal 4 SpeechDecoder, zero-redundancy stateful streaming, and voice-clone sampling stability (up to 3.84x RT on RTX 3060, 3.31x RT on RTX 4060, 2.17x RT on Apple M6 Metal 4, 1.18x RT on Radeon 890M HIP); aligned Glacier.Inference 1.16.2.
+v1.3.0: Added ARM64 NEON (AdvSimd) SIMD hot paths in MediaKernels and PngFilterPrimitives with M6 parity tests; aligned Glacier.Inference 1.16.0 dependency.
 v1.2.0: Dual-vendor CUDA+ROCm/HIP MediaGpuRuntime (WMMA/MMA + tiled VAE + MediaStageOrchestrator + AsyncBlockStreamer), higher-order flow solvers (UniPC-2M/DPM++2M), CFG-Zero*/APG, TaylorSeer/TeaCache, RIFLEx, FluxVaeEncoder, Wan3DVaeEncoder, FluxLoraStack, LlmPlatoConditioningProvider, unified KittenTTS/Kokoro-82M neural TTS, local WhisperModel + WhisperStreamingSession, VocosVocoder, Silero VAD + barge-in, RadialBlockSparseAttention, pure-C# MP4/JPEG/Y4M/QOI/SIMD codecs, GgufVisionEncoder, and Glacier.Inference 1.15.0 alignment.</PackageReleaseNotes>
     <Authors>Ian Cowley</Authors>
     <Company>Glacier High-Performance Ecosystem</Company>
