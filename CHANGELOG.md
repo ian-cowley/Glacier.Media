@@ -2,6 +2,12 @@
 
 All notable changes to `Glacier.Media` are documented here.
 
+## v1.3.0 (2026-12-21)
+
+- Added ARM64 NEON (`AdvSimd`/`AdvSimd.Arm64`) SIMD hot paths in `MediaKernels` (including `VectorTableLookup` RGB/BGR shuffling and widening helpers) and `PngFilterPrimitives` (vectorized Up/Sub filter reconstruction and pairwise widening SAD accumulation), with Apple M6 parity tests (`Arm64NeonParityTests.cs`).
+- Aligned `Glacier.Inference` (`1.15.0` -> `1.16.0`) package dependency.
+- Apple M6 NEON benchmarks (`.NET 10.0.16`, `macOS 27.3.0`, `1920x1080`): `convert_rgb_to_bgr_row` at `0.0759 ms` median (`27,320.2 MP/s`, `81.96 GB/s`), `rgb_to_yuv420p` at `2.3794 ms` (`871.48 MP/s`, `2.614 GB/s`), `png_select_apply_best_filter` (RGBA) at `17.9958 ms` (`0.461 GB/s`), and `png_unfilter_paeth` (RGBA) at `16.5744 ms` (`0.500 GB/s`; Paeth predictor carries a sequential byte dependency).
+
 ## v1.2.0 (2026-12-14)
 
 - Aligned `Glacier.Inference` package dependency to `1.15.0` (AVX-512 `QuantKernels.SgemmNT`, Gemma4 multimodal SIMD, and loopback proxy bypass).
