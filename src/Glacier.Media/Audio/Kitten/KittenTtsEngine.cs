@@ -209,7 +209,8 @@ public sealed class KittenTtsEngine : ISpeechSynthesizer
         if (string.IsNullOrWhiteSpace(normalized))
             return Array.Empty<float>();
 
-        string phonemes = KittenPhonemizer.Phonemize(normalized);
+        bool britishRp = KittenPhonemizer.IsBritishVoice(options.Voice, options.Locale);
+        string phonemes = KittenPhonemizer.Phonemize(normalized, britishRp);
         int[] tokenIds = KittenPhonemeMap.Map(phonemes);
         if (tokenIds.Length == 0)
             return Array.Empty<float>();

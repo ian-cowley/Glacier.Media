@@ -18,13 +18,67 @@ public static class KittenPhonemizer
 
     private static readonly Dictionary<string, string> SpecialTokens = new(StringComparer.OrdinalIgnoreCase)
     {
-        ["c#"] = "sˈiː ʃˈɑːɹp",
-        ["c-sharp"] = "sˈiː ʃˈɑːɹp",
-        ["f#"] = "ˈɛf ʃˈɑːɹp",
-        ["f-sharp"] = "ˈɛf ʃˈɑːɹp",
-        ["glacier"] = "ɡlˈeɪʃɚ",
+        ["c#"] = "sˈiː ʃˈɑːp",
+        ["c-sharp"] = "sˈiː ʃˈɑːp",
+        ["c++"] = "sˈiː plˈʌs plˈʌs",
+        ["f#"] = "ˈɛf ʃˈɑːp",
+        ["f-sharp"] = "ˈɛf ʃˈɑːp",
+        [".net"] = "dˈɒt nˈɛt",
+        ["dotnet"] = "dˈɒt nˈɛt",
+        ["glacier"] = "ɡlˈeɪʃə",
+        ["polaris"] = "pəlˈɑːɹɪs",
+        ["malé"] = "mɑːlˈeɪ",
+        ["male"] = "meɪl",
+        ["sculta"] = "skˈʌltə",
+        ["baku"] = "bˈɑːkuː",
+        ["gerstner"] = "ɡˈɜːstnə",
+        ["dhoni"] = "dˈoʊni",
+        ["dhonis"] = "dˈoʊniz",
+        ["qwen"] = "kwˈɛn",
+        ["lora"] = "lˈɔːɹə",
+        ["pytorch"] = "pˈaɪtɔːtʃ",
+        ["vram"] = "vˈiː ɹˈæm",
+        ["gguf"] = "dʒˈiː dʒˈiː jˈuː ˈɛf",
+        ["parquet"] = "pɑːkˈeɪ",
+        ["sqlite"] = "ˈɛs kjˈuː ˈɛl lˈaɪt",
+        ["sql"] = "ˈɛs kjˈuː ˈɛl",
+        ["cuda"] = "kjˈuːdə",
+        ["rocm"] = "ɹˈɒkəm",
+        ["vulkan"] = "vˈʌlkən",
+        ["directml"] = "daɪɹˈɛkt ˈɛm ˈɛl",
+        ["coreml"] = "kˈɔːɹ ˈɛm ˈɛl",
+        ["metal"] = "mˈɛtəl",
+        ["vector512"] = "vˈɛktə fˈaɪv twˈɛlv",
+        ["vector256"] = "vˈɛktə tˈuː fˈɪfti sˈɪks",
+        ["littlebit"] = "lˈɪtəl bˈɪt",
+        ["q4_k_m"] = "kjˈuː fˈɔː kˈeɪ ˈɛm",
+        ["q8_0"] = "kjˈuː ˈeɪt zˈɪəɹəʊ",
+        ["fp16"] = "ˈɛf pˈiː sɪkstˈiːn",
+        ["fp32"] = "ˈɛf pˈiː θˈɜːti tˈuː",
+        ["fp8"] = "ˈɛf pˈiː ˈeɪt",
+        ["bf16"] = "bˈiː ˈɛf sɪkstˈiːn",
+        ["swiglu"] = "swˈɪɡluː",
+        ["rope"] = "ɹˈəʊp",
+        ["gqa"] = "dʒˈiː kjˈuː ˈeɪ",
+        ["moe"] = "ˈɛm ˈəʊ ˈiː",
+        ["uma"] = "jˈuː ˈɛm ˈeɪ",
+        ["wasm"] = "wˈɒzəm",
+        ["nativeaot"] = "nˈeɪtɪv ˈeɪ ˈəʊ tˈiː",
+        ["avx512"] = "ˈeɪ vˈiː ˈɛks fˈaɪv twˈɛlv",
+        ["xdna"] = "ˈɛks dˈiː ˈɛn ˈeɪ",
+        ["npu"] = "ˈɛn pˈiː jˈuː",
+        ["onnx"] = "ˈɒnɪks",
+        ["safetensors"] = "sˈeɪf tˈɛnsəz",
+        ["procrustes"] = "pɹəʊkɹˈʌstiːz",
+        ["frobenius"] = "fɹəʊbˈiːniəs",
+        ["bézier"] = "bˈɛzieɪ",
+        ["bezier"] = "bˈɛzieɪ",
+        ["evo"] = "ˈiːvəʊ",
+        ["gauntlet"] = "ɡˈɔːntlɪt",
         ["ai"] = "ˈeɪ ˈaɪ",
         ["api"] = "ˈeɪ pˈiː ˈaɪ",
+        ["http"] = "ˈeɪtʃ tˈiː tˈiː pˈiː",
+        ["json"] = "dʒˈeɪsən",
         ["ui"] = "jˈuː ˈaɪ",
         ["cli"] = "sˈiː ˈɛl ˈaɪ",
         ["simd"] = "sˈɪmd",
@@ -33,6 +87,31 @@ public static class KittenPhonemizer
         ["stt"] = "ˈɛs tˈiː tˈiː",
         ["gpu"] = "dʒˈiː pˈiː jˈuː",
         ["cpu"] = "sˈiː pˈiː jˈuː"
+    };
+
+    private static readonly Dictionary<string, string> BritishRpOverrides = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["glacier"] = "ɡlˈeɪʃə",
+        ["data"] = "dˈeɪtə",
+        ["schedule"] = "ʃˈɛdjuːl",
+        ["better"] = "bˈɛtə",
+        ["water"] = "wˈɔːtə",
+        ["module"] = "mˈɒdjuːl",
+        ["process"] = "pɹˈəʊsɛs",
+        ["fast"] = "fˈɑːst",
+        ["pass"] = "pˈɑːs",
+        ["path"] = "pˈɑːθ",
+        ["class"] = "klˈɑːs",
+        ["half"] = "hˈɑːf",
+        ["ask"] = "ˈɑːsk",
+        ["last"] = "lˈɑːst",
+        ["task"] = "tˈɑːsk",
+        ["example"] = "ɪɡzˈɑːmpəl",
+        ["architecture"] = "ˈɑːkɪtɛktʃə",
+        ["performance"] = "pəfˈɔːməns",
+        ["hardware"] = "hˈɑːdwɛə",
+        ["software"] = "sˈɒftwɛə",
+        ["polaris"] = "pəlˈɑːɹɪs"
     };
 
     private static Dictionary<string, string> LoadCmuDict()
@@ -90,17 +169,88 @@ public static class KittenPhonemizer
         return dict;
     }
 
-    public static string Phonemize(string text) => TextToIpa(text);
+    /// <summary>
+    /// Determines whether British Received Pronunciation (RP) rules should apply based on explicit locale or voice ID prefix (<c>bm_</c>/<c>bf_</c>).
+    /// </summary>
+    public static bool IsBritishVoice(string? voice, string? locale)
+    {
+        if (!string.IsNullOrWhiteSpace(locale))
+        {
+            string loc = locale.Trim().ToLowerInvariant();
+            if (loc.StartsWith("en-gb", StringComparison.Ordinal)
+                || loc.StartsWith("en_gb", StringComparison.Ordinal)
+                || loc is "gb" or "uk")
+            {
+                return true;
+            }
+            if (loc.StartsWith("en-us", StringComparison.Ordinal)
+                || loc.StartsWith("en_us", StringComparison.Ordinal)
+                || loc is "us")
+            {
+                return false;
+            }
+        }
 
-    public static string TextToIpa(string text)
+        if (!string.IsNullOrWhiteSpace(voice))
+        {
+            string v = voice.Trim();
+            if (v.StartsWith("bm_", StringComparison.OrdinalIgnoreCase)
+                || v.StartsWith("bf_", StringComparison.OrdinalIgnoreCase)
+                || v.StartsWith("bm", StringComparison.OrdinalIgnoreCase) && v.Length >= 4 && char.IsUpper(v[2])
+                || v.StartsWith("bf", StringComparison.OrdinalIgnoreCase) && v.Length >= 4 && char.IsUpper(v[2]))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public static string Phonemize(string text) => TextToIpa(text, britishRp: false);
+
+    public static string Phonemize(string text, bool britishRp) => TextToIpa(text, britishRp);
+
+    public static string TextToIpa(string text) => TextToIpa(text, britishRp: false);
+
+    public static string TextToIpa(string text, bool britishRp)
     {
         string normalized = KittenTextPreprocess.Normalize(text);
         if (string.IsNullOrEmpty(normalized)) return string.Empty;
 
         var sb = new StringBuilder();
-        var words = normalized.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        var rawWords = normalized.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        var words = new List<string>(rawWords.Length);
+        foreach (string rw in rawWords)
+        {
+            char trailPunct = '\0';
+            string body = rw;
+            if (body.Length > 1 && (body.EndsWith('.') || body.EndsWith(',') || body.EndsWith('!') || body.EndsWith('?') || body.EndsWith(';') || body.EndsWith(':')))
+            {
+                trailPunct = body[^1];
+                body = body[..^1];
+            }
 
-        for (int i = 0; i < words.Length; i++)
+            if (body.Contains('-')
+                && !(britishRp && BritishRpOverrides.ContainsKey(body))
+                && !SpecialTokens.ContainsKey(body)
+                && !CmuDict.ContainsKey(body))
+            {
+                string[] parts = body.Split('-', StringSplitOptions.RemoveEmptyEntries);
+                for (int pi = 0; pi < parts.Length; pi++)
+                {
+                    if (pi == parts.Length - 1 && trailPunct != '\0')
+                        words.Add(parts[pi] + trailPunct);
+                    else
+                        words.Add(parts[pi]);
+                }
+            }
+            else
+            {
+                words.Add(rw);
+            }
+        }
+
+        for (int i = 0; i < words.Count; i++)
         {
             string w = words[i];
 
@@ -113,19 +263,27 @@ public static class KittenPhonemizer
             }
 
             string clean = w.Trim().ToLowerInvariant();
+            string ipa;
 
-            if (SpecialTokens.TryGetValue(clean, out string? specialIpa))
+            if (britishRp && BritishRpOverrides.TryGetValue(clean, out string? rpIpa))
             {
-                sb.Append(specialIpa);
+                ipa = rpIpa;
+            }
+            else if (SpecialTokens.TryGetValue(clean, out string? specialIpa))
+            {
+                ipa = specialIpa;
             }
             else if (CmuDict.TryGetValue(clean, out string? cmuIpa))
             {
-                sb.Append(cmuIpa);
+                ipa = britishRp ? ApplyBritishRpTransform(cmuIpa) : cmuIpa;
             }
             else
             {
-                sb.Append(RuleBasedG2p(clean));
+                string ruleIpa = RuleBasedG2p(clean);
+                ipa = britishRp ? ApplyBritishRpTransform(ruleIpa) : ruleIpa;
             }
+
+            sb.Append(ipa);
 
             if (punct != '\0')
             {
@@ -133,7 +291,7 @@ public static class KittenPhonemizer
                 sb.Append(punct);
             }
 
-            if (i < words.Length - 1)
+            if (i < words.Count - 1)
             {
                 sb.Append(' ');
             }
@@ -141,6 +299,105 @@ public static class KittenPhonemizer
 
         return sb.ToString();
     }
+
+    /// <summary>
+    /// Converts US-rhotic IPA tokens to non-rhotic British RP equivalents using strictly valid <see cref="KittenPhonemeMap"/> symbols.
+    /// Preserves stressed NURSE vowels (ˈɚ -> ˈɜː), prevocalic linking r (mˈɛmɚiː -> mˈɛməɹiː),
+    /// and drops non-prevocalic coda rhotics after long vowels (fˈɔːɹtiː -> fˈɔːtiː).
+    /// </summary>
+    public static string ApplyBritishRpTransform(string ipa)
+    {
+        if (string.IsNullOrEmpty(ipa)) return ipa;
+
+        var sb = new StringBuilder(ipa.Length + 4);
+        for (int i = 0; i < ipa.Length; i++)
+        {
+            char prev = i > 0 ? ipa[i - 1] : '\0';
+            char c = ipa[i];
+            char next = i + 1 < ipa.Length ? ipa[i + 1] : '\0';
+
+            if (c == 'ɚ')
+            {
+                if (prev is 'ˈ' or 'ˌ')
+                    sb.Append("ɜː");
+                else if (IsIpaVowel(next))
+                    sb.Append("əɹ");
+                else
+                    sb.Append('ə');
+                continue;
+            }
+            if (c == 'ɝ')
+            {
+                sb.Append("ɜː");
+                continue;
+            }
+            if (c == 'o' && next == 'ʊ')
+            {
+                sb.Append("əʊ");
+                i++;
+                continue;
+            }
+
+            // Drop non-prevocalic coda rhotic after long-vowel mark (e.g. fˈɔːɹtiː -> fˈɔːtiː, skˈɔːɹz -> skˈɔːz)
+            if (c == 'ː' && (next == 'ɹ' || next == 'r'))
+            {
+                char afterR = i + 2 < ipa.Length ? ipa[i + 2] : '\0';
+                sb.Append('ː');
+                if (!IsIpaVowel(afterR))
+                    i++; // drop coda r
+                continue;
+            }
+
+            // Non-prevocalic coda rhotic drop after short vowels (e.g. ɑɹ -> ɑː, ɔɹ -> ɔː, ɛɹ -> ɛə, ɪɹ -> ɪə, ʊɹ -> ʊə)
+            if (next == 'ɹ' || next == 'r')
+            {
+                char afterR = i + 2 < ipa.Length ? ipa[i + 2] : '\0';
+                bool isPrevocalic = IsIpaVowel(afterR);
+                if (!isPrevocalic && c is 'ɑ' or 'ɔ' or 'ɛ' or 'ɪ' or 'ʊ' or 'ə')
+                {
+                    if (afterR == 'ː')
+                    {
+                        sb.Append(c);
+                        continue;
+                    }
+                    switch (c)
+                    {
+                        case 'ɑ':
+                            sb.Append("ɑː");
+                            i++;
+                            continue;
+                        case 'ɔ':
+                            sb.Append("ɔː");
+                            i++;
+                            continue;
+                        case 'ɛ':
+                            sb.Append("ɛə");
+                            i++;
+                            continue;
+                        case 'ɪ':
+                            sb.Append("ɪə");
+                            i++;
+                            continue;
+                        case 'ʊ':
+                            sb.Append("ʊə");
+                            i++;
+                            continue;
+                        case 'ə':
+                            sb.Append('ə');
+                            i++;
+                            continue;
+                    }
+                }
+            }
+
+            sb.Append(c);
+        }
+
+        return sb.ToString();
+    }
+
+    private static bool IsIpaVowel(char c) =>
+        c is 'a' or 'e' or 'i' or 'o' or 'u' or 'ɑ' or 'ɐ' or 'ɒ' or 'æ' or 'ɔ' or 'ə' or 'ɘ' or 'ɚ' or 'ɛ' or 'ɜ' or 'ɝ' or 'ɪ' or 'ʊ' or 'ʌ' or 'ᵻ';
 
     /// <summary>
     /// Advanced English phonetic rule-based G2P with syllabification, silent 'e', and vowel diphthong modeling.
