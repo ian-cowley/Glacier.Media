@@ -124,6 +124,14 @@ public sealed unsafe partial class FluxDiT : IDisposable
     /// </summary>
     public FluxLoraStack? LoraStack { get; set; }
 
+    /// <summary>
+    /// Optional SVDQuant (<c>W4A4</c> INT4 Tensor Core + FP16 Rank-32 residual) layer weights applied
+    /// via <see cref="Glacier.Inference.Gpu.CudaSvdQuantRunner.ForwardFp32"/> on SM80+ NVIDIA CUDA GPUs.
+    /// Composes cleanly with <see cref="LoraStack"/> and falls back gracefully to GGUF weights when unset
+    /// or on non-CUDA / HIP / pre-SM80 backends.
+    /// </summary>
+    public FluxSvdQuantWeights? SvdQuantWeights { get; set; }
+
     private sealed class DoubleBlockWeights
     {
         public string ImgModKey = "", TxtModKey = "";
@@ -974,6 +982,7 @@ public sealed unsafe partial class FluxDiT : IDisposable
         if (!_disposed)
         {
             _disposed = true;
+            SvdQuantWeights?.EvictGpuCache(_gpu);
             LoraStack?.EvictGpuCache(_gpu);
             FreeDoubleBlocks();
             FreeSingleBlocks();
