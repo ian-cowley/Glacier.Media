@@ -797,6 +797,45 @@ public sealed unsafe partial class FluxDiT
         int nCols, int nRows, int batchSize,
         string? loraKey = null)
     {
+        if (loraKey != null && _gpu != null && SvdQuantWeights is { IsEmpty: false } svdHost)
+        {
+            float* bPtrHost = b.Type == GgufType.F32 ? (float*)_gguf.GetTensorPointer(b) : null;
+            float[]? convertedBias = null;
+            if (bPtrHost == null && b.Type is GgufType.F16 or GgufType.BF16)
+            {
+                convertedBias = new float[nRows];
+                byte* raw = _gguf.GetTensorPointer(b);
+                if (b.Type == GgufType.F16)
+                {
+                    Half* hPtr = (Half*)raw;
+                    for (int r = 0; r < nRows; r++) convertedBias[r] = (float)hPtr[r];
+                }
+                else
+                {
+                    ushort* uPtr = (ushort*)raw;
+                    for (int r = 0; r < nRows; r++) convertedBias[r] = BitConverter.UInt32BitsToSingle((uint)uPtr[r] << 16);
+                }
+            }
+
+            bool svdRan;
+            if (convertedBias != null)
+            {
+                fixed (float* pConvB = convertedBias)
+                    svdRan = svdHost.TryDispatchHost(_gpu, loraKey, xBatch, yBatch, pConvB, nCols, nRows, batchSize);
+            }
+            else
+            {
+                svdRan = svdHost.TryDispatchHost(_gpu, loraKey, xBatch, yBatch, bPtrHost, nCols, nRows, batchSize);
+            }
+
+            if (svdRan)
+            {
+                if (LoraStack is { IsEmpty: false } svdHostLora)
+                    svdHostLora.ApplyToCpu(loraKey, xBatch, yBatch, nCols, nRows, batchSize);
+                return;
+            }
+        }
+
         if (_gpu != null && dW != IntPtr.Zero && _gpu.SupportsGpuMatMul(w.Type))
         {
             EnsureGpuScratchBuffers(batchSize, nCols, nRows);
@@ -844,6 +883,16 @@ public sealed unsafe partial class FluxDiT
         int nCols, int nRows, int batchSize,
         string? loraKey = null)
     {
+        if (loraKey != null && SvdQuantWeights is { IsEmpty: false } svd &&
+            svd.TryDispatchDevice(_gpu!, loraKey, dX, dY, dB, nCols, nRows, batchSize))
+        {
+            if (LoraStack is { IsEmpty: false } svdLora)
+            {
+                svdLora.ApplyToGpu(_gpu!, loraKey, dX, dY, nCols, nRows, batchSize);
+            }
+            return;
+        }
+
         _gpu!.LaunchMatMulBatch(weightType, dW, dB, dX, dY, nCols, nRows, batchSize);
         if (loraKey != null && LoraStack is { IsEmpty: false } gpuLora)
         {
