@@ -3,8 +3,11 @@ namespace Glacier.Media.Video.Ltx2;
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using Glacier.Inference.Gguf;
+using Glacier.Inference.Gpu;
 
 /// <summary>
 /// Pure .NET 10 real-weight <c>AutoencoderKLLTX2Video</c> 3D causal/non-causal VAE decoder
@@ -37,11 +40,20 @@ public sealed unsafe class Ltx2RealVideoVaeDecoder : IDisposable
     private IntPtr _fnIm2Col;
     private IntPtr _fnScatter;
     private IntPtr _fnNormSilu;
+    private IntPtr _fnUp3d;
+    private IntPtr _fnUnpatch;
+    private IntPtr _fnVecAdd;
+
+    private MetalContext? _metalCtx;
+    private MetalInferenceKernels? _metalInf;
+    private Ltx2MetalKernels? _metalLtx;
     private bool _disposed;
 
     public bool HasTrainedWeights => true;
-    public bool IsGpuAccelerated => _gpu != null;
-    public bool IsGpuIm2ColActive => _gpu != null && _fnIm2Col != IntPtr.Zero && _fnScatter != IntPtr.Zero && _fnNormSilu != IntPtr.Zero;
+    public bool IsGpuAccelerated => _gpu != null || _metalCtx != null;
+    public bool IsMetalAccelerated => _metalCtx != null && _metalInf != null && _metalLtx != null;
+    public bool IsGpuIm2ColActive => (_gpu != null && _fnIm2Col != IntPtr.Zero && _fnScatter != IntPtr.Zero && _fnNormSilu != IntPtr.Zero) || IsMetalAccelerated;
+    public bool IsFullGpuResidentActive => (_gpu != null && _fnIm2Col != IntPtr.Zero && _fnScatter != IntPtr.Zero && _fnNormSilu != IntPtr.Zero && _fnUp3d != IntPtr.Zero && _fnUnpatch != IntPtr.Zero && _fnVecAdd != IntPtr.Zero) || IsMetalAccelerated;
 
     private sealed record Conv3dLayer(float[]? W, byte[]? WQ8, float[] B, int OutC, int InC);
     private sealed record ResBlock3d(Conv3dLayer Conv1, Conv3dLayer Conv2);
@@ -50,17 +62,46 @@ public sealed unsafe class Ltx2RealVideoVaeDecoder : IDisposable
     private Ltx2RealVideoVaeDecoder(
         float[] latentsMean, float[] latentsStd, float scalingFactor, int patchSize, int patchSizeT, bool causal,
         Conv3dLayer convIn, ResBlock3d[] midBlocks, UpBlock3d[] upBlocks, Conv3dLayer convOut,
-        MediaGpuRuntime? gpu)
+        MediaGpuRuntime? gpu,
+        MetalContext? metalCtx = null,
+        MetalInferenceKernels? metalInf = null,
+        Ltx2MetalKernels? metalLtx = null)
     {
         _latentsMean = latentsMean; _latentsStd = latentsStd;
         _scalingFactor = scalingFactor; _patchSize = patchSize; _patchSizeT = patchSizeT; _causal = causal;
         _convIn = convIn; _midBlocks = midBlocks; _upBlocks = upBlocks; _convOut = convOut;
         _gpu = gpu;
+        _metalCtx = metalCtx;
+        _metalInf = metalInf;
+        _metalLtx = metalLtx;
         if (_gpu != null)
         {
             _fnIm2Col = _gpu.TryGetFunction("conv3d_im2col_f32");
             _fnScatter = _gpu.TryGetFunction("conv3d_scatter_ch_first_f32");
             _fnNormSilu = _gpu.TryGetFunction("per_channel_rmsnorm_silu_f32");
+            _fnUp3d = _gpu.TryGetFunction("vae_upsample3d_residual_f32");
+            _fnUnpatch = _gpu.TryGetFunction("vae_unpatchify_rgb24_f32");
+            _fnVecAdd = _gpu.TryGetFunction("vec_add_kernel");
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static (MetalContext? Ctx, MetalInferenceKernels? Inf, Ltx2MetalKernels? Ltx) TryInitMetal()
+    {
+        if (!OperatingSystem.IsMacOS()) return (null, null, null);
+        MetalContext? ctx = null; MetalInferenceKernels? inf = null; Ltx2MetalKernels? ltx = null;
+        try
+        {
+            if (!MetalContext.IsSupported) return (null, null, null);
+            ctx = new MetalContext(0);
+            inf = new MetalInferenceKernels(ctx);
+            ltx = new Ltx2MetalKernels(ctx);
+            return (ctx, inf, ltx);
+        }
+        catch
+        {
+            ltx?.Dispose(); inf?.Dispose(); ctx?.Dispose();
+            return (null, null, null);
         }
     }
 
@@ -77,7 +118,11 @@ public sealed unsafe class Ltx2RealVideoVaeDecoder : IDisposable
         MediaGpuRuntime? gpu = devicePreference is MediaDevicePreference.Cpu or MediaDevicePreference.Metal
             ? null
             : MediaGpuRuntime.TryAcquire(devicePreference);
-        bool useQ8Gpu = gpu != null && gpu.SupportsGpuMatMul(GgufType.Q8_0);
+        MetalContext? metalCtx = null; MetalInferenceKernels? metalInf = null; Ltx2MetalKernels? metalLtx = null;
+        if (gpu == null && (devicePreference == MediaDevicePreference.Metal || (devicePreference == MediaDevicePreference.Auto && OperatingSystem.IsMacOS())))
+            (metalCtx, metalInf, metalLtx) = TryInitMetal();
+
+        bool useQ8Gpu = (gpu != null && gpu.SupportsGpuMatMul(GgufType.Q8_0)) || metalCtx != null;
 
         using var store = ShardedSafetensorsStore.Open(vaeDir);
 
@@ -122,7 +167,7 @@ public sealed unsafe class Ltx2RealVideoVaeDecoder : IDisposable
 
         return new Ltx2RealVideoVaeDecoder(
             mean, std, cfg.ScalingFactor, cfg.PatchSize, cfg.PatchSizeT, causal: false,
-            convIn, mid, ups, convOut, gpu);
+            convIn, mid, ups, convOut, gpu, metalCtx, metalInf, metalLtx);
     }
 
     /// <summary>
@@ -149,6 +194,17 @@ public sealed unsafe class Ltx2RealVideoVaeDecoder : IDisposable
                         feat[ch * t * spatial + pos] = latentsTHWC[srcBase + ch] * _latentsStd[ch] * invScale + _latentsMean[ch];
                 }
             }
+        }
+
+        // Fast 100% GPU-resident path (zero intermediate activation D2H/H2D round-trips!)
+        if (_gpu != null && _fnIm2Col != IntPtr.Zero && _fnScatter != IntPtr.Zero &&
+            _fnNormSilu != IntPtr.Zero && _fnUp3d != IntPtr.Zero && _fnUnpatch != IntPtr.Zero && _fnVecAdd != IntPtr.Zero)
+        {
+            return DecodeGpuResident(feat, c, t, h, w);
+        }
+        if (IsMetalAccelerated)
+        {
+            return DecodeMetalResident(feat, c, t, h, w);
         }
 
         // 2. conv_in -> mid_block (5 resnets) -> up_blocks 0..2 (upsampler + 5 resnets)
@@ -530,11 +586,327 @@ public sealed unsafe class Ltx2RealVideoVaeDecoder : IDisposable
         });
     }
 
+    private List<byte[]> DecodeGpuResident(float[] initFeat, int c, int t, int h, int w)
+    {
+        MediaGpuRuntime gpu = _gpu!;
+        const long maxIm2ColFloats = 32L * 1024 * 1024; // 128 MB cap keeps peak VRAM low on 12 GB GPUs
+
+        IntPtr dCol = IntPtr.Zero, dYNT = IntPtr.Zero, dW = IntPtr.Zero, dB = IntPtr.Zero;
+        nuint colCap = 0, yntCap = 0, wCap = 0, bCap = 0;
+
+        IntPtr EnsureBuf(ref IntPtr ptr, ref nuint cap, nuint need)
+        {
+            if (cap < need)
+            {
+                if (ptr != IntPtr.Zero) gpu.FreeDevice(ptr);
+                ptr = gpu.AllocateDevice(need);
+                cap = need;
+            }
+            return ptr;
+        }
+
+        IntPtr AllocCopy(float[] arr)
+        {
+            nuint bytes = (nuint)((long)arr.Length * sizeof(float));
+            IntPtr p = gpu.AllocateDevice(bytes);
+            fixed (float* hp = arr) gpu.CopyToDevice(p, (IntPtr)hp, bytes);
+            return p;
+        }
+
+        void NormSilu(IntPtr dX, int ch, int tt, int hh, int ww, float eps)
+        {
+            int n = tt * hh * ww, cA = ch, nA = n, sA = 1;
+            float eA = eps;
+            void** args = stackalloc void*[5] { &dX, &cA, &nA, &eA, &sA };
+            gpu.LaunchKernel(_fnNormSilu, (uint)((n + 255) / 256), 1, 1, 256, 1, 1, 0, IntPtr.Zero, (IntPtr)args, "per_channel_rmsnorm_silu_f32");
+        }
+
+        IntPtr Conv3d(IntPtr dIn, int inC, int tt, int hh, int ww, Conv3dLayer conv)
+        {
+            int outC = conv.OutC, hw = hh * ww, kCols = inC * 27, totalN = tt * hw;
+            int chunkT = Math.Clamp((int)(maxIm2ColFloats / Math.Max(1L, (long)hw * kCols)), 1, Math.Max(1, tt));
+            int maxN = chunkT * hw;
+            bool useQ8 = conv.WQ8 != null;
+
+            IntPtr dOut = gpu.AllocateDevice((nuint)((long)outC * totalN * sizeof(float)));
+            IntPtr colPtr = EnsureBuf(ref dCol, ref colCap, (nuint)((long)maxN * kCols * sizeof(float)));
+            IntPtr yntPtr = EnsureBuf(ref dYNT, ref yntCap, (nuint)((long)maxN * outC * sizeof(float)));
+
+            nuint bBytes = (nuint)((long)outC * sizeof(float));
+            IntPtr bPtr = EnsureBuf(ref dB, ref bCap, bBytes);
+            fixed (float* pb = conv.B) gpu.CopyToDevice(bPtr, (IntPtr)pb, bBytes);
+
+            IntPtr wPtr;
+            if (useQ8)
+            {
+                nuint wBytes = (nuint)conv.WQ8!.Length;
+                wPtr = EnsureBuf(ref dW, ref wCap, wBytes);
+                fixed (byte* pw = conv.WQ8) gpu.CopyToDevice(wPtr, (IntPtr)pw, wBytes);
+            }
+            else
+            {
+                nuint wBytes = (nuint)((long)outC * kCols * sizeof(float));
+                wPtr = EnsureBuf(ref dW, ref wCap, wBytes);
+                fixed (float* pw = conv.W!) gpu.CopyToDevice(wPtr, (IntPtr)pw, wBytes);
+            }
+
+            int causArg = _causal ? 1 : 0, refArg = 1;
+            void** imArgs = stackalloc void*[10];
+            void** scArgs = stackalloc void*[6];
+            for (int t0 = 0; t0 < tt; t0 += chunkT)
+            {
+                int tc = Math.Min(chunkT, tt - t0);
+                int n = tc * hw;
+                int icA = inC, tA = tt, hA = hh, wA = ww, t0A = t0, tcA = tc;
+                imArgs[0] = &dIn; imArgs[1] = &colPtr; imArgs[2] = &icA; imArgs[3] = &tA; imArgs[4] = &hA;
+                imArgs[5] = &wA; imArgs[6] = &t0A; imArgs[7] = &tcA; imArgs[8] = &causArg; imArgs[9] = &refArg;
+                gpu.LaunchKernel(_fnIm2Col, (uint)(((long)n * kCols + 255) / 256), 1, 1, 256, 1, 1, 0, IntPtr.Zero, (IntPtr)imArgs, "conv3d_im2col_f32");
+
+                gpu.LaunchMatMulBatch(useQ8 ? GgufType.Q8_0 : GgufType.F32, wPtr, bPtr, colPtr, yntPtr, kCols, outC, n, allowMmaQ8: useQ8, allowWmma: false);
+
+                int ocA = outC, tnA = totalN, offA = t0 * hw, nA = n;
+                scArgs[0] = &yntPtr; scArgs[1] = &dOut; scArgs[2] = &ocA; scArgs[3] = &tnA; scArgs[4] = &offA; scArgs[5] = &nA;
+                gpu.LaunchKernel(_fnScatter, (uint)(((long)n * outC + 255) / 256), 1, 1, 256, 1, 1, 0, IntPtr.Zero, (IntPtr)scArgs, "conv3d_scatter_ch_first_f32");
+            }
+            return dOut;
+        }
+
+        IntPtr ApplyRes(IntPtr dX, int ch, int tt, int hh, int ww, ResBlock3d rb)
+        {
+            nuint bytes = (nuint)((long)ch * tt * hh * ww * sizeof(float));
+            IntPtr dTmp = gpu.AllocateDevice(bytes);
+            try
+            {
+                gpu.CopyDeviceToDevice(dTmp, dX, bytes, "DtoD(resClone)");
+                NormSilu(dTmp, ch, tt, hh, ww, 1e-8f);
+                IntPtr dY = Conv3d(dTmp, ch, tt, hh, ww, rb.Conv1);
+                gpu.FreeDevice(dTmp); dTmp = IntPtr.Zero;
+                try
+                {
+                    NormSilu(dY, rb.Conv1.OutC, tt, hh, ww, 1e-8f);
+                    IntPtr dZ = Conv3d(dY, rb.Conv1.OutC, tt, hh, ww, rb.Conv2);
+                    gpu.FreeDevice(dY); dY = IntPtr.Zero;
+                    int cnt = checked(ch * tt * hh * ww);
+                    void** addArgs = stackalloc void*[3] { &dZ, &dX, &cnt };
+                    gpu.LaunchKernel(_fnVecAdd, (uint)((cnt + 255) / 256), 1, 1, 256, 1, 1, 0, IntPtr.Zero, (IntPtr)addArgs, "vec_add_kernel");
+                    return dZ;
+                }
+                finally { if (dY != IntPtr.Zero) gpu.FreeDevice(dY); }
+            }
+            finally { if (dTmp != IntPtr.Zero) gpu.FreeDevice(dTmp); }
+        }
+
+        IntPtr dFeat = AllocCopy(initFeat);
+        try
+        {
+            IntPtr dNext = Conv3d(dFeat, c, t, h, w, _convIn);
+            gpu.FreeDevice(dFeat); dFeat = dNext; c = _convIn.OutC;
+
+            foreach (var rb in _midBlocks)
+            {
+                dNext = ApplyRes(dFeat, c, t, h, w, rb);
+                gpu.FreeDevice(dFeat); dFeat = dNext;
+            }
+
+            foreach (var ub in _upBlocks)
+            {
+                int outC = ub.UpsamplerConv.OutC / 8;
+                int outT = 2 * t - 1, outH = h * 2, outW = w * 2;
+                IntPtr dCy = Conv3d(dFeat, c, t, h, w, ub.UpsamplerConv);
+                IntPtr dUp = gpu.AllocateDevice((nuint)((long)outC * outT * outH * outW * sizeof(float)));
+                try
+                {
+                    LaunchUpsample3d(gpu, _fnUp3d, dCy, dFeat, dUp, outC, c, t, h, w);
+                }
+                finally { gpu.FreeDevice(dCy); }
+                gpu.FreeDevice(dFeat); dFeat = dUp; c = outC; t = outT; h = outH; w = outW;
+
+                foreach (var rb in ub.Resnets)
+                {
+                    dNext = ApplyRes(dFeat, c, t, h, w, rb);
+                    gpu.FreeDevice(dFeat); dFeat = dNext;
+                }
+            }
+
+            NormSilu(dFeat, c, t, h, w, 1e-8f);
+            dNext = Conv3d(dFeat, c, t, h, w, _convOut);
+            gpu.FreeDevice(dFeat); dFeat = dNext;
+
+            int p = _patchSize, pt = _patchSizeT;
+            int outFrames = t * pt, outHpx = h * p, outWpx = w * p;
+            int frameBytes = checked(outHpx * outWpx * 3);
+            var rgbAll = new byte[checked(outFrames * frameBytes)];
+            IntPtr dRgb = gpu.AllocateDevice((nuint)rgbAll.Length);
+            try
+            {
+                int tA = t, hA = h, wA = w, pA = p, ptA = pt;
+                long totalPx = (long)outFrames * outHpx * outWpx;
+                void** pArgs = stackalloc void*[7] { &dFeat, &dRgb, &tA, &hA, &wA, &pA, &ptA };
+                gpu.LaunchKernel(_fnUnpatch, (uint)((totalPx + 255) / 256), 1, 1, 256, 1, 1, 0, IntPtr.Zero, (IntPtr)pArgs, "vae_unpatchify_rgb24_f32");
+                gpu.Synchronize();
+                fixed (byte* pr = rgbAll) gpu.CopyToHost((IntPtr)pr, dRgb, (nuint)rgbAll.Length);
+            }
+            finally { gpu.FreeDevice(dRgb); }
+
+            var frames = new List<byte[]>(outFrames);
+            for (int f = 0; f < outFrames; f++)
+            {
+                var frame = new byte[frameBytes];
+                Buffer.BlockCopy(rgbAll, f * frameBytes, frame, 0, frameBytes);
+                frames.Add(frame);
+            }
+            return frames;
+        }
+        finally
+        {
+            if (dFeat != IntPtr.Zero) gpu.FreeDevice(dFeat);
+            if (dCol != IntPtr.Zero) gpu.FreeDevice(dCol);
+            if (dYNT != IntPtr.Zero) gpu.FreeDevice(dYNT);
+            if (dW != IntPtr.Zero) gpu.FreeDevice(dW);
+            if (dB != IntPtr.Zero) gpu.FreeDevice(dB);
+        }
+    }
+
+    private static void LaunchUpsample3d(MediaGpuRuntime gpu, IntPtr fn, IntPtr dCy, IntPtr dX, IntPtr dOut, int outC, int inC, int t, int h, int w)
+    {
+        long total = (long)outC * (2 * t - 1) * (2 * h) * (2 * w);
+        void** uArgs = stackalloc void*[8] { &dCy, &dX, &dOut, &outC, &inC, &t, &h, &w };
+        gpu.LaunchKernel(fn, (uint)((total + 255) / 256), 1, 1, 256, 1, 1, 0, IntPtr.Zero, (IntPtr)uArgs, "vae_upsample3d_residual_f32");
+    }
+
+    private List<byte[]> DecodeMetalResident(float[] initFeat, int c, int t, int h, int w)
+    {
+        MetalContext ctx = _metalCtx!;
+        MetalInferenceKernels inf = _metalInf!;
+        Ltx2MetalKernels ltx = _metalLtx!;
+        const long maxIm2ColFloats = 32L * 1024 * 1024;
+
+        MetalBufferSlice AllocCopy(float[] arr)
+        {
+            var s = ctx.AllocateSlice((nuint)((long)arr.Length * sizeof(float)));
+            arr.AsSpan().CopyTo(new Span<float>((void*)s.ContentsPtr, arr.Length));
+            return s;
+        }
+
+        MetalBufferSlice Conv3d(MetalBufferSlice sIn, int inC, int tt, int hh, int ww, Conv3dLayer conv)
+        {
+            int outC = conv.OutC, hw = hh * ww, kCols = inC * 27, totalN = tt * hw;
+            int chunkT = Math.Clamp((int)(maxIm2ColFloats / Math.Max(1L, (long)hw * kCols)), 1, Math.Max(1, tt));
+            int maxN = chunkT * hw;
+            bool useQ8 = conv.WQ8 != null;
+
+            var sOut = ctx.AllocateSlice((nuint)((long)outC * totalN * sizeof(float)));
+            var sCol = ctx.AllocateSlice((nuint)((long)maxN * kCols * sizeof(float)));
+            var sYNT = ctx.AllocateSlice((nuint)((long)maxN * outC * sizeof(float)));
+            var sB = AllocCopy(conv.B);
+            MetalBufferSlice sW;
+            if (useQ8)
+            {
+                sW = ctx.AllocateSlice((nuint)conv.WQ8!.Length);
+                conv.WQ8.AsSpan().CopyTo(new Span<byte>((void*)sW.ContentsPtr, conv.WQ8.Length));
+            }
+            else
+            {
+                sW = AllocCopy(conv.W!);
+            }
+
+            try
+            {
+                ctx.BeginBatch();
+                try
+                {
+                    for (int t0 = 0; t0 < tt; t0 += chunkT)
+                    {
+                        int tc = Math.Min(chunkT, tt - t0), n = tc * hw;
+                        ltx.Conv3dIm2Col(sIn, sCol, inC, tt, hh, ww, t0, tc, _causal, reflectPad: true);
+                        inf.LinearGemm(useQ8 ? GgufType.Q8_0 : GgufType.F32, sW, sCol, sB, sYNT, (uint)n, (uint)outC, (uint)kCols, hasBias: true, useFp16TensorCore: true);
+                        ltx.Conv3dScatter(sYNT, sOut, outC, totalN, t0 * hw, n);
+                    }
+                    ctx.EndBatchAndWait();
+                }
+                catch { ctx.CancelBatch(); throw; }
+                return sOut;
+            }
+            finally
+            {
+                ctx.FreeDevice(sCol.ContentsPtr);
+                ctx.FreeDevice(sYNT.ContentsPtr);
+                ctx.FreeDevice(sB.ContentsPtr);
+                ctx.FreeDevice(sW.ContentsPtr);
+            }
+        }
+
+        MetalBufferSlice ApplyRes(MetalBufferSlice sX, int ch, int tt, int hh, int ww, ResBlock3d rb)
+        {
+            int cnt = checked(ch * tt * hh * ww);
+            var sTmp = ctx.AllocateSlice((nuint)((long)cnt * sizeof(float)));
+            new Span<float>((void*)sX.ContentsPtr, cnt).CopyTo(new Span<float>((void*)sTmp.ContentsPtr, cnt));
+            ltx.PerChannelRmsNormSilu(sTmp, ch, tt * hh * ww, 1e-8f, applySilu: true);
+            var sY = Conv3d(sTmp, ch, tt, hh, ww, rb.Conv1);
+            ctx.FreeDevice(sTmp.ContentsPtr);
+            ltx.PerChannelRmsNormSilu(sY, rb.Conv1.OutC, tt * hh * ww, 1e-8f, applySilu: true);
+            var sZ = Conv3d(sY, rb.Conv1.OutC, tt, hh, ww, rb.Conv2);
+            ctx.FreeDevice(sY.ContentsPtr);
+            ltx.VecAdd(sZ, sX, cnt);
+            return sZ;
+        }
+
+        var sFeat = AllocCopy(initFeat);
+        try
+        {
+            var sNext = Conv3d(sFeat, c, t, h, w, _convIn);
+            ctx.FreeDevice(sFeat.ContentsPtr); sFeat = sNext; c = _convIn.OutC;
+
+            foreach (var rb in _midBlocks)
+            {
+                sNext = ApplyRes(sFeat, c, t, h, w, rb);
+                ctx.FreeDevice(sFeat.ContentsPtr); sFeat = sNext;
+            }
+
+            foreach (var ub in _upBlocks)
+            {
+                int outC = ub.UpsamplerConv.OutC / 8, outT = 2 * t - 1, outH = h * 2, outW = w * 2;
+                var sCy = Conv3d(sFeat, c, t, h, w, ub.UpsamplerConv);
+                var sUp = ctx.AllocateSlice((nuint)((long)outC * outT * outH * outW * sizeof(float)));
+                ltx.Upsample3dResidual(sCy, sFeat, sUp, outC, c, t, h, w);
+                ctx.FreeDevice(sCy.ContentsPtr);
+                ctx.FreeDevice(sFeat.ContentsPtr); sFeat = sUp; c = outC; t = outT; h = outH; w = outW;
+
+                foreach (var rb in ub.Resnets)
+                {
+                    sNext = ApplyRes(sFeat, c, t, h, w, rb);
+                    ctx.FreeDevice(sFeat.ContentsPtr); sFeat = sNext;
+                }
+            }
+
+            ltx.PerChannelRmsNormSilu(sFeat, c, t * h * w, 1e-8f, applySilu: true);
+            sNext = Conv3d(sFeat, c, t, h, w, _convOut);
+            ctx.FreeDevice(sFeat.ContentsPtr); sFeat = sNext;
+
+            int p = _patchSize, pt = _patchSizeT;
+            int outFrames = t * pt, outHpx = h * p, outWpx = w * p, frameBytes = checked(outHpx * outWpx * 3);
+            var sRgb = ctx.AllocateSlice((nuint)((long)outFrames * frameBytes));
+            try
+            {
+                ltx.UnpatchifyRgb24(sFeat, sRgb, t, h, w, p, pt);
+                var rgbSpan = new ReadOnlySpan<byte>((void*)sRgb.ContentsPtr, outFrames * frameBytes);
+                var frames = new List<byte[]>(outFrames);
+                for (int f = 0; f < outFrames; f++)
+                    frames.Add(rgbSpan.Slice(f * frameBytes, frameBytes).ToArray());
+                return frames;
+            }
+            finally { ctx.FreeDevice(sRgb.ContentsPtr); }
+        }
+        finally { ctx.FreeDevice(sFeat.ContentsPtr); }
+    }
+
     public void Dispose()
     {
         if (_disposed) return;
         _disposed = true;
-        _gpu?.Dispose();
-        _gpu = null;
+        _gpu?.Dispose(); _gpu = null;
+        _metalLtx?.Dispose(); _metalLtx = null;
+        _metalInf?.Dispose(); _metalInf = null;
+        _metalCtx?.Dispose(); _metalCtx = null;
     }
 }

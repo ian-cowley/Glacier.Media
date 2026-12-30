@@ -255,6 +255,75 @@ public sealed class Ltx2EngineTests
         }
     }
 
+    [CudaFact(requireModel: false)]
+    public void Ltx2DiT_MultiLayerLargeDimsAndPreQuantText_CpuVsGpuParity()
+    {
+        // Exercises v1.10.0 fast paths missed by tiny 2-layer test:
+        // - numLayers = 6 -> BlockGraphs[0..1] re-launched on blocks 2..5
+        // - vDim = 1024 -> LaunchAdaLn uses 256 threads
+        // - numVTxt = 32, numATxt = 32 -> vTxtPreQ = true, aTxtPreQ = true
+        // - AsyncBlockStreamer triple-overlap slot reuse across 6 layers & 2 consecutive steps
+        var cfg = Ltx2ModelConfig.CreateTinyForTest(
+            numLayers: 6, videoHeads: 8, videoHeadDim: 128, audioHeads: 8, audioHeadDim: 64, captionDim: 512, latentChannels: 16).Transformer;
+        var vLat1 = MakeRamp(2 * 4 * 4 * cfg.InChannels, 0.1f); // 32 video tokens
+        var aLat1 = MakeRamp(32 * cfg.AudioInChannels, -0.15f);
+        var vCtx1 = MakeRamp(32 * cfg.CaptionChannels, 0.05f);
+        var aCtx1 = MakeRamp(32 * cfg.CaptionChannels, 0.08f);
+
+        var vLat2 = MakeRamp(2 * 4 * 4 * cfg.InChannels, -0.07f);
+        var aLat2 = MakeRamp(32 * cfg.AudioInChannels, 0.12f);
+        var vCtx2 = MakeRamp(32 * cfg.CaptionChannels, -0.06f);
+        var aCtx2 = MakeRamp(32 * cfg.CaptionChannels, 0.04f);
+
+        string? prevNoGraph = Environment.GetEnvironmentVariable("GLACIER_LTX2_NO_CUDA_GRAPH");
+        try
+        {
+            foreach (bool disableGraph in new[] { false, true })
+            {
+                Environment.SetEnvironmentVariable("GLACIER_LTX2_NO_CUDA_GRAPH", disableGraph ? "1" : null);
+                foreach (var precision in new[] { Ltx2WeightPrecision.Q8_0, Ltx2WeightPrecision.Q4_K })
+                {
+                    using var cpuDit = Ltx2DiT.CreateSyntheticForTest(cfg, seed: 73, precision, MediaDevicePreference.Cpu);
+                    using var gpuDit = Ltx2DiT.CreateSyntheticForTest(cfg, seed: 73, precision, MediaDevicePreference.Cuda);
+
+                    Assert.True(gpuDit.IsGpuAccelerated);
+                    Assert.Equal(!disableGraph, gpuDit.IsCudaGraphEnabled);
+
+                    var cpuV = new float[vLat1.Length]; var cpuA = new float[aLat1.Length];
+                    var gpuV = new float[vLat1.Length]; var gpuA = new float[aLat1.Length];
+
+                    // Step 1 (captures graphs for slot 0/1 when enabled, re-launches on blocks 2..5)
+                    cpuDit.PredictVelocity(vLat1, 2, 4, 4, aLat1, 32, 0.725f, vCtx1, 32, aCtx1, 32, cpuV, cpuA);
+                    gpuDit.PredictVelocity(vLat1, 2, 4, 4, aLat1, 32, 0.725f, vCtx1, 32, aCtx1, 32, gpuV, gpuA);
+
+                    double cosV1 = Cosine(cpuV, gpuV);
+                    double cosA1 = Cosine(cpuA, gpuA);
+                    float maxV1 = MaxAbsDiff(cpuV, gpuV);
+                    float maxA1 = MaxAbsDiff(cpuA, gpuA);
+
+                    // Step 2 (re-uses captured graphs on all 6 blocks with new activations & text context)
+                    cpuDit.PredictVelocity(vLat2, 2, 4, 4, aLat2, 32, 0.3125f, vCtx2, 32, aCtx2, 32, cpuV, cpuA);
+                    gpuDit.PredictVelocity(vLat2, 2, 4, 4, aLat2, 32, 0.3125f, vCtx2, 32, aCtx2, 32, gpuV, gpuA);
+
+                    double cosV2 = Cosine(cpuV, gpuV);
+                    double cosA2 = Cosine(cpuA, gpuA);
+                    float maxV2 = MaxAbsDiff(cpuV, gpuV);
+                    float maxA2 = MaxAbsDiff(cpuA, gpuA);
+
+                    _output.WriteLine($"[MultiLayer {precision} graph={!disableGraph}] step1 cosV={cosV1:F6} cosA={cosA1:F6} maxV={maxV1:E3} maxA={maxA1:E3} | step2 cosV={cosV2:F6} cosA={cosA2:F6} maxV={maxV2:E3} maxA={maxA2:E3}");
+                    Assert.True(cosV1 > 0.995, $"Step1 V parity failed ({precision}, graph={!disableGraph}): cos={cosV1}");
+                    Assert.True(cosA1 > 0.995, $"Step1 A parity failed ({precision}, graph={!disableGraph}): cos={cosA1}");
+                    Assert.True(cosV2 > 0.995, $"Step2 V parity failed ({precision}, graph={!disableGraph}): cos={cosV2}");
+                    Assert.True(cosA2 > 0.995, $"Step2 A parity failed ({precision}, graph={!disableGraph}): cos={cosA2}");
+                }
+            }
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("GLACIER_LTX2_NO_CUDA_GRAPH", prevNoGraph);
+        }
+    }
+
     [Fact]
     public void SlabCacheFile_RoundTripMmapMatchesInMemoryDiT()
     {
@@ -745,10 +814,32 @@ public sealed class Ltx2EngineTests
         {
             using var cudaEnc = Ltx2RealVideoVaeEncoder.CreateSyntheticForTest(latentChannels: 16, devicePreference: MediaDevicePreference.Cuda, seed: 101);
             Assert.True(cudaEnc.IsGpuIm2ColActive);
+            Assert.True(cudaEnc.IsFullGpuResidentActive);
             var (gpuLat, _, _, _) = cudaEnc.EncodeImage(img, w, h);
             double cos = Cosine(cpuLat, gpuLat);
-            _output.WriteLine($"[VAE Enc] CUDA vs CPU cos={cos:F6}");
+            _output.WriteLine($"[VAE Enc] CUDA resident vs CPU cos={cos:F6}");
             Assert.True(cos > 0.999, $"Expected CUDA VAE encoder cosine > 0.999, got {cos}");
+        }
+
+        if (MediaGpuRuntime.IsHipAvailable)
+        {
+            using var hipEnc = Ltx2RealVideoVaeEncoder.CreateSyntheticForTest(latentChannels: 16, devicePreference: MediaDevicePreference.Hip, seed: 101);
+            Assert.True(hipEnc.IsGpuIm2ColActive);
+            Assert.True(hipEnc.IsFullGpuResidentActive);
+            var (hipLat, _, _, _) = hipEnc.EncodeImage(img, w, h);
+            double cos = Cosine(cpuLat, hipLat);
+            _output.WriteLine($"[VAE Enc] HIP resident vs CPU cos={cos:F6}");
+            Assert.True(cos > 0.999, $"Expected HIP VAE encoder cosine > 0.999, got {cos}");
+        }
+
+        if (OperatingSystem.IsMacOS())
+        {
+            using var mtlEnc = Ltx2RealVideoVaeEncoder.CreateSyntheticForTest(latentChannels: 16, devicePreference: MediaDevicePreference.Metal, seed: 101);
+            Assert.True(mtlEnc.IsMetalAccelerated);
+            var (mtlLat, _, _, _) = mtlEnc.EncodeImage(img, w, h);
+            double cos = Cosine(cpuLat, mtlLat);
+            _output.WriteLine($"[VAE Enc] Metal resident vs CPU cos={cos:F6}");
+            Assert.True(cos > 0.995, $"Expected Metal VAE encoder cosine > 0.995, got {cos}");
         }
 
         // Verify I2V + FLF2V conditioning alters output cleanly vs unconditioned T2V

@@ -25,6 +25,7 @@ public sealed unsafe class AsyncBlockStreamer : IDisposable
     private readonly IntPtr[] _transferDoneEvents = new IntPtr[SlotCount];
     private readonly IntPtr[] _computeDoneEvents = new IntPtr[SlotCount];
     private readonly bool[] _slotHasPendingCompute = new bool[SlotCount];
+    private readonly bool[] _slotHasPendingTransfer = new bool[SlotCount];
 
     private IntPtr _transferStream;
     private IntPtr _computeStream;
@@ -37,6 +38,7 @@ public sealed unsafe class AsyncBlockStreamer : IDisposable
     public IntPtr ComputeStream => _computeStream;
     public IntPtr TransferStream => _transferStream;
     public long BlocksStreamed => _blocksStreamed;
+    public IntPtr GetDeviceSlotPointer(int slot) => _deviceSlots[slot & 1];
 
     public AsyncBlockStreamer(MediaGpuRuntime runtime, nuint slotCapacityBytes, bool usePinnedStaging = false)
     {
@@ -99,6 +101,8 @@ public sealed unsafe class AsyncBlockStreamer : IDisposable
         _driver.MakeCurrent();
         _slotHasPendingCompute[0] = false;
         _slotHasPendingCompute[1] = false;
+        _slotHasPendingTransfer[0] = false;
+        _slotHasPendingTransfer[1] = false;
 
         // Prefetch block 0 into slot 0
         EnqueueBlockUpload(slot: 0, blockIndex: 0, getBlockSource);
@@ -185,9 +189,11 @@ public sealed unsafe class AsyncBlockStreamer : IDisposable
             IntPtr src = hostPtr;
             if (_pinnedHostSlots[slot] != IntPtr.Zero)
             {
-                // Synchronize transfer stream if reusing pinned staging buffer from an earlier pass
-                if (_slotHasPendingCompute[slot])
-                    _driver.Check(_driver.EventSynchronize(_computeDoneEvents[slot]), "EventSynchronize(pinnedStaging)");
+                // Triple-overlap: only wait for DMA to finish reading this pinned host slot
+                // (never stall CPU on GPU compute completion of the device slot; GPU-side
+                // StreamWaitEvent(_transferStream, _computeDoneEvents[nextSlot]) protects VRAM).
+                if (_slotHasPendingTransfer[slot])
+                    _driver.Check(_driver.EventSynchronize(_transferDoneEvents[slot]), "EventSynchronize(pinnedStagingXfer)");
 
                 Buffer.MemoryCopy((void*)hostPtr, (void*)_pinnedHostSlots[slot], _slotCapacityBytes, byteSize);
                 src = _pinnedHostSlots[slot];
@@ -201,6 +207,7 @@ public sealed unsafe class AsyncBlockStreamer : IDisposable
         _driver.Check(
             _driver.EventRecord(_transferDoneEvents[slot], _transferStream),
             "EventRecord(transferDone)");
+        _slotHasPendingTransfer[slot] = true;
     }
 
     public void Dispose()
