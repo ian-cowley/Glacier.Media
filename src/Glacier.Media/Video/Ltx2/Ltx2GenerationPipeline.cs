@@ -3,6 +3,7 @@ namespace Glacier.Media.Video.Ltx2;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Threading;
 
 /// <summary>
@@ -143,6 +144,44 @@ public sealed class Ltx2GenerationPipeline : IDisposable
         AudioVocoder = audioVocoder ?? new Ltx2AudioVaeVocoder(config.Vocoder);
         PromptCache = new Ltx2PromptEmbedCache(promptCacheSize);
         _ownsDiT = ownsDiT;
+    }
+
+    /// <summary>
+    /// Opens a Hugging Face <c>Lightricks/LTX-2</c> snapshot directory using zero-copy sharded safetensors mmap,
+    /// optionally fuses a distilled LoRA checkpoint in float32 prior to Q4_0/Q8_0/BF16 quantization,
+    /// and initializes the dual-stream <see cref="Ltx2DiT"/> across CUDA/HIP or CPU SIMD.
+    /// </summary>
+    public static Ltx2GenerationPipeline LoadFromDirectory(
+        string modelDir,
+        Ltx2WeightPrecision precision = Ltx2WeightPrecision.Q4_0,
+        string? distilledLoraPath = null,
+        MediaDevicePreference devicePreference = MediaDevicePreference.Auto,
+        int promptCacheSize = 16)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(modelDir);
+        if (!Directory.Exists(modelDir))
+            throw new DirectoryNotFoundException($"LTX-2 model directory not found: '{modelDir}'.");
+
+        var cfg = Ltx2ModelConfig.LoadFromDirectory(modelDir);
+        string txDir = Path.Combine(modelDir, "transformer");
+        if (!Directory.Exists(txDir))
+            throw new DirectoryNotFoundException($"LTX-2 transformer shard directory not found: '{txDir}'.");
+
+        string? resolvedLora = distilledLoraPath;
+        if (string.IsNullOrWhiteSpace(resolvedLora))
+        {
+            string autoLora = Path.Combine(modelDir, "ltx-2-19b-distilled-lora-384.safetensors");
+            if (File.Exists(autoLora))
+                resolvedLora = autoLora;
+        }
+
+        using var store = ShardedSafetensorsStore.Open(txDir);
+        using var loraStore = !string.IsNullOrWhiteSpace(resolvedLora) && File.Exists(resolvedLora)
+            ? ShardedSafetensorsStore.Open(resolvedLora)
+            : null;
+
+        var dit = Ltx2DiT.LoadFromStore(cfg.Transformer, store, precision, loraStore, devicePreference);
+        return new Ltx2GenerationPipeline(cfg, dit, promptCacheSize: promptCacheSize, ownsDiT: true);
     }
 
     /// <summary>
