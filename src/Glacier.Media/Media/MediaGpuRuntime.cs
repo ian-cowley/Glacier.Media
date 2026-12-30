@@ -408,6 +408,113 @@ public sealed unsafe class MediaGpuRuntime : IDisposable
     }
 
     /// <summary>
+    /// Pre-allocates per-stream <c>mma_q8</c> scratch capacity before CUDA Graph capture so graph
+    /// recording never triggers lazy buffer reallocation or host synchronization.
+    /// </summary>
+    public void EnsureMmaQ8ScratchCapacity(IntPtr stream, int maxCols, int maxBatch)
+    {
+        ThrowIfDisposed();
+        if (maxCols <= 0 || maxBatch <= 0 || !_backend.IsMmaQ8Available) return;
+        nuint qBytes = (nuint)((long)maxBatch * maxCols);
+        nuint dsBytes = (nuint)((long)maxBatch * ((maxCols + 31) >> 5) * 8L);
+        EnsureMmaQ8Scratch(stream, qBytes, dsBytes);
+    }
+
+    /// <summary>
+    /// Quantizes activation matrix <c>X[batchSize, nCols]</c> into <c>Q8_1</c> blocks on <paramref name="stream"/>
+    /// so multiple projections sharing the same input reuse one quantization pass.
+    /// </summary>
+    public bool TryQuantizeInputQ8_1(
+        IntPtr dX,
+        IntPtr dQ8Q,
+        IntPtr dQ8DS,
+        int nCols,
+        int batchSize,
+        IntPtr stream = default)
+    {
+        ThrowIfDisposed();
+        if (batchSize < 16 || !_backend.IsMmaQ8Available || (nCols & 31) != 0 || dQ8Q == IntPtr.Zero || dQ8DS == IntPtr.Zero)
+            return false;
+
+        int localK = nCols;
+        int localB = batchSize;
+        void** qArgs = stackalloc void*[5];
+        qArgs[0] = &dX;
+        qArgs[1] = &dQ8Q;
+        qArgs[2] = &dQ8DS;
+        qArgs[3] = &localK;
+        qArgs[4] = &localB;
+
+        LaunchKernel(
+            _backend.FnQuantQ8_1Batch,
+            (uint)(((nCols >> 5) + 31) / 32), (uint)batchSize, 1,
+            256, 1, 1,
+            0, stream, (IntPtr)qArgs, "quantize_q8_1_batch");
+        return true;
+    }
+
+    /// <summary>
+    /// Dispatches <c>gemm_*_mma_q8</c> directly from pre-quantized <c>Q8_1</c> activations,
+    /// falling back to standard <see cref="LaunchMatMulBatch"/> if unsupported.
+    /// </summary>
+    public void LaunchMatMulBatchPreQuantized(
+        GgufType weightType,
+        IntPtr dW,
+        IntPtr dB,
+        IntPtr dQ8Q,
+        IntPtr dQ8DS,
+        IntPtr dXFallback,
+        IntPtr dY,
+        int nCols,
+        int nRows,
+        int batchSize,
+        IntPtr dResidual = default,
+        IntPtr stream = default)
+    {
+        ThrowIfDisposed();
+        if (batchSize <= 0 || nRows <= 0 || nCols <= 0)
+            return;
+
+        if (batchSize >= 16 && _backend.IsMmaQ8Available && dQ8Q != IntPtr.Zero && dQ8DS != IntPtr.Zero)
+        {
+            IntPtr fnMmaQ8 = weightType switch
+            {
+                GgufType.Q4_K when (nCols & 255) == 0 => _backend.FnGemmQ4KMmaQ8,
+                GgufType.Q5_K when (nCols & 255) == 0 => _backend.FnGemmQ5KMmaQ8,
+                GgufType.Q6_K when (nCols & 255) == 0 => _backend.FnGemmQ6KMmaQ8,
+                GgufType.Q8_0 when (nCols & 31) == 0 => _backend.FnGemmQ8_0MmaQ8,
+                _ => IntPtr.Zero
+            };
+
+            if (fnMmaQ8 != IntPtr.Zero)
+            {
+                int localK = nCols;
+                int localM = nRows;
+                int localB = batchSize;
+                void** mArgs = stackalloc void*[9];
+                mArgs[0] = &dY;
+                mArgs[1] = &dQ8Q;
+                mArgs[2] = &dQ8DS;
+                mArgs[3] = &dW;
+                mArgs[4] = &localK;
+                mArgs[5] = &localM;
+                mArgs[6] = &localB;
+                mArgs[7] = &dB;
+                mArgs[8] = &dResidual;
+
+                LaunchKernel(
+                    fnMmaQ8,
+                    (uint)((nRows + 127) / 128), (uint)((batchSize + 63) / 64), 1,
+                    256, 1, 1,
+                    0, stream, (IntPtr)mArgs, $"gemm_{weightType}_mma_q8_preq");
+                return;
+            }
+        }
+
+        LaunchMatMulBatch(weightType, dW, dB, dXFallback, dY, nCols, nRows, batchSize, dResidual, stream);
+    }
+
+    /// <summary>
     /// Dispatches batched matrix multiplication <c>Y[batchSize, nRows] = X[batchSize, nCols] * W[nRows, nCols]^T (+ bias)</c>
     /// on CUDA or HIP, automatically selecting hardware Matrix-Core INT8 (<c>gemm_*_mma_q8</c>),
     /// FP16 WMMA (<c>gemm_*_mma</c>), or warp-batched fallback (<c>gemm_*_batch</c>) per <paramref name="weightType"/>.

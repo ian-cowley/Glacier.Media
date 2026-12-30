@@ -745,10 +745,32 @@ public sealed class Ltx2EngineTests
         {
             using var cudaEnc = Ltx2RealVideoVaeEncoder.CreateSyntheticForTest(latentChannels: 16, devicePreference: MediaDevicePreference.Cuda, seed: 101);
             Assert.True(cudaEnc.IsGpuIm2ColActive);
+            Assert.True(cudaEnc.IsFullGpuResidentActive);
             var (gpuLat, _, _, _) = cudaEnc.EncodeImage(img, w, h);
             double cos = Cosine(cpuLat, gpuLat);
-            _output.WriteLine($"[VAE Enc] CUDA vs CPU cos={cos:F6}");
+            _output.WriteLine($"[VAE Enc] CUDA resident vs CPU cos={cos:F6}");
             Assert.True(cos > 0.999, $"Expected CUDA VAE encoder cosine > 0.999, got {cos}");
+        }
+
+        if (MediaGpuRuntime.IsHipAvailable)
+        {
+            using var hipEnc = Ltx2RealVideoVaeEncoder.CreateSyntheticForTest(latentChannels: 16, devicePreference: MediaDevicePreference.Hip, seed: 101);
+            Assert.True(hipEnc.IsGpuIm2ColActive);
+            Assert.True(hipEnc.IsFullGpuResidentActive);
+            var (hipLat, _, _, _) = hipEnc.EncodeImage(img, w, h);
+            double cos = Cosine(cpuLat, hipLat);
+            _output.WriteLine($"[VAE Enc] HIP resident vs CPU cos={cos:F6}");
+            Assert.True(cos > 0.999, $"Expected HIP VAE encoder cosine > 0.999, got {cos}");
+        }
+
+        if (OperatingSystem.IsMacOS())
+        {
+            using var mtlEnc = Ltx2RealVideoVaeEncoder.CreateSyntheticForTest(latentChannels: 16, devicePreference: MediaDevicePreference.Metal, seed: 101);
+            Assert.True(mtlEnc.IsMetalAccelerated);
+            var (mtlLat, _, _, _) = mtlEnc.EncodeImage(img, w, h);
+            double cos = Cosine(cpuLat, mtlLat);
+            _output.WriteLine($"[VAE Enc] Metal resident vs CPU cos={cos:F6}");
+            Assert.True(cos > 0.995, $"Expected Metal VAE encoder cosine > 0.995, got {cos}");
         }
 
         // Verify I2V + FLF2V conditioning alters output cleanly vs unconditioned T2V
