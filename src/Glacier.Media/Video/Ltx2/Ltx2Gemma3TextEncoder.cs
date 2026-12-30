@@ -1,0 +1,537 @@
+namespace Glacier.Media.Video.Ltx2;
+
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using System.Text.Json;
+using System.Threading.Tasks;
+using Glacier.Inference.Format;
+using Glacier.Inference.Gguf;
+
+/// <summary>
+/// Pure .NET 10 Hugging Face <c>tokenizer.json</c> SentencePiece-style BPE tokenizer for Gemma 3 12B
+/// (normalizes spaces to <c>U+2581</c>, supports greedy BPE rank merging and <c>&lt;0xNN&gt;</c> byte fallback).
+/// </summary>
+public sealed class Gemma3JsonTokenizer
+{
+    private const string SpaceMarker = "\u2581";
+    private readonly Dictionary<string, int> _tokenToId;
+    private readonly Dictionary<(int Left, int Right), (int Rank, int Merged)> _merges;
+    private readonly int[] _byteTokens = new int[256];
+    public int BosTokenId { get; }
+    public int EosTokenId { get; }
+    public int PadTokenId { get; }
+    public int UnkTokenId { get; }
+
+    public Gemma3JsonTokenizer(string tokenizerJsonPath)
+    {
+        if (!File.Exists(tokenizerJsonPath))
+            throw new FileNotFoundException($"Gemma 3 tokenizer.json not found: '{tokenizerJsonPath}'.", tokenizerJsonPath);
+
+        using var doc = JsonDocument.Parse(File.ReadAllBytes(tokenizerJsonPath));
+        JsonElement model = doc.RootElement.GetProperty("model");
+        JsonElement vocab = model.GetProperty("vocab");
+
+        _tokenToId = new Dictionary<string, int>(262208, StringComparer.Ordinal);
+        if (vocab.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var prop in vocab.EnumerateObject())
+                _tokenToId.TryAdd(prop.Name, prop.Value.GetInt32());
+        }
+        else if (vocab.ValueKind == JsonValueKind.Array)
+        {
+            int idx = 0;
+            foreach (var entry in vocab.EnumerateArray())
+            {
+                string tok = entry.ValueKind == JsonValueKind.Array ? entry[0].GetString() ?? "" : entry.GetString() ?? "";
+                _tokenToId.TryAdd(tok, idx++);
+            }
+        }
+
+        if (doc.RootElement.TryGetProperty("added_tokens", out JsonElement added) && added.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var entry in added.EnumerateArray())
+            {
+                string? content = entry.GetProperty("content").GetString();
+                int id = entry.GetProperty("id").GetInt32();
+                if (!string.IsNullOrEmpty(content))
+                    _tokenToId[content] = id;
+            }
+        }
+
+        Array.Fill(_byteTokens, -1);
+        for (int b = 0; b < 256; b++)
+            if (_tokenToId.TryGetValue($"<0x{b:X2}>", out int id)) _byteTokens[b] = id;
+
+        BosTokenId = _tokenToId.TryGetValue("<bos>", out int bos) ? bos : 2;
+        EosTokenId = _tokenToId.TryGetValue("<eos>", out int eos) ? eos : 1;
+        PadTokenId = _tokenToId.TryGetValue("<pad>", out int pad) ? pad : 0;
+        UnkTokenId = _tokenToId.TryGetValue("<unk>", out int unk) ? unk : 3;
+
+        _merges = new Dictionary<(int, int), (int, int)>();
+        if (model.TryGetProperty("merges", out JsonElement merges) && merges.ValueKind == JsonValueKind.Array)
+        {
+            int rank = 0;
+            foreach (var m in merges.EnumerateArray())
+            {
+                string l, r;
+                if (m.ValueKind == JsonValueKind.Array)
+                {
+                    l = m[0].GetString() ?? "";
+                    r = m[1].GetString() ?? "";
+                }
+                else
+                {
+                    string ms = m.GetString() ?? "";
+                    int sp = ms.IndexOf(' ', 1);
+                    if (sp <= 0) { rank++; continue; }
+                    l = ms[..sp];
+                    r = ms[(sp + 1)..];
+                }
+                if (_tokenToId.TryGetValue(l, out int li) && _tokenToId.TryGetValue(r, out int ri) &&
+                    _tokenToId.TryGetValue(l + r, out int merged))
+                {
+                    _merges.TryAdd((li, ri), (rank, merged));
+                }
+                rank++;
+            }
+        }
+    }
+
+    public (int[] InputIds, int[] AttentionMask) EncodeLeftPadded(string prompt, int maxLength = 128)
+    {
+        string normalized = (prompt ?? string.Empty).Trim().Replace(" ", SpaceMarker, StringComparison.Ordinal);
+        var ids = new List<int> { BosTokenId };
+
+        if (normalized.Length > 0)
+        {
+            // Initial character/byte tokenization
+            foreach (Rune rune in normalized.EnumerateRunes())
+            {
+                string s = rune.ToString();
+                if (_tokenToId.TryGetValue(s, out int tid))
+                {
+                    ids.Add(tid);
+                }
+                else
+                {
+                    byte[] utf8 = Encoding.UTF8.GetBytes(s);
+                    foreach (byte b in utf8)
+                        ids.Add(_byteTokens[b] >= 0 ? _byteTokens[b] : UnkTokenId);
+                }
+            }
+
+            // Greedy BPE merges over the prompt body (skip leading BOS at index 0)
+            while (_merges.Count > 0 && ids.Count > 2)
+            {
+                int bestRank = int.MaxValue;
+                int bestPos = -1;
+                int bestMerged = -1;
+                for (int i = 1; i < ids.Count - 1; i++)
+                {
+                    if (_merges.TryGetValue((ids[i], ids[i + 1]), out var m) && m.Rank < bestRank)
+                    {
+                        bestRank = m.Rank;
+                        bestPos = i;
+                        bestMerged = m.Merged;
+                    }
+                }
+                if (bestPos < 0) break;
+                ids[bestPos] = bestMerged;
+                ids.RemoveAt(bestPos + 1);
+            }
+        }
+
+        if (ids.Count > maxLength)
+            ids.RemoveRange(maxLength, ids.Count - maxLength);
+
+        var inputIds = new int[maxLength];
+        var mask = new int[maxLength];
+        Array.Fill(inputIds, PadTokenId);
+        int padCount = maxLength - ids.Count;
+        for (int i = 0; i < ids.Count; i++)
+        {
+            inputIds[padCount + i] = ids[i];
+            mask[padCount + i] = 1;
+        }
+        return (inputIds, mask);
+    }
+}
+
+/// <summary>
+/// Pure .NET 10 Gemma 3 12B text tower encoder producing all 49 stacked hidden states
+/// (<c>embed + 48 transformer layers</c>) for <see cref="Ltx2TextConnectors"/>.
+/// Streams layer weights directly from zero-copy sharded safetensors mmap (zero Python, minimal VRAM).
+/// </summary>
+public sealed unsafe class Ltx2Gemma3TextEncoder : IDisposable
+{
+    public const int NumLayers = 48;
+    public const int HiddenSize = 3840;
+    public const int IntermediateSize = 15360;
+    public const int NumQHeads = 16;
+    public const int NumKvHeads = 8;
+    public const int HeadDim = 256;
+    public const int SlidingWindow = 1024;
+    public const int SlidingWindowPattern = 6;
+    public const double LocalTheta = 10000.0;
+    public const double GlobalTheta = 1000000.0;
+    public const double GlobalLinearScale = 8.0;
+    public const float RmsEps = 1e-6f;
+
+    private readonly ShardedSafetensorsStore _store;
+    private readonly Gemma3JsonTokenizer _tokenizer;
+    private readonly MediaGpuRuntime? _gpu;
+    private bool _disposed;
+
+    public bool IsGpuAccelerated => _gpu != null;
+
+    private Ltx2Gemma3TextEncoder(ShardedSafetensorsStore store, Gemma3JsonTokenizer tokenizer, MediaGpuRuntime? gpu)
+    {
+        _store = store;
+        _tokenizer = tokenizer;
+        _gpu = gpu;
+    }
+
+    public static Ltx2Gemma3TextEncoder LoadFromDirectory(
+        string modelDir,
+        MediaDevicePreference devicePreference = MediaDevicePreference.Auto)
+    {
+        string teDir = Path.Combine(modelDir, "text_encoder");
+        string tokPath = Path.Combine(modelDir, "tokenizer", "tokenizer.json");
+        if (!Directory.Exists(teDir))
+            throw new DirectoryNotFoundException($"LTX-2 text_encoder directory not found: '{teDir}'.");
+
+        string modelIdx = Path.Combine(teDir, "model.safetensors.index.json");
+        string diffIdx = Path.Combine(teDir, "diffusion_pytorch_model.safetensors.index.json");
+        string openTarget = File.Exists(modelIdx) ? modelIdx : (File.Exists(diffIdx) ? diffIdx : teDir);
+
+        var store = ShardedSafetensorsStore.Open(openTarget);
+        var tok = new Gemma3JsonTokenizer(tokPath);
+        MediaGpuRuntime? gpu = devicePreference == MediaDevicePreference.Cpu
+            ? null
+            : MediaGpuRuntime.TryAcquire(devicePreference);
+        return new Ltx2Gemma3TextEncoder(store, tok, gpu);
+    }
+
+    /// <summary>
+    /// Encodes a prompt into <c>(hiddenStates[seqLen, 3840, 49], attentionMask[seqLen])</c>
+    /// with zero Python dependencies.
+    /// </summary>
+    public (float[] HiddenStates, int[] AttentionMask) Encode(string prompt, int maxSequenceLength = 128)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        int seqLen = Math.Max(128, ((maxSequenceLength + 127) / 128) * 128);
+        var (inputIds, mask) = _tokenizer.EncodeLeftPadded(prompt, seqLen);
+
+        int numOutLayers = NumLayers + 1; // 49
+        int packedDim = HiddenSize * numOutLayers;
+        var stacked = new float[checked(seqLen * packedDim)];
+
+        // 1. Token embeddings * sqrt(hidden_size)
+        var x = new float[checked(seqLen * HiddenSize)];
+        float embedScale = MathF.Sqrt(HiddenSize);
+        if (!_store.TryGetTensor("language_model.model.embed_tokens.weight", out SafetensorsTensorInfo embInfo, out byte* embPtr))
+            throw new InvalidDataException("Missing Gemma 3 embed_tokens.weight.");
+
+        int rowBytes = HiddenSize * (string.Equals(embInfo.Dtype, "F32", StringComparison.Ordinal) ? 4 : 2);
+        for (int t = 0; t < seqLen; t++)
+        {
+            int id = inputIds[t];
+            byte* rowPtr = embPtr + (long)id * rowBytes;
+            Span<float> dst = x.AsSpan(t * HiddenSize, HiddenSize);
+            ShardedSafetensorsStore.DecodeToFloat32(rowPtr, embInfo.Dtype, HiddenSize, dst);
+            for (int d = 0; d < HiddenSize; d++) dst[d] *= embedScale;
+        }
+        StoreHiddenLayer(stacked, x, seqLen, layerIdx: 0, numOutLayers);
+
+        // Precompute left-padded position_ids: attention_mask.cumsum(-1) - 1, clamped >= 0
+        // (so <bos> starts at position 0 matching Hugging Face transformers Gemma 3)
+        var posIds = new int[seqLen];
+        int validRun = 0;
+        for (int t = 0; t < seqLen; t++)
+        {
+            if (mask[t] != 0) validRun++;
+            posIds[t] = Math.Max(0, validRun - 1);
+        }
+
+        // Precompute local & global RoPE cos/sin [seqLen, HeadDim/2]
+        var (locCos, locSin) = BuildRope(posIds, HeadDim, LocalTheta, linearScale: 1.0);
+        var (glbCos, glbSin) = BuildRope(posIds, HeadDim, GlobalTheta, linearScale: GlobalLinearScale);
+
+        var hNorm = new float[checked(seqLen * HiddenSize)];
+        var q = new float[checked(seqLen * NumQHeads * HeadDim)];
+        var k = new float[checked(seqLen * NumKvHeads * HeadDim)];
+        var v = new float[checked(seqLen * NumKvHeads * HeadDim)];
+        var attnOut = new float[checked(seqLen * NumQHeads * HeadDim)];
+        var projOut = new float[checked(seqLen * HiddenSize)];
+        var gate = new float[checked(seqLen * IntermediateSize)];
+        var up = new float[checked(seqLen * IntermediateSize)];
+        var mlpOut = new float[checked(seqLen * HiddenSize)];
+        float attnScale = 1f / MathF.Sqrt(HeadDim); // query_pre_attn_scalar = 256
+
+        // 2. Stream all 48 Gemma 3 layers directly from mmap
+        for (int l = 0; l < NumLayers; l++)
+        {
+            string p = $"language_model.model.layers.{l}.";
+            bool isGlobal = ((l + 1) % SlidingWindowPattern) == 0;
+            float[] rCos = isGlobal ? glbCos : locCos;
+            float[] rSin = isGlobal ? glbSin : locSin;
+
+            float[] inNorm = _store.ReadAsFloat32Array(p + "input_layernorm.weight");
+            GemmaRmsNorm(x, inNorm, hNorm, seqLen, HiddenSize);
+
+            LinearFromStore(p + "self_attn.q_proj.weight", hNorm, q, HiddenSize, NumQHeads * HeadDim, seqLen);
+            LinearFromStore(p + "self_attn.k_proj.weight", hNorm, k, HiddenSize, NumKvHeads * HeadDim, seqLen);
+            LinearFromStore(p + "self_attn.v_proj.weight", hNorm, v, HiddenSize, NumKvHeads * HeadDim, seqLen);
+
+            float[] qNorm = _store.ReadAsFloat32Array(p + "self_attn.q_norm.weight");
+            float[] kNorm = _store.ReadAsFloat32Array(p + "self_attn.k_norm.weight");
+            GemmaHeadRmsNormInPlace(q, qNorm, seqLen, NumQHeads, HeadDim);
+            GemmaHeadRmsNormInPlace(k, kNorm, seqLen, NumKvHeads, HeadDim);
+
+            ApplyRopeHalfInPlace(q, rCos, rSin, seqLen, NumQHeads, HeadDim);
+            ApplyRopeHalfInPlace(k, rCos, rSin, seqLen, NumKvHeads, HeadDim);
+
+            CausalGqaAttention(q, k, v, attnOut, mask, seqLen, attnScale, isGlobal ? seqLen : SlidingWindow);
+            LinearFromStore(p + "self_attn.o_proj.weight", attnOut, projOut, NumQHeads * HeadDim, HiddenSize, seqLen);
+
+            float[] postAttnNorm = _store.ReadAsFloat32Array(p + "post_attention_layernorm.weight");
+            GemmaRmsNormInPlace(projOut, postAttnNorm, seqLen, HiddenSize);
+            for (int i = 0; i < x.Length; i++) x[i] += projOut[i];
+
+            float[] preFfNorm = _store.ReadAsFloat32Array(p + "pre_feedforward_layernorm.weight");
+            GemmaRmsNorm(x, preFfNorm, hNorm, seqLen, HiddenSize);
+
+            LinearFromStore(p + "mlp.gate_proj.weight", hNorm, gate, HiddenSize, IntermediateSize, seqLen);
+            LinearFromStore(p + "mlp.up_proj.weight", hNorm, up, HiddenSize, IntermediateSize, seqLen);
+            for (int i = 0; i < gate.Length; i++)
+            {
+                float g = gate[i];
+                float gelu = 0.5f * g * (1f + MathF.Tanh(0.7978845608f * (g + 0.044715f * g * g * g)));
+                gate[i] = gelu * up[i];
+            }
+            LinearFromStore(p + "mlp.down_proj.weight", gate, mlpOut, IntermediateSize, HiddenSize, seqLen);
+
+            float[] postFfNorm = _store.ReadAsFloat32Array(p + "post_feedforward_layernorm.weight");
+            GemmaRmsNormInPlace(mlpOut, postFfNorm, seqLen, HiddenSize);
+            for (int i = 0; i < x.Length; i++) x[i] += mlpOut[i];
+
+            if (l < NumLayers - 1)
+            {
+                StoreHiddenLayer(stacked, x, seqLen, layerIdx: l + 1, numOutLayers);
+            }
+            else
+            {
+                float[] finalNorm = _store.ReadAsFloat32Array("language_model.model.norm.weight");
+                GemmaRmsNorm(x, finalNorm, hNorm, seqLen, HiddenSize);
+                StoreHiddenLayer(stacked, hNorm, seqLen, layerIdx: NumLayers, numOutLayers);
+            }
+        }
+
+        return (stacked, mask);
+    }
+
+    private void LinearFromStore(string key, float[] x, float[] y, int cols, int rows, int tokens)
+    {
+        if (!_store.TryGetTensor(key, out SafetensorsTensorInfo info, out byte* wPtr))
+            throw new InvalidDataException($"Missing Gemma 3 tensor '{key}'.");
+
+        bool isBf16 = string.Equals(info.Dtype, "BF16", StringComparison.Ordinal);
+        bool isF32 = string.Equals(info.Dtype, "F32", StringComparison.Ordinal);
+        if (_gpu != null && (isBf16 || isF32))
+        {
+            nuint wBytes = (nuint)((long)rows * cols * (isBf16 ? 2L : 4L));
+            nuint xBytes = (nuint)((long)tokens * cols * sizeof(float));
+            nuint yBytes = (nuint)((long)tokens * rows * sizeof(float));
+            IntPtr dW = _gpu.AllocateDevice(wBytes);
+            IntPtr dX = _gpu.AllocateDevice(xBytes);
+            IntPtr dY = _gpu.AllocateDevice(yBytes);
+            try
+            {
+                fixed (float* pX = x) fixed (float* pY = y)
+                {
+                    _gpu.CopyToDevice(dW, (IntPtr)wPtr, wBytes);
+                    _gpu.CopyToDevice(dX, (IntPtr)pX, xBytes);
+                    _gpu.LaunchMatMulBatch(isBf16 ? GgufType.BF16 : GgufType.F32, dW, IntPtr.Zero, dX, dY, cols, rows, tokens, allowMmaQ8: false, allowWmma: false);
+                    _gpu.Driver.Synchronize();
+                    _gpu.CopyToHost((IntPtr)pY, dY, yBytes);
+                }
+                return;
+            }
+            finally
+            {
+                _gpu.FreeDevice(dW); _gpu.FreeDevice(dX); _gpu.FreeDevice(dY);
+            }
+        }
+
+        var dtype = info.Dtype;
+        byte* ptr = wPtr;
+        Parallel.For(0, rows, r =>
+        {
+            if (string.Equals(dtype, "BF16", StringComparison.Ordinal))
+            {
+                ushort* wr = (ushort*)ptr + (long)r * cols;
+                for (int t = 0; t < tokens; t++)
+                {
+                    int xOff = t * cols;
+                    float sum = 0f;
+                    for (int c = 0; c < cols; c++)
+                        sum += x[xOff + c] * BitConverter.UInt32BitsToSingle((uint)wr[c] << 16);
+                    y[t * rows + r] = sum;
+                }
+            }
+            else
+            {
+                float* wr = (float*)ptr + (long)r * cols;
+                for (int t = 0; t < tokens; t++)
+                {
+                    int xOff = t * cols;
+                    float sum = 0f;
+                    for (int c = 0; c < cols; c++)
+                        sum += x[xOff + c] * wr[c];
+                    y[t * rows + r] = sum;
+                }
+            }
+        });
+    }
+
+    private static void StoreHiddenLayer(float[] stacked, float[] layer, int seqLen, int layerIdx, int numLayers)
+    {
+        int packedDim = HiddenSize * numLayers;
+        for (int t = 0; t < seqLen; t++)
+        {
+            int srcBase = t * HiddenSize;
+            int dstBase = t * packedDim + layerIdx;
+            for (int d = 0; d < HiddenSize; d++)
+                stacked[dstBase + d * numLayers] = layer[srcBase + d];
+        }
+    }
+
+    private static void GemmaRmsNorm(float[] src, float[] w, float[] dst, int tokens, int dim)
+    {
+        for (int t = 0; t < tokens; t++)
+        {
+            int b = t * dim;
+            double sumSq = 0;
+            for (int i = 0; i < dim; i++) { float v = src[b + i]; sumSq += (double)v * v; }
+            float inv = 1f / MathF.Sqrt((float)(sumSq / dim) + RmsEps);
+            for (int i = 0; i < dim; i++) dst[b + i] = src[b + i] * inv * (1f + w[i]);
+        }
+    }
+
+    private static void GemmaRmsNormInPlace(float[] x, float[] w, int tokens, int dim) => GemmaRmsNorm(x, w, x, tokens, dim);
+
+    private static void GemmaHeadRmsNormInPlace(float[] x, float[] w, int tokens, int heads, int headDim)
+    {
+        for (int t = 0; t < tokens; t++)
+        {
+            for (int h = 0; h < heads; h++)
+            {
+                int b = (t * heads + h) * headDim;
+                double sumSq = 0;
+                for (int i = 0; i < headDim; i++) { float v = x[b + i]; sumSq += (double)v * v; }
+                float inv = 1f / MathF.Sqrt((float)(sumSq / headDim) + RmsEps);
+                for (int i = 0; i < headDim; i++) x[b + i] = x[b + i] * inv * (1f + w[i]);
+            }
+        }
+    }
+
+    private static (float[] Cos, float[] Sin) BuildRope(int[] posIds, int headDim, double theta, double linearScale)
+    {
+        int seqLen = posIds.Length;
+        int half = headDim / 2;
+        var cos = new float[seqLen * half];
+        var sin = new float[seqLen * half];
+        for (int t = 0; t < seqLen; t++)
+        {
+            double pos = posIds[t] / linearScale;
+            for (int i = 0; i < half; i++)
+            {
+                double invFreq = 1.0 / Math.Pow(theta, (double)(2 * i) / headDim);
+                double ang = pos * invFreq;
+                cos[t * half + i] = (float)Math.Cos(ang);
+                sin[t * half + i] = (float)Math.Sin(ang);
+            }
+        }
+        return (cos, sin);
+    }
+
+    private static void ApplyRopeHalfInPlace(float[] x, float[] cos, float[] sin, int tokens, int heads, int headDim)
+    {
+        int half = headDim / 2;
+        for (int t = 0; t < tokens; t++)
+        {
+            int cb = t * half;
+            for (int h = 0; h < heads; h++)
+            {
+                int b = (t * heads + h) * headDim;
+                for (int i = 0; i < half; i++)
+                {
+                    float x0 = x[b + i];
+                    float x1 = x[b + half + i];
+                    float c = cos[cb + i];
+                    float s = sin[cb + i];
+                    x[b + i] = x0 * c - x1 * s;
+                    x[b + half + i] = x1 * c + x0 * s;
+                }
+            }
+        }
+    }
+
+    private static void CausalGqaAttention(float[] q, float[] k, float[] v, float[] output, int[] mask, int seqLen, float scale, int window)
+    {
+        int ratio = NumQHeads / NumKvHeads;
+        Parallel.For(0, NumQHeads, h =>
+        {
+            int kvH = h / ratio;
+            var scores = new float[seqLen];
+            for (int tq = 0; tq < seqLen; tq++)
+            {
+                int qBase = (tq * NumQHeads + h) * HeadDim;
+                int tkStart = Math.Max(0, tq - window + 1);
+                float maxS = float.NegativeInfinity;
+                for (int tk = tkStart; tk <= tq; tk++)
+                {
+                    if (mask[tk] == 0) { scores[tk] = float.NegativeInfinity; continue; }
+                    int kBase = (tk * NumKvHeads + kvH) * HeadDim;
+                    float dot = 0f;
+                    for (int d = 0; d < HeadDim; d++) dot += q[qBase + d] * k[kBase + d];
+                    float s = dot * scale;
+                    scores[tk] = s;
+                    if (s > maxS) maxS = s;
+                }
+                if (!float.IsFinite(maxS))
+                {
+                    for (int d = 0; d < HeadDim; d++) output[qBase + d] = 0f;
+                    continue;
+                }
+                float sum = 0f;
+                for (int tk = tkStart; tk <= tq; tk++)
+                {
+                    if (mask[tk] == 0) { scores[tk] = 0f; continue; }
+                    float e = MathF.Exp(scores[tk] - maxS);
+                    scores[tk] = e;
+                    sum += e;
+                }
+                float inv = 1f / Math.Max(1e-12f, sum);
+                for (int d = 0; d < HeadDim; d++) output[qBase + d] = 0f;
+                for (int tk = tkStart; tk <= tq; tk++)
+                {
+                    float w = scores[tk] * inv;
+                    if (w == 0f) continue;
+                    int vBase = (tk * NumKvHeads + kvH) * HeadDim;
+                    for (int d = 0; d < HeadDim; d++) output[qBase + d] += w * v[vBase + d];
+                }
+            }
+        });
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _gpu?.Dispose();
+        _store.Dispose();
+    }
+}

@@ -5,6 +5,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using Glacier.Media.Image;
 using Glacier.Media.Video;
 using Glacier.Media.Video.Ltx2;
 using Xunit;
@@ -117,9 +118,21 @@ public sealed class Ltx2EngineTests
 
         double cosQ8 = Cosine(w, dq8);
         double cosQ4 = Cosine(w, dq4);
-        _output.WriteLine($"Q8_0 cos={cosQ8:F6}, Q4_0 cos={cosQ4:F6}");
+
+        // Also validate 256-element super-block Q4_K accuracy
+        var w256 = new float[16 * 256];
+        for (int i = 0; i < w256.Length; i++)
+            w256[i] = (float)((rng.NextDouble() * 2.0 - 1.0) * 0.5);
+        var q4k = new byte[Ltx2WeightQuantizer.GetEncodedByteSize(16, 256, Ltx2WeightPrecision.Q4_K)];
+        Ltx2WeightQuantizer.QuantizeFloatToQ4_K(w256, q4k, 16, 256);
+        var dq4k = new float[w256.Length];
+        Ltx2WeightQuantizer.DequantizeQ4_KToFloat(q4k, dq4k, 16, 256);
+        double cosQ4K = Cosine(w256, dq4k);
+
+        _output.WriteLine($"Q8_0 cos={cosQ8:F6}, Q4_0 cos={cosQ4:F6}, Q4_K cos={cosQ4K:F6}");
         Assert.True(cosQ8 > 0.999, $"Expected Q8_0 cosine > 0.999, got {cosQ8}");
         Assert.True(cosQ4 > 0.985, $"Expected Q4_0 cosine > 0.985, got {cosQ4}");
+        Assert.True(cosQ4K > 0.99, $"Expected Q4_K cosine > 0.99, got {cosQ4K}");
 
         // Exact LoRA fusion check: W += (alpha/rank) * (B @ A)
         var baseW = new float[] { 1, 2, 3, 4 }; // [2, 2]
@@ -198,26 +211,28 @@ public sealed class Ltx2EngineTests
     [CudaFact(requireModel: false)]
     public void TinyLtx2DiTCpuVsGpuParity()
     {
-        var cfg = Ltx2ModelConfig.CreateTinyForTest(numLayers: 2).Transformer;
-        var vLat = MakeRamp(2 * 2 * 2 * cfg.InChannels, 0.1f);
-        var aLat = MakeRamp(4 * cfg.AudioInChannels, -0.15f);
+        // Use 256-aligned inner dims so Q4_K INT8 Tensor Core mma_q8 path runs end-to-end
+        var cfg = Ltx2ModelConfig.CreateTinyForTest(
+            numLayers: 2, videoHeads: 8, videoHeadDim: 32, audioHeads: 4, audioHeadDim: 64, captionDim: 256, latentChannels: 16).Transformer;
+        var vLat = MakeRamp(2 * 2 * 4 * cfg.InChannels, 0.1f); // 16 tokens -> triggers mma_q8 (batchSize >= 16)
+        var aLat = MakeRamp(16 * cfg.AudioInChannels, -0.15f);
         var vCtx = MakeRamp(4 * cfg.CaptionChannels, 0.05f);
         var aCtx = MakeRamp(4 * cfg.CaptionChannels, 0.08f);
 
-        foreach (var precision in new[] { Ltx2WeightPrecision.Bf16, Ltx2WeightPrecision.Q8_0, Ltx2WeightPrecision.Q4_0 })
+        foreach (var precision in new[] { Ltx2WeightPrecision.Bf16, Ltx2WeightPrecision.Q8_0, Ltx2WeightPrecision.Q4_0, Ltx2WeightPrecision.Q4_K })
         {
             using var cpuDit = Ltx2DiT.CreateSyntheticForTest(cfg, seed: 31, precision, MediaDevicePreference.Cpu);
             using var gpuDit = Ltx2DiT.CreateSyntheticForTest(cfg, seed: 31, precision, MediaDevicePreference.Cuda);
 
             Assert.Equal("Cpu", cpuDit.ActiveBackend);
             Assert.True(gpuDit.IsGpuAccelerated, $"Expected CUDA acceleration for {precision}");
-            Assert.True(gpuDit.IsInVramSplitRopeActive, $"Expected in-VRAM rope_split_in_vram kernel for {precision}");
+            Assert.True(gpuDit.IsInVramSplitRopeActive, $"Expected in-VRAM rope_split_headband_in_vram kernel for {precision}");
 
             var cpuV = new float[vLat.Length]; var cpuA = new float[aLat.Length];
             var gpuV = new float[vLat.Length]; var gpuA = new float[aLat.Length];
 
-            cpuDit.PredictVelocity(vLat, 2, 2, 2, aLat, 4, 0.725f, vCtx, 4, aCtx, 4, cpuV, cpuA);
-            gpuDit.PredictVelocity(vLat, 2, 2, 2, aLat, 4, 0.725f, vCtx, 4, aCtx, 4, gpuV, gpuA);
+            cpuDit.PredictVelocity(vLat, 2, 2, 4, aLat, 16, 0.725f, vCtx, 4, aCtx, 4, cpuV, cpuA);
+            gpuDit.PredictVelocity(vLat, 2, 2, 4, aLat, 16, 0.725f, vCtx, 4, aCtx, 4, gpuV, gpuA);
 
             double cosV = Cosine(cpuV, gpuV);
             double cosA = Cosine(cpuA, gpuA);
@@ -225,10 +240,17 @@ public sealed class Ltx2EngineTests
             float maxA = MaxAbsDiff(cpuA, gpuA);
             _output.WriteLine($"{precision}: gpu={gpuDit.GpuDeviceName}, inVramRope={gpuDit.IsInVramSplitRopeActive}, slab={gpuDit.BlockSlabBytes / 1024.0:F1}KB, cosV={cosV:F6}, cosA={cosA:F6}, maxV={maxV:E3}, maxA={maxA:E3}");
 
-            Assert.True(cosV > 0.9999, $"Video cosine parity failed for {precision}: {cosV}");
-            Assert.True(cosA > 0.9999, $"Audio cosine parity failed for {precision}: {cosA}");
-            Assert.True(maxV < 5e-2f, $"Video maxAbsDiff too large for {precision}: {maxV}");
-            Assert.True(maxA < 5e-2f, $"Audio maxAbsDiff too large for {precision}: {maxA}");
+            double minCos = precision switch
+            {
+                Ltx2WeightPrecision.Q4_K => 0.995, // Q8_1 activation quant on INT8 Tensor Cores
+                Ltx2WeightPrecision.Q8_0 => 0.9995, // Q8_1 activation quant on INT8 Tensor Cores
+                _ => 0.9999
+            };
+            float maxTol = precision is Ltx2WeightPrecision.Q4_K or Ltx2WeightPrecision.Q8_0 ? 0.15f : 5e-2f;
+            Assert.True(cosV > minCos, $"Video cosine parity failed for {precision}: {cosV}");
+            Assert.True(cosA > minCos, $"Audio cosine parity failed for {precision}: {cosA}");
+            Assert.True(maxV < maxTol, $"Video maxAbsDiff too large for {precision}: {maxV}");
+            Assert.True(maxA < maxTol, $"Audio maxAbsDiff too large for {precision}: {maxA}");
         }
     }
 
@@ -388,8 +410,22 @@ public sealed class Ltx2EngineTests
         if (Environment.GetEnvironmentVariable("GLACIER_LTX2_FULL_BENCH") != "1")
             return;
 
+        string precEnv = (Environment.GetEnvironmentVariable("GLACIER_LTX2_PRECISION") ?? "q4_k").Trim().ToLowerInvariant();
+        Ltx2WeightPrecision benchPrec = precEnv switch
+        {
+            "q4_k" => Ltx2WeightPrecision.Q4_K,
+            "q8_0" => Ltx2WeightPrecision.Q8_0,
+            "q4_0" => Ltx2WeightPrecision.Q4_0,
+            _ => Ltx2WeightPrecision.Q4_K
+        };
+        string defaultExt = benchPrec switch
+        {
+            Ltx2WeightPrecision.Q4_K => "ltx2q4k",
+            Ltx2WeightPrecision.Q8_0 => "ltx2q8",
+            _ => "ltx2q4"
+        };
         string cachePath = Environment.GetEnvironmentVariable("GLACIER_LTX2_CACHE_PATH")
-            ?? Path.Combine(ltx2Dir, "ltx2_19b_distilled.ltx2q4");
+            ?? Path.Combine(ltx2Dir, $"ltx2_19b_distilled.{defaultExt}");
         string? loraPath = Environment.GetEnvironmentVariable("GLACIER_LTX2_LORA_PATH");
         if (string.IsNullOrWhiteSpace(loraPath))
         {
@@ -403,18 +439,18 @@ public sealed class Ltx2EngineTests
             using var loraStore = !string.IsNullOrWhiteSpace(loraPath) && File.Exists(loraPath)
                 ? ShardedSafetensorsStore.Open(loraPath)
                 : null;
-            _output.WriteLine($"[REAL LTX-2 FULL] Building .ltx2q4 slab cache: {cachePath} (lora={loraPath ?? "none"})");
+            _output.WriteLine($"[REAL LTX-2 FULL] Building {benchPrec} slab cache: {cachePath} (lora={loraPath ?? "none"})");
             sw.Restart();
-            using var built = Ltx2DiT.LoadFromStore(cfg.Transformer, store, Ltx2WeightPrecision.Q4_0, loraStore, MediaDevicePreference.Cpu);
+            using var built = Ltx2DiT.LoadFromStore(cfg.Transformer, store, benchPrec, loraStore, MediaDevicePreference.Cpu);
             long buildMs = sw.ElapsedMilliseconds;
             sw.Restart();
             Ltx2SlabCacheFile.Save(cachePath, built);
             long saveMs = sw.ElapsedMilliseconds;
-            _output.WriteLine($"[REAL LTX-2 FULL] Built 48 Q4_0 blocks in {buildMs} ms (fused LoRA tensors={built.DistilledLoraTensorsFused}), saved {new FileInfo(cachePath).Length / 1073741824.0:F2} GB in {saveMs} ms");
+            _output.WriteLine($"[REAL LTX-2 FULL] Built 48 {benchPrec} blocks in {buildMs} ms (fused LoRA tensors={built.DistilledLoraTensorsFused}), saved {new FileInfo(cachePath).Length / 1073741824.0:F2} GB in {saveMs} ms");
         }
 
         sw.Restart();
-        using var dit = Ltx2DiT.LoadFromSlabCache(cfg.Transformer, cachePath, Ltx2WeightPrecision.Q4_0, MediaDevicePreference.Cuda);
+        using var dit = Ltx2DiT.LoadFromSlabCache(cfg.Transformer, cachePath, benchPrec, MediaDevicePreference.Cuda);
         long cachedOpenMs = sw.ElapsedMilliseconds;
         _output.WriteLine($"[REAL LTX-2 FULL] Cached mmap open: {cachedOpenMs} ms | backend={dit.ActiveBackend} | gpu={dit.GpuDeviceName} | inVramRope={dit.IsInVramSplitRopeActive} | loraFused={dit.DistilledLoraTensorsFused}");
         Assert.True(dit.IsMmapBacked);
@@ -447,6 +483,161 @@ public sealed class Ltx2EngineTests
         Assert.All(aLat, f => Assert.True(float.IsFinite(f)));
         Assert.True(Norm(vLat) > 0.0);
         Assert.True(Norm(aLat) > 0.0);
+    }
+
+    [Fact]
+    public void Gemma3JsonTokenizer_EncodesLeftPaddedWithBosAndMerges()
+    {
+        string tmpDir = Path.Combine(Path.GetTempPath(), "glacier_gemma3_tok_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            string tokPath = Path.Combine(tmpDir, "tokenizer.json");
+            File.WriteAllText(tokPath, """
+            {
+              "added_tokens": [
+                {"id": 0, "content": "<pad>"},
+                {"id": 1, "content": "<eos>"},
+                {"id": 2, "content": "<bos>"},
+                {"id": 3, "content": "<unk>"}
+              ],
+              "model": {
+                "vocab": {
+                  "<pad>": 0, "<eos>": 1, "<bos>": 2, "<unk>": 3,
+                  "a": 4, "b": 5, "ab": 6, "\u2581": 7, "\u2581c": 8, "c": 9
+                },
+                "merges": ["a b", "\u2581 c"]
+              }
+            }
+            """);
+
+            var tok = new Gemma3JsonTokenizer(tokPath);
+            var (ids, mask) = tok.EncodeLeftPadded("ab c", maxLength: 8);
+            Assert.Equal(8, ids.Length);
+            Assert.Equal(8, mask.Length);
+            // Expected body: <bos>(2), ab(6), _c(8) => 5 leading pads
+            Assert.Equal([0, 0, 0, 0, 0, 2, 6, 8], ids);
+            Assert.Equal([0, 0, 0, 0, 0, 1, 1, 1], mask);
+        }
+        finally
+        {
+            if (Directory.Exists(tmpDir))
+                Directory.Delete(tmpDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Ltx2RoPE_ExactHeadBandVideoAudioAndConnector_PreservesNorm()
+    {
+        void Check(float[] cos, float[] sin, int tokens, int heads, int headDim)
+        {
+            Assert.Equal(tokens * heads * (headDim / 2), cos.Length);
+            Assert.Equal(cos.Length, sin.Length);
+            var rng = new Random(17 + headDim);
+            var q = new float[tokens * heads * headDim];
+            for (int i = 0; i < q.Length; i++) q[i] = (float)(rng.NextDouble() * 2.0 - 1.0);
+            double before = Norm(q);
+            Ltx2RoPE.ApplyHeadBandSplitRoPECpu(q, cos, sin, tokens, heads, headDim);
+            double after = Norm(q);
+            Assert.InRange(Math.Abs(before - after), 0.0, 1e-3);
+        }
+
+        var (vc, vs) = Ltx2RoPE.BuildExactVideo3D(2, 3, 4, numHeads: 4, headDim: 32);
+        Check(vc, vs, tokens: 24, heads: 4, headDim: 32);
+
+        var (cac, cas) = Ltx2RoPE.BuildExactVideoCrossAttn1D(2, 3, 4, audioHeads: 4, audioHeadDim: 16);
+        Check(cac, cas, tokens: 24, heads: 4, headDim: 16);
+
+        var (ac, as_) = Ltx2RoPE.BuildExactAudio1D(6, audioHeads: 4, audioHeadDim: 16);
+        Check(ac, as_, tokens: 6, heads: 4, headDim: 16);
+
+        var (cc, cs) = Ltx2RoPE.BuildExactConnector1D(8, numHeads: 4, headDim: 32);
+        Check(cc, cs, tokens: 8, heads: 4, headDim: 32);
+    }
+
+    [Fact]
+    public void RealLtx2EndToEndPhotorealisticMp4AndWav()
+    {
+        string? ltx2Dir = Environment.GetEnvironmentVariable("GLACIER_LTX2_DIR");
+        string? outDir = Environment.GetEnvironmentVariable("GLACIER_LTX2_E2E_OUT_DIR");
+        if (string.IsNullOrWhiteSpace(ltx2Dir) || string.IsNullOrWhiteSpace(outDir) || !Directory.Exists(ltx2Dir))
+            return;
+
+        Directory.CreateDirectory(outDir);
+        string cachePath = Environment.GetEnvironmentVariable("GLACIER_LTX2_CACHE_PATH")
+            ?? Path.Combine(ltx2Dir, "ltx2_19b_distilled.ltx2q4k");
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        using var pipe = Ltx2GenerationPipeline.LoadFromDirectory(
+            ltx2Dir,
+            Ltx2WeightPrecision.Q4_K,
+            devicePreference: MediaDevicePreference.Cuda,
+            slabCachePath: cachePath,
+            loadRealTextAndDecoders: true);
+        long loadMs = sw.ElapsedMilliseconds;
+        Assert.True(pipe.HasTrainedTextEncoder, "Expected real Gemma 3 + Connectors loaded.");
+        Assert.True(pipe.HasTrainedDecoders, "Expected real Video VAE + Audio VAE + Vocoder loaded.");
+
+        const string prompt = "A cinematic close-up of a glowing cyan server rack in a dark modern data center with soft rain tapping against a glass window, gentle camera dolly in, realistic lighting, crisp mechanical fan hum and rain audio";
+        var opts = new Ltx2GenerationOptions
+        {
+            Width = 512,
+            Height = 320,
+            DurationSec = 2.0f,
+            Fps = 24,
+            NumSteps = 8,
+            Seed = 42,
+            Upscale2x = false,
+            UseDistilledSchedule = true,
+            PromptTokenCount = 128,
+            WeightPrecision = Ltx2WeightPrecision.Q4_K,
+            DevicePreference = MediaDevicePreference.Cuda
+        };
+
+        sw.Restart();
+        VideoGenerationResult res = pipe.Generate(prompt, opts);
+        long genMs = sw.ElapsedMilliseconds;
+
+        string mp4Path = Path.Combine(outDir, "ltx2_native.mp4");
+        string wavPath = Path.Combine(outDir, "ltx2_native.wav");
+        res.SaveMp4(mp4Path);
+        res.SaveWav(wavPath);
+
+        int[] keyIdx = [0, res.Frames.Count / 2, res.Frames.Count - 1];
+        foreach (int fi in keyIdx)
+        {
+            byte[] rgb = res.Frames[fi];
+            string pngPath = Path.Combine(outDir, $"frame_{fi:D2}.png");
+            PngWriter.SavePng24(pngPath, rgb, res.Width, res.Height);
+
+            byte mn = 255, mx = 0;
+            double sum = 0, sumSq = 0;
+            for (int i = 0; i < rgb.Length; i++)
+            {
+                byte v = rgb[i];
+                if (v < mn) mn = v;
+                if (v > mx) mx = v;
+                sum += v;
+                sumSq += (double)v * v;
+            }
+            double mean = sum / rgb.Length;
+            double std = Math.Sqrt(Math.Max(0.0, sumSq / rgb.Length - mean * mean));
+            _output.WriteLine($"[E2E LTX-2] frame_{fi:D2}.png: min={mn} max={mx} mean={mean:F2} std={std:F2}");
+            Assert.True(std > 2.0, $"Frame {fi} looks flat/degenerate (std={std:F2})");
+        }
+
+        float[] pcm = res.AudioSamples ?? [];
+        double aSumSq = 0, aPeak = 0;
+        for (int i = 0; i < pcm.Length; i++)
+        {
+            double a = Math.Abs(pcm[i]);
+            if (a > aPeak) aPeak = a;
+            aSumSq += a * a;
+        }
+        double aRms = pcm.Length > 0 ? Math.Sqrt(aSumSq / pcm.Length) : 0.0;
+        _output.WriteLine($"[E2E LTX-2] LoadMs={loadMs} | EncodeMs={pipe.LastEncodeMilliseconds:F1} | DenoiseMs={pipe.LastDenoiseMilliseconds:F1} | DecodeMs={pipe.LastDecodeMilliseconds:F1} | TotalGenMs={genMs} | PeakVRAM={pipe.PeakStreamVramBytes / 1048576.0:F1} MB");
+        _output.WriteLine($"[E2E LTX-2] Audio: samples={pcm.Length} sr={res.AudioSampleRate} ch={res.AudioChannels} rms={aRms:F4} peak={aPeak:F4} | mp4={new FileInfo(mp4Path).Length} B | wav={new FileInfo(wavPath).Length} B");
+        Assert.True(res.HasAudio && pcm.Length > 0 && aPeak > 1e-4);
     }
 
     private static void WriteMinimalSafetensors(string path, string tensorName, float[] values)

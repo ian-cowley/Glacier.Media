@@ -20,24 +20,29 @@ public enum Ltx2WeightPrecision
     /// <summary>GGML Q8_0 block quantization (34 bytes per 32 elements, INT8 Matrix-Core fast path).</summary>
     Q8_0 = 1,
     /// <summary>GGML Q4_0 block quantization (18 bytes per 32 elements, ~3.56x smaller than BF16).</summary>
-    Q4_0 = 2
+    Q4_0 = 2,
+    /// <summary>GGML Q4_K super-block quantization (144 bytes per 256 elements, INT8 Matrix-Core fast path).</summary>
+    Q4_K = 3
 }
 
 /// <summary>
-/// Zero-dependency GGML-compatible BF16/Q8_0/Q4_0 packer, optional distilled-LoRA fuser,
+/// Zero-dependency GGML-compatible BF16/Q8_0/Q4_0/Q4_K packer, optional distilled-LoRA fuser,
 /// and SIMD CPU reference quantized GEMM matching <see cref="MediaGpuRuntime"/> layouts bit-for-bit.
 /// </summary>
 public static unsafe class Ltx2WeightQuantizer
 {
     public const int BlockSize = 32;
-    public const int Q8_0BlockBytes = 34; // 2-byte fp16 scale + 32 x sbyte
-    public const int Q4_0BlockBytes = 18; // 2-byte fp16 scale + 16 x packed 4-bit nibbles
+    public const int SuperBlockSize = 256;
+    public const int Q8_0BlockBytes = 34;  // 2-byte fp16 scale + 32 x sbyte
+    public const int Q4_0BlockBytes = 18;  // 2-byte fp16 scale + 16 x packed 4-bit nibbles
+    public const int Q4_KBlockBytes = 144; // 2B d (fp16) + 2B dmin (fp16) + 12B scales/mins + 128B qs
 
     public static GgufType ToGgufType(Ltx2WeightPrecision precision) => precision switch
     {
         Ltx2WeightPrecision.Bf16 => GgufType.BF16,
         Ltx2WeightPrecision.Q8_0 => GgufType.Q8_0,
         Ltx2WeightPrecision.Q4_0 => GgufType.Q4_0,
+        Ltx2WeightPrecision.Q4_K => GgufType.Q4_K,
         _ => throw new ArgumentOutOfRangeException(nameof(precision), precision, "Unsupported LTX-2 weight precision.")
     };
 
@@ -47,12 +52,15 @@ public static unsafe class Ltx2WeightQuantizer
             throw new ArgumentOutOfRangeException(nameof(rows), "Matrix dimensions must be non-negative.");
         if (precision is Ltx2WeightPrecision.Q8_0 or Ltx2WeightPrecision.Q4_0 && (cols % BlockSize) != 0)
             throw new ArgumentException($"Columns ({cols}) must be a multiple of {BlockSize} for {precision} quantization.", nameof(cols));
+        if (precision == Ltx2WeightPrecision.Q4_K && (cols % SuperBlockSize) != 0)
+            throw new ArgumentException($"Columns ({cols}) must be a multiple of {SuperBlockSize} for Q4_K quantization.", nameof(cols));
 
         return precision switch
         {
             Ltx2WeightPrecision.Bf16 => checked((long)rows * cols * 2L),
             Ltx2WeightPrecision.Q8_0 => checked((long)rows * (cols / BlockSize) * Q8_0BlockBytes),
             Ltx2WeightPrecision.Q4_0 => checked((long)rows * (cols / BlockSize) * Q4_0BlockBytes),
+            Ltx2WeightPrecision.Q4_K => checked((long)rows * (cols / SuperBlockSize) * Q4_KBlockBytes),
             _ => throw new ArgumentOutOfRangeException(nameof(precision))
         };
     }
@@ -77,6 +85,9 @@ public static unsafe class Ltx2WeightQuantizer
                 break;
             case Ltx2WeightPrecision.Q4_0:
                 QuantizeFloatToQ4_0(src, dst, rows, cols);
+                break;
+            case Ltx2WeightPrecision.Q4_K:
+                QuantizeFloatToQ4_K(src, dst, rows, cols);
                 break;
             default:
                 throw new ArgumentOutOfRangeException(nameof(precision));
@@ -288,6 +299,164 @@ public static unsafe class Ltx2WeightQuantizer
         }
     }
 
+    public static void QuantizeFloatToQ4_K(ReadOnlySpan<float> src, Span<byte> dst, int rows, int cols)
+    {
+        if (cols % SuperBlockSize != 0)
+            throw new ArgumentException($"Columns ({cols}) must be divisible by {SuperBlockSize}.", nameof(cols));
+        int blocksPerRow = cols / SuperBlockSize;
+        long totalBlocks = (long)rows * blocksPerRow;
+        if (dst.Length < totalBlocks * Q4_KBlockBytes)
+            throw new ArgumentException("Destination buffer too small for Q4_K.", nameof(dst));
+
+        Span<float> subScales = stackalloc float[8];
+        Span<float> subMins = stackalloc float[8];
+        Span<byte> qScales = stackalloc byte[8];
+        Span<byte> qMins = stackalloc byte[8];
+        Span<byte> qVals = stackalloc byte[SuperBlockSize];
+
+        int dstOff = 0;
+        for (int r = 0; r < rows; r++)
+        {
+            int rowBase = r * cols;
+            for (int b = 0; b < blocksPerRow; b++)
+            {
+                ReadOnlySpan<float> sb = src.Slice(rowBase + b * SuperBlockSize, SuperBlockSize);
+                float maxScale = 0f;
+                float maxMin = 0f;
+
+                for (int j = 0; j < 8; j++)
+                {
+                    ReadOnlySpan<float> group = sb.Slice(j * 32, 32);
+                    float gMin = 0f;
+                    float gMax = 0f;
+                    for (int l = 0; l < 32; l++)
+                    {
+                        float v = group[l];
+                        if (v < gMin) gMin = v;
+                        if (v > gMax) gMax = v;
+                    }
+                    // Asymmetric unsigned 4-bit range [0..15]: x ~ scale * q - min where min >= 0
+                    float negMin = -gMin;
+                    float scale = (gMax + negMin) / 15f;
+                    subScales[j] = scale;
+                    subMins[j] = negMin;
+                    if (scale > maxScale) maxScale = scale;
+                    if (negMin > maxMin) maxMin = negMin;
+                }
+
+                float d = maxScale / 63f;
+                float dmin = maxMin / 63f;
+                Half dh = (Half)d;
+                Half dmh = (Half)dmin;
+                float dExact = (float)dh;
+                float dminExact = (float)dmh;
+                float invD = dExact > 0f ? 1f / dExact : 0f;
+                float invDmin = dminExact > 0f ? 1f / dminExact : 0f;
+
+                Span<byte> outBlk = dst.Slice(dstOff, Q4_KBlockBytes);
+                BinaryPrimitives.WriteUInt16LittleEndian(outBlk[..2], BitConverter.HalfToUInt16Bits(dh));
+                BinaryPrimitives.WriteUInt16LittleEndian(outBlk.Slice(2, 2), BitConverter.HalfToUInt16Bits(dmh));
+
+                for (int j = 0; j < 8; j++)
+                {
+                    int qsc = dExact > 0f ? Math.Clamp((int)MathF.Round(subScales[j] * invD), 0, 63) : 0;
+                    int qm = dminExact > 0f ? Math.Clamp((int)MathF.Round(subMins[j] * invDmin), 0, 63) : 0;
+                    qScales[j] = (byte)qsc;
+                    qMins[j] = (byte)qm;
+
+                    float effScale = dExact * qsc;
+                    float effMin = dminExact * qm;
+                    float invEff = effScale > 0f ? 1f / effScale : 0f;
+                    int gOff = j * 32;
+                    for (int l = 0; l < 32; l++)
+                    {
+                        int q = effScale > 0f ? Math.Clamp((int)MathF.Round((sb[gOff + l] + effMin) * invEff), 0, 15) : 0;
+                        qVals[gOff + l] = (byte)q;
+                    }
+                }
+
+                // Exact GGML Q4_K 12-byte packed 6-bit scales/mins matching GetScaleMinK4
+                Span<byte> scBytes = outBlk.Slice(4, 12);
+                for (int j = 0; j < 4; j++)
+                {
+                    scBytes[j] = (byte)(qScales[j] & 63);
+                    scBytes[j + 4] = (byte)(qMins[j] & 63);
+                }
+                for (int j = 4; j < 8; j++)
+                {
+                    scBytes[j + 4] = (byte)((qScales[j] & 0x0F) | ((qMins[j] & 0x0F) << 4));
+                    scBytes[j - 4] |= (byte)((qScales[j] >> 4) << 6);
+                    scBytes[j] |= (byte)((qMins[j] >> 4) << 6);
+                }
+
+                // Pack 256 4-bit nibbles: low nibble = group 2*k, high nibble = group 2*k+1
+                Span<byte> qs = outBlk.Slice(16, 128);
+                for (int k = 0; k < 4; k++)
+                {
+                    int g0 = k * 64;
+                    int g1 = g0 + 32;
+                    int qOut = k * 32;
+                    for (int l = 0; l < 32; l++)
+                        qs[qOut + l] = (byte)(qVals[g0 + l] | (qVals[g1 + l] << 4));
+                }
+
+                dstOff += Q4_KBlockBytes;
+            }
+        }
+    }
+
+    public static void DequantizeQ4_KToFloat(ReadOnlySpan<byte> q4k, Span<float> dst, int rows, int cols)
+    {
+        int blocksPerRow = cols / SuperBlockSize;
+        int off = 0;
+        for (int r = 0; r < rows; r++)
+        {
+            int rowBase = r * cols;
+            for (int b = 0; b < blocksPerRow; b++)
+            {
+                ReadOnlySpan<byte> blk = q4k.Slice(off, Q4_KBlockBytes);
+                float d = (float)BitConverter.UInt16BitsToHalf(BinaryPrimitives.ReadUInt16LittleEndian(blk[..2]));
+                float dmin = (float)BitConverter.UInt16BitsToHalf(BinaryPrimitives.ReadUInt16LittleEndian(blk.Slice(2, 2)));
+                ReadOnlySpan<byte> scBytes = blk.Slice(4, 12);
+                ReadOnlySpan<byte> qs = blk.Slice(16, 128);
+                int dstBase = rowBase + b * SuperBlockSize;
+
+                for (int k = 0; k < 4; k++)
+                {
+                    int isIdx = k * 2;
+                    GetScaleMinK4(isIdx, scBytes, out byte sc0, out byte m0);
+                    GetScaleMinK4(isIdx + 1, scBytes, out byte sc1, out byte m1);
+                    float d1 = d * sc0, min1 = dmin * m0;
+                    float d2 = d * sc1, min2 = dmin * m1;
+                    int qBase = k * 32;
+                    int outBase = dstBase + k * 64;
+                    for (int l = 0; l < 32; l++)
+                    {
+                        byte packed = qs[qBase + l];
+                        dst[outBase + l] = d1 * (packed & 0x0F) - min1;
+                        dst[outBase + 32 + l] = d2 * (packed >> 4) - min2;
+                    }
+                }
+                off += Q4_KBlockBytes;
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void GetScaleMinK4(int j, ReadOnlySpan<byte> q, out byte d, out byte m)
+    {
+        if (j < 4)
+        {
+            d = (byte)(q[j] & 63);
+            m = (byte)(q[j + 4] & 63);
+        }
+        else
+        {
+            d = (byte)((q[j + 4] & 0x0F) | ((q[j - 4] >> 6) << 4));
+            m = (byte)((q[j + 4] >> 4) | ((q[j] >> 6) << 4));
+        }
+    }
+
     /// <summary>
     /// Computes <c>Y[batch, rows] = X[batch, cols] * W[rows, cols]^T (+ bias)</c> directly from
     /// packed BF16/Q8_0/Q4_0 bytes using multi-core CPU SIMD-friendly inner loops.
@@ -400,6 +569,42 @@ public static unsafe class Ltx2WeightQuantizer
                             bsum += ((packed & 0x0F) - 8) * xb[j] + ((packed >> 4) - 8) * xb[j + 16];
                         }
                         sum += bsum * d;
+                    }
+                    yRow[r] = sum;
+                }
+                break;
+            }
+            case Ltx2WeightPrecision.Q4_K:
+            {
+                int bpr = cols / SuperBlockSize;
+                long rowBytes = (long)bpr * Q4_KBlockBytes;
+                for (int r = 0; r < rows; r++)
+                {
+                    byte* wr = wPtr + r * rowBytes;
+                    float sum = bPtr != null ? bPtr[r] : 0f;
+                    for (int b = 0; b < bpr; b++)
+                    {
+                        byte* blk = wr + b * Q4_KBlockBytes;
+                        float d = (float)BitConverter.UInt16BitsToHalf(*(ushort*)blk);
+                        float dmin = (float)BitConverter.UInt16BitsToHalf(*(ushort*)(blk + 2));
+                        var scSpan = new ReadOnlySpan<byte>(blk + 4, 12);
+                        byte* qs = blk + 16;
+                        float* xb = xRow + b * SuperBlockSize;
+                        for (int k = 0; k < 4; k++)
+                        {
+                            GetScaleMinK4(k * 2, scSpan, out byte sc0, out byte m0);
+                            GetScaleMinK4(k * 2 + 1, scSpan, out byte sc1, out byte m1);
+                            float d1 = d * sc0, min1 = dmin * m0;
+                            float d2 = d * sc1, min2 = dmin * m1;
+                            byte* qk = qs + k * 32;
+                            float* xk = xb + k * 64;
+                            for (int l = 0; l < 32; l++)
+                            {
+                                byte packed = qk[l];
+                                sum += (d1 * (packed & 0x0F) - min1) * xk[l];
+                                sum += (d2 * (packed >> 4) - min2) * xk[32 + l];
+                            }
+                        }
                     }
                     yRow[r] = sum;
                 }

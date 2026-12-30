@@ -892,14 +892,31 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
         bool changed = false;
         if (vFrames != _cachedVFrames || vH != _cachedVH || vW != _cachedVW)
         {
-            (_vRopeCos, _vRopeSin) = Ltx2RoPE.BuildVideo3D(vFrames, vH, vW, Config.AttentionHeadDim, Config.RopeTheta, Config.PosEmbedMaxPos);
-            (_vCaRopeCos, _vCaRopeSin) = Ltx2RoPE.BuildAudio1D(vFrames * vH * vW, Config.AudioAttentionHeadDim, Config.RopeTheta, Config.PosEmbedMaxPos);
+            (_vRopeCos, _vRopeSin) = Ltx2RoPE.BuildExactVideo3D(
+                vFrames, vH, vW,
+                Config.NumAttentionHeads, Config.AttentionHeadDim,
+                Config.RopeTheta, Config.PosEmbedMaxPos,
+                Config.BaseHeight, Config.BaseWidth,
+                Config.TemporalCompression, Config.SpatialCompression,
+                Config.CausalOffset, fps: 24.0,
+                Config.RopeDoublePrecision);
+            (_vCaRopeCos, _vCaRopeSin) = Ltx2RoPE.BuildExactVideoCrossAttn1D(
+                vFrames, vH, vW,
+                Config.AudioNumAttentionHeads, Config.AudioAttentionHeadDim,
+                Config.RopeTheta, Config.PosEmbedMaxPos,
+                Config.TemporalCompression, Config.CausalOffset, fps: 24.0,
+                Config.RopeDoublePrecision);
             _cachedVFrames = vFrames; _cachedVH = vH; _cachedVW = vW;
             changed = true;
         }
         if (aFrames != _cachedAFrames)
         {
-            (_aRopeCos, _aRopeSin) = Ltx2RoPE.BuildAudio1D(aFrames, Config.AudioAttentionHeadDim, Config.RopeTheta, Config.AudioPosEmbedMaxPos);
+            (_aRopeCos, _aRopeSin) = Ltx2RoPE.BuildExactAudio1D(
+                aFrames,
+                Config.AudioNumAttentionHeads, Config.AudioAttentionHeadDim,
+                Config.RopeTheta, Config.AudioPosEmbedMaxPos,
+                Config.AudioScaleFactor, Config.AudioHopLength, Config.AudioSamplingRate,
+                Config.CausalOffset, Config.RopeDoublePrecision);
             _cachedAFrames = aFrames;
             changed = true;
         }
@@ -961,8 +978,8 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
             Proj(slab, BlockLayout.VAttn1V_W, BlockLayout.VAttn1V_B, vY, vV, vTokens);
             RmsNormCpu(vQ, SliceF32(slab, BlockLayout.VAttn1NormQ), vTokens, vDim, Config.NormEps);
             RmsNormCpu(vK, SliceF32(slab, BlockLayout.VAttn1NormK), vTokens, vDim, Config.NormEps);
-            Ltx2RoPE.ApplySplitRoPECpu(vQ, _vRopeCos, _vRopeSin, vTokens, vHeads, vHeadDim);
-            Ltx2RoPE.ApplySplitRoPECpu(vK, _vRopeCos, _vRopeSin, vTokens, vHeads, vHeadDim);
+            Ltx2RoPE.ApplyHeadBandSplitRoPECpu(vQ, _vRopeCos, _vRopeSin, vTokens, vHeads, vHeadDim);
+            Ltx2RoPE.ApplyHeadBandSplitRoPECpu(vK, _vRopeCos, _vRopeSin, vTokens, vHeads, vHeadDim);
             AttentionCpu(vQ, vK, vV, vAttn, vHeads, vHeadDim, vTokens, vTokens, vScale);
             Proj(slab, BlockLayout.VAttn1O_W, BlockLayout.VAttn1O_B, vAttn, vY, vTokens);
             ResidualGatedCpu(vX, vY, vMod.AsSpan(2 * vDim, vDim), vTokens, vDim);
@@ -974,8 +991,8 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
             Proj(slab, BlockLayout.AAttn1V_W, BlockLayout.AAttn1V_B, aY, aV, aFrames);
             RmsNormCpu(aQ, SliceF32(slab, BlockLayout.AAttn1NormQ), aFrames, aDim, Config.NormEps);
             RmsNormCpu(aK, SliceF32(slab, BlockLayout.AAttn1NormK), aFrames, aDim, Config.NormEps);
-            Ltx2RoPE.ApplySplitRoPECpu(aQ, _aRopeCos, _aRopeSin, aFrames, aHeads, aHeadDim);
-            Ltx2RoPE.ApplySplitRoPECpu(aK, _aRopeCos, _aRopeSin, aFrames, aHeads, aHeadDim);
+            Ltx2RoPE.ApplyHeadBandSplitRoPECpu(aQ, _aRopeCos, _aRopeSin, aFrames, aHeads, aHeadDim);
+            Ltx2RoPE.ApplyHeadBandSplitRoPECpu(aK, _aRopeCos, _aRopeSin, aFrames, aHeads, aHeadDim);
             AttentionCpu(aQ, aK, aV, aAttn, aHeads, aHeadDim, aFrames, aFrames, aScale);
             Proj(slab, BlockLayout.AAttn1O_W, BlockLayout.AAttn1O_B, aAttn, aY, aFrames);
             ResidualGatedCpu(aX, aY, aMod.AsSpan(2 * aDim, aDim), aFrames, aDim);
@@ -1018,8 +1035,8 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
             Proj(slab, BlockLayout.A2VV_W, BlockLayout.A2VV_B, aY, cmAV, aFrames);
             RmsNormCpu(cmVQ, SliceF32(slab, BlockLayout.A2VNormQ), vTokens, aDim, Config.NormEps);
             RmsNormCpu(cmAK, SliceF32(slab, BlockLayout.A2VNormK), aFrames, aDim, Config.NormEps);
-            Ltx2RoPE.ApplySplitRoPECpu(cmVQ, _vCaRopeCos, _vCaRopeSin, vTokens, aHeads, aHeadDim);
-            Ltx2RoPE.ApplySplitRoPECpu(cmAK, _aRopeCos, _aRopeSin, aFrames, aHeads, aHeadDim);
+            Ltx2RoPE.ApplyHeadBandSplitRoPECpu(cmVQ, _vCaRopeCos, _vCaRopeSin, vTokens, aHeads, aHeadDim);
+            Ltx2RoPE.ApplyHeadBandSplitRoPECpu(cmAK, _aRopeCos, _aRopeSin, aFrames, aHeads, aHeadDim);
             AttentionCpu(cmVQ, cmAK, cmAV, cmVAttn, aHeads, aHeadDim, vTokens, aFrames, aScale);
             Proj(slab, BlockLayout.A2VO_W, BlockLayout.A2VO_B, cmVAttn, vQ, vTokens);
 
@@ -1030,8 +1047,8 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
             Proj(slab, BlockLayout.V2AV_W, BlockLayout.V2AV_B, vY, cmVV, vTokens);
             RmsNormCpu(cmAQ, SliceF32(slab, BlockLayout.V2ANormQ), aFrames, aDim, Config.NormEps);
             RmsNormCpu(cmVK, SliceF32(slab, BlockLayout.V2ANormK), vTokens, aDim, Config.NormEps);
-            Ltx2RoPE.ApplySplitRoPECpu(cmAQ, _aRopeCos, _aRopeSin, aFrames, aHeads, aHeadDim);
-            Ltx2RoPE.ApplySplitRoPECpu(cmVK, _vCaRopeCos, _vCaRopeSin, vTokens, aHeads, aHeadDim);
+            Ltx2RoPE.ApplyHeadBandSplitRoPECpu(cmAQ, _aRopeCos, _aRopeSin, aFrames, aHeads, aHeadDim);
+            Ltx2RoPE.ApplyHeadBandSplitRoPECpu(cmVK, _vCaRopeCos, _vCaRopeSin, vTokens, aHeads, aHeadDim);
             AttentionCpu(cmAQ, cmVK, cmVV, cmAAttn, aHeads, aHeadDim, aFrames, vTokens, aScale);
             Proj(slab, BlockLayout.V2AO_W, BlockLayout.V2AO_B, cmAAttn, aQ, aFrames);
 
