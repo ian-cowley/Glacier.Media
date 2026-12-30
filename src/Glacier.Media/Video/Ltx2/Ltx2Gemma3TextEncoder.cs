@@ -205,9 +205,12 @@ public sealed unsafe class Ltx2Gemma3TextEncoder : IDisposable
     public bool IsGpuAccelerated => _gpu != null || _metalCtx != null;
     public bool IsMetalAccelerated => _metalCtx != null && _metalInf != null && _metalLtx != null;
     public bool IsQ4KCacheActive => _slabBasePtr != null && _slabLayout != null;
+    private static bool IsGpuResidentOptIn =>
+        string.Equals(Environment.GetEnvironmentVariable("GLACIER_LTX2_GEMMA_GPU_RESIDENT"), "1", StringComparison.Ordinal);
+
     public bool IsFullGpuResidentActive =>
         IsQ4KCacheActive &&
-        ((_gpu != null && _fnGemmaNorm != IntPtr.Zero && _fnRopeSplit != IntPtr.Zero &&
+        ((IsGpuResidentOptIn && _gpu != null && _fnGemmaNorm != IntPtr.Zero && _fnRopeSplit != IntPtr.Zero &&
           _fnGemmaAttn != IntPtr.Zero && _fnGemmaGeluMul != IntPtr.Zero && _fnVecAdd != IntPtr.Zero) ||
          IsMetalAccelerated);
 
@@ -489,8 +492,9 @@ public sealed unsafe class Ltx2Gemma3TextEncoder : IDisposable
         var mlpOut = new float[checked(seqLen * HiddenSize)];
         float attnScale = 1f / MathF.Sqrt(HeadDim); // query_pre_attn_scalar = 256
 
-        // 2. Fast path: 100% GPU-resident 48-layer Q4_K streaming (zero per-layer sync!)
-        if (IsQ4KCacheActive && _gpu != null &&
+        // 2. Opt-in GPU-resident 48-layer Q4_K streaming (FP32-input GEMM, avoids INT8 Q8_1 flips and FP16 overflow).
+        // Default CUDA/HIP runs the visually verified hybrid Q4_K streaming path below (~2.7 s, cos > 0.999).
+        if (IsQ4KCacheActive && _gpu != null && IsGpuResidentOptIn &&
             _fnGemmaNorm != IntPtr.Zero && _fnRopeSplit != IntPtr.Zero &&
             _fnGemmaAttn != IntPtr.Zero && _fnGemmaGeluMul != IntPtr.Zero && _fnVecAdd != IntPtr.Zero)
         {
@@ -906,8 +910,6 @@ public sealed unsafe class Ltx2Gemma3TextEncoder : IDisposable
 
         IntPtr dX = gpu.AllocateDevice(hBytes);
         IntPtr dH = gpu.AllocateDevice(hBytes);
-        IntPtr dHQ = gpu.AllocateDevice((nuint)((long)seqLen * HiddenSize));
-        IntPtr dHDS = gpu.AllocateDevice((nuint)((long)seqLen * ((HiddenSize + 31) >> 5) * 8L));
         IntPtr dQ = gpu.AllocateDevice(qBytes);
         IntPtr dK = gpu.AllocateDevice(kvBytes);
         IntPtr dV = gpu.AllocateDevice(kvBytes);
@@ -937,7 +939,6 @@ public sealed unsafe class Ltx2Gemma3TextEncoder : IDisposable
         try
         {
             using var streamer = new AsyncBlockStreamer(gpu, (nuint)sb, usePinnedStaging: true);
-            gpu.EnsureMmaQ8ScratchCapacity(streamer.ComputeStream, IntermediateSize, seqLen);
 
             streamer.StreamBlocks(
                 NumLayers,
@@ -949,20 +950,13 @@ public sealed unsafe class Ltx2Gemma3TextEncoder : IDisposable
                     IntPtr dRS = isGlobal ? dGlbS : dLocS;
                     int window = isGlobal ? seqLen : SlidingWindow;
 
+                    // Disable both INT8 Q8_1 (mma_q8) and FP16 WMMA (gemm_q4_k_mma) for Gemma 3 12B:
+                    // massive activation outliers (21k at layer 0 -> 1.5M at layer 47) amplify INT8 rounding
+                    // flips across 48 layers and overflow FP16 (max 65,504). Pure FP32-input gemm_q4_k_batch stays safe.
                     LaunchGemmaRmsNorm(gpu, stream, dX, dSlab + layout.InNormOff, dH, seqLen, HiddenSize);
-                    bool hq = gpu.TryQuantizeInputQ8_1(dH, dHQ, dHDS, HiddenSize, seqLen, stream);
-                    if (hq)
-                    {
-                        gpu.LaunchMatMulBatchPreQuantized(GgufType.Q4_K, dSlab + layout.QOff, IntPtr.Zero, dHQ, dHDS, dH, dQ, HiddenSize, NumQHeads * HeadDim, seqLen, stream: stream);
-                        gpu.LaunchMatMulBatchPreQuantized(GgufType.Q4_K, dSlab + layout.KOff, IntPtr.Zero, dHQ, dHDS, dH, dK, HiddenSize, NumKvHeads * HeadDim, seqLen, stream: stream);
-                        gpu.LaunchMatMulBatchPreQuantized(GgufType.Q4_K, dSlab + layout.VOff, IntPtr.Zero, dHQ, dHDS, dH, dV, HiddenSize, NumKvHeads * HeadDim, seqLen, stream: stream);
-                    }
-                    else
-                    {
-                        gpu.LaunchMatMulBatch(GgufType.Q4_K, dSlab + layout.QOff, IntPtr.Zero, dH, dQ, HiddenSize, NumQHeads * HeadDim, seqLen, stream: stream, allowMmaQ8: true);
-                        gpu.LaunchMatMulBatch(GgufType.Q4_K, dSlab + layout.KOff, IntPtr.Zero, dH, dK, HiddenSize, NumKvHeads * HeadDim, seqLen, stream: stream, allowMmaQ8: true);
-                        gpu.LaunchMatMulBatch(GgufType.Q4_K, dSlab + layout.VOff, IntPtr.Zero, dH, dV, HiddenSize, NumKvHeads * HeadDim, seqLen, stream: stream, allowMmaQ8: true);
-                    }
+                    gpu.LaunchMatMulBatch(GgufType.Q4_K, dSlab + layout.QOff, IntPtr.Zero, dH, dQ, HiddenSize, NumQHeads * HeadDim, seqLen, stream: stream, allowMmaQ8: false, allowWmma: false);
+                    gpu.LaunchMatMulBatch(GgufType.Q4_K, dSlab + layout.KOff, IntPtr.Zero, dH, dK, HiddenSize, NumKvHeads * HeadDim, seqLen, stream: stream, allowMmaQ8: false, allowWmma: false);
+                    gpu.LaunchMatMulBatch(GgufType.Q4_K, dSlab + layout.VOff, IntPtr.Zero, dH, dV, HiddenSize, NumKvHeads * HeadDim, seqLen, stream: stream, allowMmaQ8: false, allowWmma: false);
 
                     LaunchGemmaRmsNorm(gpu, stream, dQ, dSlab + layout.QNormOff, dQ, seqLen * NumQHeads, HeadDim);
                     LaunchGemmaRmsNorm(gpu, stream, dK, dSlab + layout.KNormOff, dK, seqLen * NumKvHeads, HeadDim);
@@ -970,24 +964,15 @@ public sealed unsafe class Ltx2Gemma3TextEncoder : IDisposable
                     LaunchGemmaRopeSplit(gpu, stream, dK, dRC, dRS, seqLen, NumKvHeads, HeadDim);
                     LaunchGemmaAttn(gpu, stream, dQ, dK, dV, dMask, dAttn, seqLen, attnScale, window);
 
-                    gpu.LaunchMatMulBatch(GgufType.Q4_K, dSlab + layout.OOff, IntPtr.Zero, dAttn, dProj, NumQHeads * HeadDim, HiddenSize, seqLen, stream: stream, allowMmaQ8: true);
+                    gpu.LaunchMatMulBatch(GgufType.Q4_K, dSlab + layout.OOff, IntPtr.Zero, dAttn, dProj, NumQHeads * HeadDim, HiddenSize, seqLen, stream: stream, allowMmaQ8: false, allowWmma: false);
                     LaunchGemmaRmsNorm(gpu, stream, dProj, dSlab + layout.PostAttnNormOff, dProj, seqLen, HiddenSize);
                     LaunchGemmaVecAdd(gpu, stream, dX, dProj, seqLen * HiddenSize);
 
                     LaunchGemmaRmsNorm(gpu, stream, dX, dSlab + layout.PreFfNormOff, dH, seqLen, HiddenSize);
-                    bool hq2 = gpu.TryQuantizeInputQ8_1(dH, dHQ, dHDS, HiddenSize, seqLen, stream);
-                    if (hq2)
-                    {
-                        gpu.LaunchMatMulBatchPreQuantized(GgufType.Q4_K, dSlab + layout.GateOff, IntPtr.Zero, dHQ, dHDS, dH, dGate, HiddenSize, IntermediateSize, seqLen, stream: stream);
-                        gpu.LaunchMatMulBatchPreQuantized(GgufType.Q4_K, dSlab + layout.UpOff, IntPtr.Zero, dHQ, dHDS, dH, dUp, HiddenSize, IntermediateSize, seqLen, stream: stream);
-                    }
-                    else
-                    {
-                        gpu.LaunchMatMulBatch(GgufType.Q4_K, dSlab + layout.GateOff, IntPtr.Zero, dH, dGate, HiddenSize, IntermediateSize, seqLen, stream: stream, allowMmaQ8: true);
-                        gpu.LaunchMatMulBatch(GgufType.Q4_K, dSlab + layout.UpOff, IntPtr.Zero, dH, dUp, HiddenSize, IntermediateSize, seqLen, stream: stream, allowMmaQ8: true);
-                    }
+                    gpu.LaunchMatMulBatch(GgufType.Q4_K, dSlab + layout.GateOff, IntPtr.Zero, dH, dGate, HiddenSize, IntermediateSize, seqLen, stream: stream, allowMmaQ8: false, allowWmma: false);
+                    gpu.LaunchMatMulBatch(GgufType.Q4_K, dSlab + layout.UpOff, IntPtr.Zero, dH, dUp, HiddenSize, IntermediateSize, seqLen, stream: stream, allowMmaQ8: false, allowWmma: false);
                     LaunchGemmaGeluMul(gpu, stream, dGate, dUp, seqLen * IntermediateSize);
-                    gpu.LaunchMatMulBatch(GgufType.Q4_K, dSlab + layout.DownOff, IntPtr.Zero, dGate, dMlp, IntermediateSize, HiddenSize, seqLen, stream: stream, allowMmaQ8: true);
+                    gpu.LaunchMatMulBatch(GgufType.Q4_K, dSlab + layout.DownOff, IntPtr.Zero, dGate, dMlp, IntermediateSize, HiddenSize, seqLen, stream: stream, allowMmaQ8: false, allowWmma: false);
                     LaunchGemmaRmsNorm(gpu, stream, dMlp, dSlab + layout.PostFfNormOff, dMlp, seqLen, HiddenSize);
                     LaunchGemmaVecAdd(gpu, stream, dX, dMlp, seqLen * HiddenSize);
 
@@ -1021,7 +1006,7 @@ public sealed unsafe class Ltx2Gemma3TextEncoder : IDisposable
         }
         finally
         {
-            gpu.FreeDevice(dX); gpu.FreeDevice(dH); gpu.FreeDevice(dHQ); gpu.FreeDevice(dHDS);
+            gpu.FreeDevice(dX); gpu.FreeDevice(dH);
             gpu.FreeDevice(dQ); gpu.FreeDevice(dK); gpu.FreeDevice(dV);
             gpu.FreeDevice(dAttn); gpu.FreeDevice(dProj);
             gpu.FreeDevice(dGate); gpu.FreeDevice(dUp); gpu.FreeDevice(dMlp);
@@ -1091,10 +1076,11 @@ public sealed unsafe class Ltx2Gemma3TextEncoder : IDisposable
                 ctx.BeginBatch();
                 try
                 {
+                    // Keep Gemma 3 12B activations in FP32 on Metal (avoid FP16 overflow on >65,504 outliers)
                     ltx.GemmaRmsNorm(sX, curSlab.SubSlice((nuint)layout.InNormOff, (nuint)(HiddenSize * 4)), sH, seqLen, HiddenSize, RmsEps);
-                    inf.LinearGemm(GgufType.Q4_K, curSlab.SubSlice((nuint)layout.QOff, (nuint)layout.QBytes), sH, ctx.DummySlice, sQ, (uint)seqLen, NumQHeads * HeadDim, HiddenSize, useFp16TensorCore: true);
-                    inf.LinearGemm(GgufType.Q4_K, curSlab.SubSlice((nuint)layout.KOff, (nuint)layout.KBytes), sH, ctx.DummySlice, sK, (uint)seqLen, NumKvHeads * HeadDim, HiddenSize, useFp16TensorCore: true);
-                    inf.LinearGemm(GgufType.Q4_K, curSlab.SubSlice((nuint)layout.VOff, (nuint)layout.VBytes), sH, ctx.DummySlice, sV, (uint)seqLen, NumKvHeads * HeadDim, HiddenSize, useFp16TensorCore: true);
+                    inf.LinearGemm(GgufType.Q4_K, curSlab.SubSlice((nuint)layout.QOff, (nuint)layout.QBytes), sH, ctx.DummySlice, sQ, (uint)seqLen, NumQHeads * HeadDim, HiddenSize, useFp16TensorCore: false);
+                    inf.LinearGemm(GgufType.Q4_K, curSlab.SubSlice((nuint)layout.KOff, (nuint)layout.KBytes), sH, ctx.DummySlice, sK, (uint)seqLen, NumKvHeads * HeadDim, HiddenSize, useFp16TensorCore: false);
+                    inf.LinearGemm(GgufType.Q4_K, curSlab.SubSlice((nuint)layout.VOff, (nuint)layout.VBytes), sH, ctx.DummySlice, sV, (uint)seqLen, NumKvHeads * HeadDim, HiddenSize, useFp16TensorCore: false);
 
                     ltx.GemmaRmsNorm(sQ, curSlab.SubSlice((nuint)layout.QNormOff, (nuint)(HeadDim * 4)), sQ, seqLen * NumQHeads, HeadDim, RmsEps);
                     ltx.GemmaRmsNorm(sK, curSlab.SubSlice((nuint)layout.KNormOff, (nuint)(HeadDim * 4)), sK, seqLen * NumKvHeads, HeadDim, RmsEps);
@@ -1102,15 +1088,15 @@ public sealed unsafe class Ltx2Gemma3TextEncoder : IDisposable
                     ltx.RopeSplit(sK, sRC, sRS, seqLen, NumKvHeads, HeadDim);
                     ltx.GemmaCausalGqaAttn(sQ, sK, sV, sMask, sAttn, seqLen, NumQHeads, NumKvHeads, HeadDim, attnScale, window);
 
-                    inf.LinearGemm(GgufType.Q4_K, curSlab.SubSlice((nuint)layout.OOff, (nuint)layout.OBytes), sAttn, ctx.DummySlice, sProj, (uint)seqLen, HiddenSize, NumQHeads * HeadDim, useFp16TensorCore: true);
+                    inf.LinearGemm(GgufType.Q4_K, curSlab.SubSlice((nuint)layout.OOff, (nuint)layout.OBytes), sAttn, ctx.DummySlice, sProj, (uint)seqLen, HiddenSize, NumQHeads * HeadDim, useFp16TensorCore: false);
                     ltx.GemmaRmsNorm(sProj, curSlab.SubSlice((nuint)layout.PostAttnNormOff, (nuint)(HiddenSize * 4)), sProj, seqLen, HiddenSize, RmsEps);
                     ltx.VecAdd(sX, sProj, seqLen * HiddenSize);
 
                     ltx.GemmaRmsNorm(sX, curSlab.SubSlice((nuint)layout.PreFfNormOff, (nuint)(HiddenSize * 4)), sH, seqLen, HiddenSize, RmsEps);
-                    inf.LinearGemm(GgufType.Q4_K, curSlab.SubSlice((nuint)layout.GateOff, (nuint)layout.GateBytes), sH, ctx.DummySlice, sGate, (uint)seqLen, IntermediateSize, HiddenSize, useFp16TensorCore: true);
-                    inf.LinearGemm(GgufType.Q4_K, curSlab.SubSlice((nuint)layout.UpOff, (nuint)layout.UpBytes), sH, ctx.DummySlice, sUp, (uint)seqLen, IntermediateSize, HiddenSize, useFp16TensorCore: true);
+                    inf.LinearGemm(GgufType.Q4_K, curSlab.SubSlice((nuint)layout.GateOff, (nuint)layout.GateBytes), sH, ctx.DummySlice, sGate, (uint)seqLen, IntermediateSize, HiddenSize, useFp16TensorCore: false);
+                    inf.LinearGemm(GgufType.Q4_K, curSlab.SubSlice((nuint)layout.UpOff, (nuint)layout.UpBytes), sH, ctx.DummySlice, sUp, (uint)seqLen, IntermediateSize, HiddenSize, useFp16TensorCore: false);
                     ltx.GemmaGeluMul(sGate, sUp, seqLen * IntermediateSize);
-                    inf.LinearGemm(GgufType.Q4_K, curSlab.SubSlice((nuint)layout.DownOff, (nuint)layout.DownBytes), sGate, ctx.DummySlice, sMlp, (uint)seqLen, HiddenSize, IntermediateSize, useFp16TensorCore: true);
+                    inf.LinearGemm(GgufType.Q4_K, curSlab.SubSlice((nuint)layout.DownOff, (nuint)layout.DownBytes), sGate, ctx.DummySlice, sMlp, (uint)seqLen, HiddenSize, IntermediateSize, useFp16TensorCore: false);
                     ltx.GemmaRmsNorm(sMlp, curSlab.SubSlice((nuint)layout.PostFfNormOff, (nuint)(HiddenSize * 4)), sMlp, seqLen, HiddenSize, RmsEps);
                     ltx.VecAdd(sX, sMlp, seqLen * HiddenSize);
 
