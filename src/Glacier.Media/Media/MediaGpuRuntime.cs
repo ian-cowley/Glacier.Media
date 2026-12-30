@@ -159,6 +159,8 @@ public sealed unsafe class MediaGpuRuntime : IDisposable
 
     private readonly SharedBackend _backend;
     private readonly bool _isShared;
+    private readonly Lock _mmaQ8Lock = new();
+    private readonly Dictionary<IntPtr, (IntPtr DQ, nuint QCap, IntPtr DDS, nuint DsCap)> _mmaQ8Scratch = new();
     private int _disposed;
 
     private MediaGpuRuntime(SharedBackend backend, bool isShared)
@@ -442,53 +444,42 @@ public sealed unsafe class MediaGpuRuntime : IDisposable
             {
                 nuint qBytes = (nuint)((long)batchSize * nCols);
                 nuint dsBytes = (nuint)((long)batchSize * ((nCols + 31) >> 5) * 8L);
-                var (dQ8Q, qCap) = _backend.BufferPool.Rent(qBytes);
-                var (dQ8DS, dsCap) = _backend.BufferPool.Rent(dsBytes);
-                try
-                {
-                    int localK = nCols;
-                    int localM = nRows;
-                    int localB = batchSize;
+                // Per-stream persistent scratch buffers preserve strict FIFO GPU ordering
+                // with zero host-side StreamSynchronize stalls between GEMM layers.
+                var (dQ8Q, dQ8DS) = EnsureMmaQ8Scratch(stream, qBytes, dsBytes);
+                int localK = nCols;
+                int localM = nRows;
+                int localB = batchSize;
 
-                    void** qArgs = stackalloc void*[5];
-                    qArgs[0] = &dX;
-                    qArgs[1] = &dQ8Q;
-                    qArgs[2] = &dQ8DS;
-                    qArgs[3] = &localK;
-                    qArgs[4] = &localB;
+                void** qArgs = stackalloc void*[5];
+                qArgs[0] = &dX;
+                qArgs[1] = &dQ8Q;
+                qArgs[2] = &dQ8DS;
+                qArgs[3] = &localK;
+                qArgs[4] = &localB;
 
-                    LaunchKernel(
-                        _backend.FnQuantQ8_1Batch,
-                        (uint)(((nCols >> 5) + 31) / 32), (uint)batchSize, 1,
-                        256, 1, 1,
-                        0, stream, (IntPtr)qArgs, "quantize_q8_1_batch");
+                LaunchKernel(
+                    _backend.FnQuantQ8_1Batch,
+                    (uint)(((nCols >> 5) + 31) / 32), (uint)batchSize, 1,
+                    256, 1, 1,
+                    0, stream, (IntPtr)qArgs, "quantize_q8_1_batch");
 
-                    void** mArgs = stackalloc void*[9];
-                    mArgs[0] = &dY;
-                    mArgs[1] = &dQ8Q;
-                    mArgs[2] = &dQ8DS;
-                    mArgs[3] = &dW;
-                    mArgs[4] = &localK;
-                    mArgs[5] = &localM;
-                    mArgs[6] = &localB;
-                    mArgs[7] = &dB;
-                    mArgs[8] = &dResidual;
+                void** mArgs = stackalloc void*[9];
+                mArgs[0] = &dY;
+                mArgs[1] = &dQ8Q;
+                mArgs[2] = &dQ8DS;
+                mArgs[3] = &dW;
+                mArgs[4] = &localK;
+                mArgs[5] = &localM;
+                mArgs[6] = &localB;
+                mArgs[7] = &dB;
+                mArgs[8] = &dResidual;
 
-                    LaunchKernel(
-                        fnMmaQ8,
-                        (uint)((nRows + 127) / 128), (uint)((batchSize + 63) / 64), 1,
-                        256, 1, 1,
-                        0, stream, (IntPtr)mArgs, $"gemm_{weightType}_mma_q8");
-                }
-                finally
-                {
-                    // Synchronize before returning pooled scratch to avoid reuse hazards on concurrent callers
-                    // when stream is non-default; on the default synchronous stream FIFO ordering holds cleanly.
-                    if (stream != IntPtr.Zero)
-                        _backend.Driver.Check(_backend.Driver.StreamSynchronize(stream), "StreamSynchronize(mma_q8)");
-                    _backend.BufferPool.Return(dQ8Q, qCap);
-                    _backend.BufferPool.Return(dQ8DS, dsCap);
-                }
+                LaunchKernel(
+                    fnMmaQ8,
+                    (uint)((nRows + 127) / 128), (uint)((batchSize + 63) / 64), 1,
+                    256, 1, 1,
+                    0, stream, (IntPtr)mArgs, $"gemm_{weightType}_mma_q8");
                 return;
             }
         }
@@ -592,6 +583,41 @@ public sealed unsafe class MediaGpuRuntime : IDisposable
         }
     }
 
+    private (IntPtr DQ, IntPtr DDS) EnsureMmaQ8Scratch(IntPtr stream, nuint qBytes, nuint dsBytes)
+    {
+        lock (_mmaQ8Lock)
+        {
+            _mmaQ8Scratch.TryGetValue(stream, out var cur);
+            if (cur.QCap >= qBytes && cur.DsCap >= dsBytes)
+                return (cur.DQ, cur.DDS);
+
+            // Wait for any in-flight kernel on this stream before freeing an undersized scratch buffer.
+            if (cur.DQ != IntPtr.Zero || cur.DDS != IntPtr.Zero)
+            {
+                _backend.Driver.MakeCurrent();
+                if (stream != IntPtr.Zero)
+                    _backend.Driver.StreamSynchronize(stream);
+                else
+                    _backend.Driver.Synchronize();
+            }
+
+            if (cur.QCap < qBytes)
+            {
+                if (cur.DQ != IntPtr.Zero)
+                    _backend.BufferPool.Return(cur.DQ, cur.QCap);
+                (cur.DQ, cur.QCap) = _backend.BufferPool.Rent(qBytes);
+            }
+            if (cur.DsCap < dsBytes)
+            {
+                if (cur.DDS != IntPtr.Zero)
+                    _backend.BufferPool.Return(cur.DDS, cur.DsCap);
+                (cur.DDS, cur.DsCap) = _backend.BufferPool.Rent(dsBytes);
+            }
+            _mmaQ8Scratch[stream] = cur;
+            return (cur.DQ, cur.DDS);
+        }
+    }
+
     private void ThrowIfDisposed()
     {
         if (Volatile.Read(ref _disposed) != 0)
@@ -602,6 +628,18 @@ public sealed unsafe class MediaGpuRuntime : IDisposable
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return;
+
+        lock (_mmaQ8Lock)
+        {
+            foreach (var kv in _mmaQ8Scratch)
+            {
+                if (kv.Value.DQ != IntPtr.Zero)
+                    _backend.BufferPool.Return(kv.Value.DQ, kv.Value.QCap);
+                if (kv.Value.DDS != IntPtr.Zero)
+                    _backend.BufferPool.Return(kv.Value.DDS, kv.Value.DsCap);
+            }
+            _mmaQ8Scratch.Clear();
+        }
 
         if (!_isShared)
         {

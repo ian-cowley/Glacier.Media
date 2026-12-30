@@ -43,10 +43,10 @@ public sealed unsafe partial class Ltx2DiT
                 DVAttn = AllocF32(vTokens * vDim); DVFfn = AllocF32(vTokens * cfg.VideoFfnDim);
                 DCmVQ = AllocF32(vTokens * aDim); DCmVAttn = AllocF32(vTokens * aDim);
                 DCmVK = AllocF32(vTokens * aDim); DCmVV = AllocF32(vTokens * aDim);
-                DVRopeCos = AllocF32(vTokens * (cfg.AttentionHeadDim / 2));
-                DVRopeSin = AllocF32(vTokens * (cfg.AttentionHeadDim / 2));
-                DVCaRopeCos = AllocF32(vTokens * (cfg.AudioAttentionHeadDim / 2));
-                DVCaRopeSin = AllocF32(vTokens * (cfg.AudioAttentionHeadDim / 2));
+                DVRopeCos = AllocF32(vTokens * (vDim / 2));
+                DVRopeSin = AllocF32(vTokens * (vDim / 2));
+                DVCaRopeCos = AllocF32(vTokens * (aDim / 2));
+                DVCaRopeSin = AllocF32(vTokens * (aDim / 2));
             }
 
             if (aFrames > AudioCap)
@@ -58,8 +58,8 @@ public sealed unsafe partial class Ltx2DiT
                 DAAttn = AllocF32(aFrames * aDim); DAFfn = AllocF32(aFrames * cfg.AudioFfnDim);
                 DCmAK = AllocF32(aFrames * aDim); DCmAV = AllocF32(aFrames * aDim);
                 DCmAQ = AllocF32(aFrames * aDim); DCmAAttn = AllocF32(aFrames * aDim);
-                DARopeCos = AllocF32(aFrames * (cfg.AudioAttentionHeadDim / 2));
-                DARopeSin = AllocF32(aFrames * (cfg.AudioAttentionHeadDim / 2));
+                DARopeCos = AllocF32(aFrames * (aDim / 2));
+                DARopeSin = AllocF32(aFrames * (aDim / 2));
             }
 
             if (vTxtTokens > VTxtCap)
@@ -126,7 +126,7 @@ public sealed unsafe partial class Ltx2DiT
             _fnAdaLn = gpu.GetFunction("flux_adaln_kernel");
             _fnResidualGated = gpu.GetFunction("flux_residual_gated");
             _fnVecAdd = gpu.GetFunction("vec_add_kernel");
-            _fnRopeSplit = gpu.TryGetFunction("rope_split_in_vram");
+            _fnRopeSplit = gpu.TryGetFunction("rope_split_headband_in_vram");
 
             streamer = new AsyncBlockStreamer(gpu, (nuint)BlockLayout.TotalBytes, usePinnedStaging: false);
             _gpu = gpu; _streamer = streamer; _gpuWs = new GpuWorkspace(gpu);
@@ -343,18 +343,18 @@ public sealed unsafe partial class Ltx2DiT
             uint blockDim = (uint)Math.Min(64, Math.Max(1, headDim / 2));
             void** a = stackalloc void*[6];
             a[0] = &dQk; a[1] = &dCos; a[2] = &dSin; a[3] = &t; a[4] = &h; a[5] = &hd;
-            gpu.LaunchKernel(_fnRopeSplit, (uint)tokens, (uint)heads, 1, blockDim, 1, 1, 0, stream, (IntPtr)a, "rope_split_in_vram");
+            gpu.LaunchKernel(_fnRopeSplit, (uint)tokens, (uint)heads, 1, blockDim, 1, 1, 0, stream, (IntPtr)a, "rope_split_headband_in_vram");
             return;
         }
 
-        // Legacy fallback if running against an older CUBIN lacking rope_split_in_vram
+        // Legacy fallback if running against an older CUBIN lacking rope_split_headband_in_vram
         int count = tokens * heads * headDim;
         nuint bytes = (nuint)(count * sizeof(float));
         gpu.Driver.Check(gpu.Driver.StreamSynchronize(stream), "Sync(before split RoPE fallback)");
         fixed (float* p = hostFallbackBuf!)
         {
             gpu.CopyToHost((IntPtr)p, dQk, bytes);
-            Ltx2RoPE.ApplySplitRoPECpu(hostFallbackBuf.AsSpan(0, count), cosHost, sinHost, tokens, heads, headDim);
+            Ltx2RoPE.ApplyHeadBandSplitRoPECpu(hostFallbackBuf.AsSpan(0, count), cosHost, sinHost, tokens, heads, headDim);
             gpu.CopyToDevice(dQk, (IntPtr)p, bytes);
         }
     }

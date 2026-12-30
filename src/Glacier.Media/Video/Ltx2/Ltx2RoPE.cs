@@ -154,4 +154,259 @@ public static class Ltx2RoPE
             }
         }
     }
+
+    /// <summary>
+    /// Applies exact head-banded split RoPE in-place where <paramref name="cos"/> / <paramref name="sin"/>
+    /// have shape <c>[numTokens, numHeads, headDim / 2]</c> matching Lightricks LTX-2.
+    /// </summary>
+    public static void ApplyHeadBandSplitRoPECpu(
+        Span<float> qk,
+        ReadOnlySpan<float> cos,
+        ReadOnlySpan<float> sin,
+        int numTokens,
+        int numHeads,
+        int headDim)
+    {
+        int half = headDim / 2;
+        for (int t = 0; t < numTokens; t++)
+        {
+            for (int h = 0; h < numHeads; h++)
+            {
+                int cBase = (t * numHeads + h) * half;
+                int hBase = (t * numHeads + h) * headDim;
+                for (int i = 0; i < half; i++)
+                {
+                    float x0 = qk[hBase + i];
+                    float x1 = qk[hBase + half + i];
+                    float c = cos[cBase + i];
+                    float s = sin[cBase + i];
+                    qk[hBase + i] = x0 * c - x1 * s;
+                    qk[hBase + half + i] = x1 * c + x0 * s;
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Exact Lightricks <c>LTX2AudioVideoRotaryPosEmbed</c> 3D video split RoPE over <c>innerDim</c>
+    /// with pixel/second patch midpoints, FP64 <c>linspace(0, 1)</c> frequencies, <c>(t, h, w)</c>
+    /// interleaving, leading identity padding, and head-banded output <c>[vTokens, numHeads, headDim / 2]</c>.
+    /// </summary>
+    public static (float[] Cos, float[] Sin) BuildExactVideo3D(
+        int vFrames,
+        int vH,
+        int vW,
+        int numHeads,
+        int headDim,
+        double theta = 10000.0,
+        double baseNumFrames = 20.0,
+        double baseHeight = 2048.0,
+        double baseWidth = 2048.0,
+        int temporalScale = 8,
+        int spatialScale = 32,
+        int causalOffset = 1,
+        double fps = 24.0,
+        bool doublePrecision = true)
+    {
+        int innerDim = numHeads * headDim;
+        int expectedFreqs = innerDim / 2;
+        int numPosDims = 3;
+        int steps = innerDim / (2 * numPosDims);
+        int padSize = expectedFreqs - steps * numPosDims;
+        int vTokens = checked(vFrames * vH * vW);
+
+        double[] freqs = BuildExactFreqs(steps, theta, doublePrecision);
+        var cos = new float[checked(vTokens * expectedFreqs)];
+        var sin = new float[checked(vTokens * expectedFreqs)];
+
+        int tok = 0;
+        for (int f = 0; f < vFrames; f++)
+        {
+            double tStart = Math.Max(0.0, f * temporalScale + causalOffset - temporalScale) / fps;
+            double tEnd = Math.Max(0.0, (f + 1) * temporalScale + causalOffset - temporalScale) / fps;
+            double gt = ((tStart + tEnd) * 0.5) / baseNumFrames;
+            double sT = gt * 2.0 - 1.0;
+
+            for (int y = 0; y < vH; y++)
+            {
+                double gy = ((y + 0.5) * spatialScale) / baseHeight;
+                double sY = gy * 2.0 - 1.0;
+
+                for (int x = 0; x < vW; x++)
+                {
+                    double gx = ((x + 0.5) * spatialScale) / baseWidth;
+                    double sX = gx * 2.0 - 1.0;
+
+                    int row = tok * expectedFreqs;
+                    for (int p = 0; p < padSize; p++)
+                    {
+                        cos[row + p] = 1f;
+                        sin[row + p] = 0f;
+                    }
+                    int col = padSize;
+                    for (int i = 0; i < steps; i++)
+                    {
+                        double fq = freqs[i];
+                        double aT = sT * fq;
+                        double aY = sY * fq;
+                        double aX = sX * fq;
+                        cos[row + col] = (float)Math.Cos(aT); sin[row + col] = (float)Math.Sin(aT); col++;
+                        cos[row + col] = (float)Math.Cos(aY); sin[row + col] = (float)Math.Sin(aY); col++;
+                        cos[row + col] = (float)Math.Cos(aX); sin[row + col] = (float)Math.Sin(aX); col++;
+                    }
+                    tok++;
+                }
+            }
+        }
+        return (cos, sin);
+    }
+
+    /// <summary>
+    /// Exact Lightricks 1D temporal split RoPE for video tokens in cross-modal A2V/V2A attention.
+    /// Each video token receives its frame's temporal midpoint in seconds (repeated across <c>vH * vW</c>).
+    /// Output shape: <c>[vFrames * vH * vW, audioHeads, audioHeadDim / 2]</c>.
+    /// </summary>
+    public static (float[] Cos, float[] Sin) BuildExactVideoCrossAttn1D(
+        int vFrames,
+        int vH,
+        int vW,
+        int audioHeads,
+        int audioHeadDim,
+        double theta = 10000.0,
+        double baseNumFrames = 20.0,
+        int temporalScale = 8,
+        int causalOffset = 1,
+        double fps = 24.0,
+        bool doublePrecision = true)
+    {
+        int innerDim = audioHeads * audioHeadDim;
+        int expectedFreqs = innerDim / 2;
+        int steps = innerDim / 2;
+        int padSize = expectedFreqs - steps;
+        int vTokens = checked(vFrames * vH * vW);
+        int spatial = vH * vW;
+
+        double[] freqs = BuildExactFreqs(steps, theta, doublePrecision);
+        var cos = new float[checked(vTokens * expectedFreqs)];
+        var sin = new float[checked(vTokens * expectedFreqs)];
+
+        for (int f = 0; f < vFrames; f++)
+        {
+            double tStart = Math.Max(0.0, f * temporalScale + causalOffset - temporalScale) / fps;
+            double tEnd = Math.Max(0.0, (f + 1) * temporalScale + causalOffset - temporalScale) / fps;
+            double gt = ((tStart + tEnd) * 0.5) / baseNumFrames;
+            double sT = gt * 2.0 - 1.0;
+
+            int firstRow = f * spatial * expectedFreqs;
+            for (int p = 0; p < padSize; p++) { cos[firstRow + p] = 1f; sin[firstRow + p] = 0f; }
+            for (int i = 0; i < steps; i++)
+            {
+                double ang = sT * freqs[i];
+                cos[firstRow + padSize + i] = (float)Math.Cos(ang);
+                sin[firstRow + padSize + i] = (float)Math.Sin(ang);
+            }
+            for (int sp = 1; sp < spatial; sp++)
+            {
+                int dst = (f * spatial + sp) * expectedFreqs;
+                Array.Copy(cos, firstRow, cos, dst, expectedFreqs);
+                Array.Copy(sin, firstRow, sin, dst, expectedFreqs);
+            }
+        }
+        return (cos, sin);
+    }
+
+    /// <summary>
+    /// Exact Lightricks 1D temporal split RoPE for audio tokens in seconds, head-banded over <c>audioInnerDim</c>.
+    /// Output shape: <c>[aFrames, audioHeads, audioHeadDim / 2]</c>.
+    /// </summary>
+    public static (float[] Cos, float[] Sin) BuildExactAudio1D(
+        int aFrames,
+        int audioHeads,
+        int audioHeadDim,
+        double theta = 10000.0,
+        double baseNumFrames = 20.0,
+        int audioScaleFactor = 4,
+        int hopLength = 160,
+        int samplingRate = 16000,
+        int causalOffset = 1,
+        bool doublePrecision = true)
+    {
+        int innerDim = audioHeads * audioHeadDim;
+        int expectedFreqs = innerDim / 2;
+        int steps = innerDim / 2;
+        int padSize = expectedFreqs - steps;
+
+        double[] freqs = BuildExactFreqs(steps, theta, doublePrecision);
+        var cos = new float[checked(aFrames * expectedFreqs)];
+        var sin = new float[checked(aFrames * expectedFreqs)];
+
+        for (int f = 0; f < aFrames; f++)
+        {
+            double mel0 = Math.Max(0.0, f * audioScaleFactor + causalOffset - audioScaleFactor);
+            double mel1 = Math.Max(0.0, (f + 1) * audioScaleFactor + causalOffset - audioScaleFactor);
+            double s0 = mel0 * hopLength / samplingRate;
+            double s1 = mel1 * hopLength / samplingRate;
+            double gt = ((s0 + s1) * 0.5) / baseNumFrames;
+            double sT = gt * 2.0 - 1.0;
+
+            int row = f * expectedFreqs;
+            for (int p = 0; p < padSize; p++) { cos[row + p] = 1f; sin[row + p] = 0f; }
+            for (int i = 0; i < steps; i++)
+            {
+                double ang = sT * freqs[i];
+                cos[row + padSize + i] = (float)Math.Cos(ang);
+                sin[row + padSize + i] = (float)Math.Sin(ang);
+            }
+        }
+        return (cos, sin);
+    }
+
+    /// <summary>
+    /// Exact Lightricks <c>LTX2RotaryPosEmbed1d</c> for text connectors (<c>base_seq_len=4096</c>).
+    /// Output shape: <c>[seqLen, numHeads, headDim / 2]</c>.
+    /// </summary>
+    public static (float[] Cos, float[] Sin) BuildExactConnector1D(
+        int seqLen,
+        int numHeads,
+        int headDim,
+        int baseSeqLen = 4096,
+        double theta = 10000.0,
+        bool doublePrecision = true)
+    {
+        int innerDim = numHeads * headDim;
+        int expectedFreqs = innerDim / 2;
+        int steps = innerDim / 2;
+        int padSize = expectedFreqs - steps;
+
+        double[] freqs = BuildExactFreqs(steps, theta, doublePrecision);
+        var cos = new float[checked(seqLen * expectedFreqs)];
+        var sin = new float[checked(seqLen * expectedFreqs)];
+
+        for (int t = 0; t < seqLen; t++)
+        {
+            double g = (double)t / baseSeqLen;
+            double s = g * 2.0 - 1.0;
+            int row = t * expectedFreqs;
+            for (int p = 0; p < padSize; p++) { cos[row + p] = 1f; sin[row + p] = 0f; }
+            for (int i = 0; i < steps; i++)
+            {
+                double ang = s * freqs[i];
+                cos[row + padSize + i] = (float)Math.Cos(ang);
+                sin[row + padSize + i] = (float)Math.Sin(ang);
+            }
+        }
+        return (cos, sin);
+    }
+
+    private static double[] BuildExactFreqs(int steps, double theta, bool doublePrecision)
+    {
+        var freqs = new double[steps];
+        for (int i = 0; i < steps; i++)
+        {
+            double t = steps > 1 ? (double)i / (steps - 1) : 0.0;
+            double pow = doublePrecision ? Math.Pow(theta, t) : (float)Math.Pow(theta, t);
+            freqs[i] = (float)(pow * (Math.PI * 0.5));
+        }
+        return freqs;
+    }
 }

@@ -123,6 +123,13 @@ public sealed class Ltx2GenerationPipeline : IDisposable
     public Ltx2WeightPrecision WeightPrecision => DiT.WeightPrecision;
     public ulong PeakStreamVramBytes => DiT.PeakStreamVramBytes;
 
+    public bool HasTrainedDecoders => _realVideoVae != null && _realAudioVocoder != null;
+    public bool HasTrainedTextEncoder => _gemma3 != null && _connectors != null;
+
+    private readonly Ltx2Gemma3TextEncoder? _gemma3;
+    private readonly Ltx2TextConnectors? _connectors;
+    private readonly Ltx2RealVideoVaeDecoder? _realVideoVae;
+    private readonly Ltx2RealAudioVaeVocoder? _realAudioVocoder;
     private readonly bool _ownsDiT;
     private bool _disposed;
 
@@ -133,7 +140,11 @@ public sealed class Ltx2GenerationPipeline : IDisposable
         Ltx2LatentUpsampler? upsampler = null,
         Ltx2AudioVaeVocoder? audioVocoder = null,
         int promptCacheSize = 16,
-        bool ownsDiT = true)
+        bool ownsDiT = true,
+        Ltx2Gemma3TextEncoder? gemma3 = null,
+        Ltx2TextConnectors? connectors = null,
+        Ltx2RealVideoVaeDecoder? realVideoVae = null,
+        Ltx2RealAudioVaeVocoder? realAudioVocoder = null)
     {
         ArgumentNullException.ThrowIfNull(config);
         ArgumentNullException.ThrowIfNull(dit);
@@ -144,19 +155,26 @@ public sealed class Ltx2GenerationPipeline : IDisposable
         AudioVocoder = audioVocoder ?? new Ltx2AudioVaeVocoder(config.Vocoder);
         PromptCache = new Ltx2PromptEmbedCache(promptCacheSize);
         _ownsDiT = ownsDiT;
+        _gemma3 = gemma3;
+        _connectors = connectors;
+        _realVideoVae = realVideoVae;
+        _realAudioVocoder = realAudioVocoder;
     }
 
     /// <summary>
     /// Opens a Hugging Face <c>Lightricks/LTX-2</c> snapshot directory using zero-copy sharded safetensors mmap,
-    /// optionally fuses a distilled LoRA checkpoint in float32 prior to Q4_0/Q8_0/BF16 quantization,
-    /// and initializes the dual-stream <see cref="Ltx2DiT"/> across CUDA/HIP or CPU SIMD.
+    /// optionally fuses a distilled LoRA checkpoint in float32 prior to Q4_K/Q8_0/Q4_0/BF16 quantization,
+    /// loads the real trained Gemma 3 12B text encoder, text connectors, video VAE, audio VAE, and HiFi-GAN vocoder
+    /// when present on disk, and initializes the dual-stream <see cref="Ltx2DiT"/> across CUDA/HIP or CPU SIMD.
     /// </summary>
     public static Ltx2GenerationPipeline LoadFromDirectory(
         string modelDir,
-        Ltx2WeightPrecision precision = Ltx2WeightPrecision.Q4_0,
+        Ltx2WeightPrecision precision = Ltx2WeightPrecision.Q4_K,
         string? distilledLoraPath = null,
         MediaDevicePreference devicePreference = MediaDevicePreference.Auto,
-        int promptCacheSize = 16)
+        int promptCacheSize = 16,
+        string? slabCachePath = null,
+        bool loadRealTextAndDecoders = true)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(modelDir);
         if (!Directory.Exists(modelDir))
@@ -167,21 +185,60 @@ public sealed class Ltx2GenerationPipeline : IDisposable
         if (!Directory.Exists(txDir))
             throw new DirectoryNotFoundException($"LTX-2 transformer shard directory not found: '{txDir}'.");
 
-        string? resolvedLora = distilledLoraPath;
-        if (string.IsNullOrWhiteSpace(resolvedLora))
+        Ltx2DiT dit;
+        if (!string.IsNullOrWhiteSpace(slabCachePath) && File.Exists(slabCachePath))
         {
-            string autoLora = Path.Combine(modelDir, "ltx-2-19b-distilled-lora-384.safetensors");
-            if (File.Exists(autoLora))
-                resolvedLora = autoLora;
+            dit = Ltx2DiT.LoadFromSlabCache(cfg.Transformer, slabCachePath, precision, devicePreference);
+        }
+        else
+        {
+            string? resolvedLora = distilledLoraPath;
+            if (string.IsNullOrWhiteSpace(resolvedLora))
+            {
+                string autoLora = Path.Combine(modelDir, "ltx-2-19b-distilled-lora-384.safetensors");
+                if (File.Exists(autoLora))
+                    resolvedLora = autoLora;
+            }
+
+            using var store = ShardedSafetensorsStore.Open(txDir);
+            using var loraStore = !string.IsNullOrWhiteSpace(resolvedLora) && File.Exists(resolvedLora)
+                ? ShardedSafetensorsStore.Open(resolvedLora)
+                : null;
+
+            dit = Ltx2DiT.LoadFromStore(cfg.Transformer, store, precision, loraStore, devicePreference);
+            if (!string.IsNullOrWhiteSpace(slabCachePath))
+            {
+                Ltx2SlabCacheFile.Save(slabCachePath, dit);
+                dit.Dispose();
+                dit = Ltx2DiT.LoadFromSlabCache(cfg.Transformer, slabCachePath, precision, devicePreference);
+            }
         }
 
-        using var store = ShardedSafetensorsStore.Open(txDir);
-        using var loraStore = !string.IsNullOrWhiteSpace(resolvedLora) && File.Exists(resolvedLora)
-            ? ShardedSafetensorsStore.Open(resolvedLora)
-            : null;
+        Ltx2Gemma3TextEncoder? gemma3 = null;
+        Ltx2TextConnectors? connectors = null;
+        Ltx2RealVideoVaeDecoder? realVae = null;
+        Ltx2RealAudioVaeVocoder? realAudio = null;
+        if (loadRealTextAndDecoders)
+        {
+            string teDir = Path.Combine(modelDir, "text_encoder");
+            string connDir = Path.Combine(modelDir, "connectors");
+            string vaeDir = Path.Combine(modelDir, "vae");
+            string aVaeDir = Path.Combine(modelDir, "audio_vae");
+            string vocDir = Path.Combine(modelDir, "vocoder");
 
-        var dit = Ltx2DiT.LoadFromStore(cfg.Transformer, store, precision, loraStore, devicePreference);
-        return new Ltx2GenerationPipeline(cfg, dit, promptCacheSize: promptCacheSize, ownsDiT: true);
+            if (Directory.Exists(teDir) && File.Exists(Path.Combine(modelDir, "tokenizer", "tokenizer.json")))
+                gemma3 = Ltx2Gemma3TextEncoder.LoadFromDirectory(modelDir, devicePreference);
+            if (Directory.Exists(connDir))
+                connectors = Ltx2TextConnectors.LoadFromDirectory(connDir, cfg.Connectors);
+            if (Directory.Exists(vaeDir))
+                realVae = Ltx2RealVideoVaeDecoder.LoadFromDirectory(vaeDir, cfg.VideoVae, devicePreference);
+            if (Directory.Exists(aVaeDir) && Directory.Exists(vocDir))
+                realAudio = Ltx2RealAudioVaeVocoder.LoadFromDirectories(aVaeDir, vocDir, cfg.AudioVae, cfg.Vocoder);
+        }
+
+        return new Ltx2GenerationPipeline(
+            cfg, dit, promptCacheSize: promptCacheSize, ownsDiT: true,
+            gemma3: gemma3, connectors: connectors, realVideoVae: realVae, realAudioVocoder: realAudio);
     }
 
     /// <summary>
@@ -229,12 +286,23 @@ public sealed class Ltx2GenerationPipeline : IDisposable
         {
             LastPromptCacheHit = true;
             LastEncodeMilliseconds = 0.0;
+            txtTokens = vCtx.Length / Math.Max(1, Config.Transformer.CaptionChannels);
         }
         else
         {
             var encSw = Stopwatch.StartNew();
-            vCtx = EncodeDeterministicPrompt(prompt, txtTokens, Config.Transformer.CaptionChannels, salt: 11);
-            aCtx = EncodeDeterministicPrompt(prompt, txtTokens, Config.Transformer.CaptionChannels, salt: 29);
+            if (_gemma3 != null && _connectors != null)
+            {
+                int seqLen = Math.Max(128, ((txtTokens + 127) / 128) * 128);
+                var (hiddenStates, attnMask) = _gemma3.Encode(prompt, seqLen);
+                (vCtx, aCtx) = _connectors.Forward(hiddenStates, seqLen, attnMask, leftPadded: true);
+                txtTokens = seqLen;
+            }
+            else
+            {
+                vCtx = EncodeDeterministicPrompt(prompt, txtTokens, Config.Transformer.CaptionChannels, salt: 11);
+                aCtx = EncodeDeterministicPrompt(prompt, txtTokens, Config.Transformer.CaptionChannels, salt: 29);
+            }
             PromptCache.Put(prompt, doCfg, vCtx, aCtx);
             LastPromptCacheHit = false;
             LastEncodeMilliseconds = encSw.Elapsed.TotalMilliseconds;
@@ -281,8 +349,14 @@ public sealed class Ltx2GenerationPipeline : IDisposable
             outH = height * 2;
         }
 
-        List<byte[]> frames = VideoDecoder.Decode(finalVLatents, vFrames, decVH, decVW, Config.Transformer.InChannels, numFrames, outW, outH);
-        float[] audioPcm = AudioVocoder.Decode(aLatents, aFrames, Config.Transformer.AudioInChannels, actualDuration);
+        List<byte[]> frames = _realVideoVae != null
+            ? _realVideoVae.Decode(finalVLatents, vFrames, decVH, decVW, Config.Transformer.InChannels)
+            : VideoDecoder.Decode(finalVLatents, vFrames, decVH, decVW, Config.Transformer.InChannels, numFrames, outW, outH);
+        float[] audioPcm = _realAudioVocoder != null
+            ? _realAudioVocoder.Decode(aLatents, aFrames, Config.Transformer.AudioInChannels)
+            : AudioVocoder.Decode(aLatents, aFrames, Config.Transformer.AudioInChannels, actualDuration);
+        int outSampleRate = _realAudioVocoder?.SampleRate ?? AudioVocoder.SampleRate;
+        int outChannels = _realAudioVocoder?.Channels ?? AudioVocoder.Channels;
         LastDecodeMilliseconds = decSw.Elapsed.TotalMilliseconds;
 
         return new VideoGenerationResult(
@@ -294,8 +368,8 @@ public sealed class Ltx2GenerationPipeline : IDisposable
             prompt,
             CameraMotion.Static,
             audioPcm,
-            AudioVocoder.SampleRate,
-            AudioVocoder.Channels);
+            outSampleRate,
+            outChannels);
     }
 
     private static float[] SampleGaussian(Random rng, int count)
@@ -335,6 +409,10 @@ public sealed class Ltx2GenerationPipeline : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        _gemma3?.Dispose();
+        _connectors?.Dispose();
+        _realVideoVae?.Dispose();
+        _realAudioVocoder?.Dispose();
         if (_ownsDiT)
             DiT.Dispose();
     }
