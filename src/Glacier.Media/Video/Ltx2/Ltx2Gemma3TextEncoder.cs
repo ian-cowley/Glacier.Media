@@ -466,7 +466,7 @@ public sealed unsafe class Ltx2Gemma3TextEncoder : IDisposable
 
             try
             {
-                using var streamer = new AsyncBlockStreamer(gpu, (nuint)sb, usePinnedStaging: false);
+                using var streamer = new AsyncBlockStreamer(gpu, (nuint)sb, usePinnedStaging: true);
                 streamer.StreamBlocks(
                     NumLayers,
                     l => ((IntPtr)(slabBase + (long)l * sb), (nuint)sb),

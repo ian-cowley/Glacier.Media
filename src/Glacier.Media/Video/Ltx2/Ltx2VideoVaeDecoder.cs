@@ -34,10 +34,14 @@ public sealed unsafe class Ltx2RealVideoVaeDecoder : IDisposable
     private readonly Conv3dLayer _convOut;
 
     private MediaGpuRuntime? _gpu;
+    private IntPtr _fnIm2Col;
+    private IntPtr _fnScatter;
+    private IntPtr _fnNormSilu;
     private bool _disposed;
 
     public bool HasTrainedWeights => true;
     public bool IsGpuAccelerated => _gpu != null;
+    public bool IsGpuIm2ColActive => _gpu != null && _fnIm2Col != IntPtr.Zero && _fnScatter != IntPtr.Zero && _fnNormSilu != IntPtr.Zero;
 
     private sealed record Conv3dLayer(float[]? W, byte[]? WQ8, float[] B, int OutC, int InC);
     private sealed record ResBlock3d(Conv3dLayer Conv1, Conv3dLayer Conv2);
@@ -52,6 +56,12 @@ public sealed unsafe class Ltx2RealVideoVaeDecoder : IDisposable
         _scalingFactor = scalingFactor; _patchSize = patchSize; _patchSizeT = patchSizeT; _causal = causal;
         _convIn = convIn; _midBlocks = midBlocks; _upBlocks = upBlocks; _convOut = convOut;
         _gpu = gpu;
+        if (_gpu != null)
+        {
+            _fnIm2Col = _gpu.TryGetFunction("conv3d_im2col_f32");
+            _fnScatter = _gpu.TryGetFunction("conv3d_scatter_ch_first_f32");
+            _fnNormSilu = _gpu.TryGetFunction("per_channel_rmsnorm_silu_f32");
+        }
     }
 
     public static Ltx2RealVideoVaeDecoder LoadFromDirectory(
@@ -64,7 +74,7 @@ public sealed unsafe class Ltx2RealVideoVaeDecoder : IDisposable
             throw new DirectoryNotFoundException($"LTX-2 VAE directory not found: '{vaeDir}'.");
 
         var cfg = config ?? new Ltx2VideoVaeConfig();
-        MediaGpuRuntime? gpu = devicePreference == MediaDevicePreference.Cpu
+        MediaGpuRuntime? gpu = devicePreference is MediaDevicePreference.Cpu or MediaDevicePreference.Metal
             ? null
             : MediaGpuRuntime.TryAcquire(devicePreference);
         bool useQ8Gpu = gpu != null && gpu.SupportsGpuMatMul(GgufType.Q8_0);
@@ -152,8 +162,7 @@ public sealed unsafe class Ltx2RealVideoVaeDecoder : IDisposable
         }
 
         // 3. Final PerChannelRMSNorm -> SiLU -> conv_out ([48, 128, 3, 3, 3])
-        PerChannelRmsNormInPlace(feat, c, t, h, w, 1e-8f);
-        SiluInPlace(feat);
+        PerChannelRmsNormSiluInPlace(feat, c, t, h, w, 1e-8f);
         (feat, c) = Conv3dK3(feat, c, t, h, w, _convOut);
 
         // 4. Exact unpatchify matching vae_ltx2.py line 1018:
@@ -203,11 +212,9 @@ public sealed unsafe class Ltx2RealVideoVaeDecoder : IDisposable
     private float[] ApplyRes3d(float[] x, int c, int t, int h, int w, ResBlock3d rb)
     {
         var tmp = (float[])x.Clone();
-        PerChannelRmsNormInPlace(tmp, c, t, h, w, 1e-8f);
-        SiluInPlace(tmp);
+        PerChannelRmsNormSiluInPlace(tmp, c, t, h, w, 1e-8f);
         var (y, c1) = Conv3dK3(tmp, c, t, h, w, rb.Conv1);
-        PerChannelRmsNormInPlace(y, c1, t, h, w, 1e-8f);
-        SiluInPlace(y);
+        PerChannelRmsNormSiluInPlace(y, c1, t, h, w, 1e-8f);
         var (z, _) = Conv3dK3(y, c1, t, h, w, rb.Conv2);
         for (int i = 0; i < z.Length; i++) z[i] += x[i];
         return z;
@@ -282,34 +289,106 @@ public sealed unsafe class Ltx2RealVideoVaeDecoder : IDisposable
 
         var y = new float[checked(outC * totalN)];
         bool useQ8 = _gpu != null && conv.WQ8 != null;
-        IntPtr dW = IntPtr.Zero, dB = IntPtr.Zero, dX = IntPtr.Zero, dY = IntPtr.Zero;
         int maxN = chunkT * hw;
+
+        // Fast GPU-resident path: im2col + Q8_0 INT8 Tensor Core GEMM + scatter all inside VRAM
+        if (_gpu != null && IsGpuIm2ColActive)
+        {
+            IntPtr dIn = IntPtr.Zero, dOut = IntPtr.Zero, dW = IntPtr.Zero, dB = IntPtr.Zero, dCol = IntPtr.Zero, dYNT = IntPtr.Zero;
+            try
+            {
+                nuint inBytes = (nuint)((long)x.Length * sizeof(float));
+                nuint outBytes = (nuint)((long)y.Length * sizeof(float));
+                nuint bBytes = (nuint)((long)outC * sizeof(float));
+                dIn = _gpu.AllocateDevice(inBytes);
+                dOut = _gpu.AllocateDevice(outBytes);
+                dB = _gpu.AllocateDevice(bBytes);
+                dCol = _gpu.AllocateDevice((nuint)((long)maxN * kCols * sizeof(float)));
+                dYNT = _gpu.AllocateDevice((nuint)((long)maxN * outC * sizeof(float)));
+
+                fixed (float* pIn = x) _gpu.CopyToDevice(dIn, (IntPtr)pIn, inBytes);
+                fixed (float* pB = conv.B) _gpu.CopyToDevice(dB, (IntPtr)pB, bBytes);
+
+                if (useQ8)
+                {
+                    nuint wBytes = (nuint)conv.WQ8!.Length;
+                    dW = _gpu.AllocateDevice(wBytes);
+                    fixed (byte* pW = conv.WQ8) _gpu.CopyToDevice(dW, (IntPtr)pW, wBytes);
+                }
+                else
+                {
+                    nuint wBytes = (nuint)((long)outC * kCols * sizeof(float));
+                    dW = _gpu.AllocateDevice(wBytes);
+                    fixed (float* pW = conv.W!) _gpu.CopyToDevice(dW, (IntPtr)pW, wBytes);
+                }
+
+                int causArg = _causal ? 1 : 0, refArg = 1;
+                void** imArgs = stackalloc void*[10];
+                void** scArgs = stackalloc void*[6];
+                for (int t0 = 0; t0 < t; t0 += chunkT)
+                {
+                    int tc = Math.Min(chunkT, t - t0);
+                    int n = tc * hw;
+
+                    int icArg = inC, tArg = t, hArg = h, wArg = w, t0Arg = t0, tcArg = tc;
+                    imArgs[0] = &dIn; imArgs[1] = &dCol; imArgs[2] = &icArg; imArgs[3] = &tArg; imArgs[4] = &hArg;
+                    imArgs[5] = &wArg; imArgs[6] = &t0Arg; imArgs[7] = &tcArg; imArgs[8] = &causArg; imArgs[9] = &refArg;
+                    long imTotal = (long)n * kCols;
+                    _gpu.LaunchKernel(_fnIm2Col, (uint)((imTotal + 255) / 256), 1, 1, 256, 1, 1, 0, IntPtr.Zero, (IntPtr)imArgs, "conv3d_im2col_f32");
+
+                    if (useQ8)
+                        _gpu.LaunchMatMulBatch(GgufType.Q8_0, dW, dB, dCol, dYNT, kCols, outC, n, allowMmaQ8: true, allowWmma: false);
+                    else
+                        _gpu.LaunchMatMulBatch(GgufType.F32, dW, dB, dCol, dYNT, kCols, outC, n, allowMmaQ8: false, allowWmma: false);
+
+                    int ocArg = outC, tnArg = totalN, offArg = t0 * hw, nArg = n;
+                    scArgs[0] = &dYNT; scArgs[1] = &dOut; scArgs[2] = &ocArg; scArgs[3] = &tnArg; scArgs[4] = &offArg; scArgs[5] = &nArg;
+                    long scTotal = (long)n * outC;
+                    _gpu.LaunchKernel(_fnScatter, (uint)((scTotal + 255) / 256), 1, 1, 256, 1, 1, 0, IntPtr.Zero, (IntPtr)scArgs, "conv3d_scatter_ch_first_f32");
+                }
+
+                _gpu.Driver.Synchronize();
+                fixed (float* pOut = y) _gpu.CopyToHost((IntPtr)pOut, dOut, outBytes);
+                return (y, outC);
+            }
+            finally
+            {
+                if (dIn != IntPtr.Zero) _gpu.FreeDevice(dIn);
+                if (dOut != IntPtr.Zero) _gpu.FreeDevice(dOut);
+                if (dW != IntPtr.Zero) _gpu.FreeDevice(dW);
+                if (dB != IntPtr.Zero) _gpu.FreeDevice(dB);
+                if (dCol != IntPtr.Zero) _gpu.FreeDevice(dCol);
+                if (dYNT != IntPtr.Zero) _gpu.FreeDevice(dYNT);
+            }
+        }
+
+        IntPtr dWL = IntPtr.Zero, dBL = IntPtr.Zero, dXL = IntPtr.Zero, dYL = IntPtr.Zero;
 
         if (_gpu != null)
         {
             nuint bBytes = (nuint)((long)outC * sizeof(float));
-            dB = _gpu.AllocateDevice(bBytes);
+            dBL = _gpu.AllocateDevice(bBytes);
             fixed (float* pB = conv.B)
-                _gpu.CopyToDevice(dB, (IntPtr)pB, bBytes);
+                _gpu.CopyToDevice(dBL, (IntPtr)pB, bBytes);
 
             if (useQ8)
             {
                 nuint wBytes = (nuint)conv.WQ8!.Length;
-                dW = _gpu.AllocateDevice(wBytes);
+                dWL = _gpu.AllocateDevice(wBytes);
                 fixed (byte* pW = conv.WQ8)
-                    _gpu.CopyToDevice(dW, (IntPtr)pW, wBytes);
+                    _gpu.CopyToDevice(dWL, (IntPtr)pW, wBytes);
             }
             else
             {
                 nuint wBytes = (nuint)((long)outC * kCols * sizeof(float));
-                dW = _gpu.AllocateDevice(wBytes);
+                dWL = _gpu.AllocateDevice(wBytes);
                 fixed (float* pW = conv.W!)
-                    _gpu.CopyToDevice(dW, (IntPtr)pW, wBytes);
+                    _gpu.CopyToDevice(dWL, (IntPtr)pW, wBytes);
             }
 
             // Persistent reusable device buffers across all temporal chunks
-            dX = _gpu.AllocateDevice((nuint)((long)maxN * kCols * sizeof(float)));
-            dY = _gpu.AllocateDevice((nuint)((long)maxN * outC * sizeof(float)));
+            dXL = _gpu.AllocateDevice((nuint)((long)maxN * kCols * sizeof(float)));
+            dYL = _gpu.AllocateDevice((nuint)((long)maxN * outC * sizeof(float)));
         }
 
         try
@@ -360,13 +439,13 @@ public sealed unsafe class Ltx2RealVideoVaeDecoder : IDisposable
                     nuint yBytes = (nuint)((long)n * outC * sizeof(float));
                     fixed (float* pX = col) fixed (float* pY = yNT)
                     {
-                        _gpu.CopyToDevice(dX, (IntPtr)pX, xBytes);
+                        _gpu.CopyToDevice(dXL, (IntPtr)pX, xBytes);
                         if (useQ8)
-                            _gpu.LaunchMatMulBatch(GgufType.Q8_0, dW, dB, dX, dY, kCols, outC, n, allowMmaQ8: true, allowWmma: false);
+                            _gpu.LaunchMatMulBatch(GgufType.Q8_0, dWL, dBL, dXL, dYL, kCols, outC, n, allowMmaQ8: true, allowWmma: false);
                         else
-                            _gpu.LaunchMatMulBatch(GgufType.F32, dW, dB, dX, dY, kCols, outC, n, allowMmaQ8: false, allowWmma: false);
+                            _gpu.LaunchMatMulBatch(GgufType.F32, dWL, dBL, dXL, dYL, kCols, outC, n, allowMmaQ8: false, allowWmma: false);
                         _gpu.Driver.Synchronize();
-                        _gpu.CopyToHost((IntPtr)pY, dY, yBytes);
+                        _gpu.CopyToHost((IntPtr)pY, dYL, yBytes);
                     }
                 }
                 else
@@ -400,10 +479,10 @@ public sealed unsafe class Ltx2RealVideoVaeDecoder : IDisposable
         {
             if (_gpu != null)
             {
-                if (dW != IntPtr.Zero) _gpu.FreeDevice(dW);
-                if (dB != IntPtr.Zero) _gpu.FreeDevice(dB);
-                if (dX != IntPtr.Zero) _gpu.FreeDevice(dX);
-                if (dY != IntPtr.Zero) _gpu.FreeDevice(dY);
+                if (dWL != IntPtr.Zero) _gpu.FreeDevice(dWL);
+                if (dBL != IntPtr.Zero) _gpu.FreeDevice(dBL);
+                if (dXL != IntPtr.Zero) _gpu.FreeDevice(dXL);
+                if (dYL != IntPtr.Zero) _gpu.FreeDevice(dYL);
             }
         }
         return (y, outC);
@@ -417,21 +496,38 @@ public sealed unsafe class Ltx2RealVideoVaeDecoder : IDisposable
         return idx;
     }
 
-    private static void PerChannelRmsNormInPlace(float[] x, int c, int t, int h, int w, float eps)
+    private void PerChannelRmsNormSiluInPlace(float[] x, int c, int t, int h, int w, float eps)
     {
         int n = t * h * w;
+        if (_gpu != null && _fnNormSilu != IntPtr.Zero)
+        {
+            nuint bytes = (nuint)((long)x.Length * sizeof(float));
+            IntPtr dX = _gpu.AllocateDevice(bytes);
+            try
+            {
+                fixed (float* pX = x) _gpu.CopyToDevice(dX, (IntPtr)pX, bytes);
+                int cArg = c, nArg = n, sArg = 1;
+                float eArg = eps;
+                void** args = stackalloc void*[5] { &dX, &cArg, &nArg, &eArg, &sArg };
+                _gpu.LaunchKernel(_fnNormSilu, (uint)((n + 255) / 256), 1, 1, 256, 1, 1, 0, IntPtr.Zero, (IntPtr)args, "per_channel_rmsnorm_silu_f32");
+                _gpu.Driver.Synchronize();
+                fixed (float* pX = x) _gpu.CopyToHost((IntPtr)pX, dX, bytes);
+                return;
+            }
+            finally { _gpu.FreeDevice(dX); }
+        }
+
         Parallel.For(0, n, pos =>
         {
             double sumSq = 0;
             for (int ch = 0; ch < c; ch++) { float v = x[ch * n + pos]; sumSq += (double)v * v; }
             float inv = 1f / MathF.Sqrt((float)(sumSq / c) + eps);
-            for (int ch = 0; ch < c; ch++) x[ch * n + pos] *= inv;
+            for (int ch = 0; ch < c; ch++)
+            {
+                float v = x[ch * n + pos] * inv;
+                x[ch * n + pos] = v / (1f + MathF.Exp(-v));
+            }
         });
-    }
-
-    private static void SiluInPlace(float[] x)
-    {
-        for (int i = 0; i < x.Length; i++) x[i] /= 1f + MathF.Exp(-x[i]);
     }
 
     public void Dispose()
