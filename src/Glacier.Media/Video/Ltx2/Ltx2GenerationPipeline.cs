@@ -1,0 +1,302 @@
+namespace Glacier.Media.Video.Ltx2;
+
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Threading;
+
+/// <summary>
+/// Options for native .NET 10 LTX-2 joint audio+video generation.
+/// </summary>
+public sealed record Ltx2GenerationOptions
+{
+    public int Width { get; init; } = 512;
+    public int Height { get; init; } = 320;
+    public float DurationSec { get; init; } = 2.0f;
+    public int Fps { get; init; } = 24;
+    public int NumSteps { get; init; } = 8;
+    public float GuidanceScale { get; init; } = 1.0f;
+    public int Seed { get; init; } = 42;
+    public bool Upscale2x { get; init; } = false;
+    public bool UseDistilledSchedule { get; init; } = true;
+    public int MaxFrames { get; init; } = 49;
+    public int PromptTokenCount { get; init; } = 8;
+    public Ltx2WeightPrecision WeightPrecision { get; init; } = Ltx2WeightPrecision.Q4_0;
+    public MediaDevicePreference DevicePreference { get; init; } = MediaDevicePreference.Auto;
+
+    public static Ltx2GenerationOptions Default { get; } = new();
+}
+
+/// <summary>
+/// Thread-safe bounded LRU cache for prompt conditioning embeddings so repeated prompts / seed sweeps
+/// pay <c>0 ms</c> encoding overhead.
+/// </summary>
+public sealed class Ltx2PromptEmbedCache
+{
+    private sealed record CacheNode(string Prompt, bool DoCfg, float[] VideoContext, float[] AudioContext);
+
+    private readonly int _maxEntries;
+    private readonly Lock _lock = new();
+    private readonly Dictionary<(string Prompt, bool DoCfg), LinkedListNode<CacheNode>> _map = new();
+    private readonly LinkedList<CacheNode> _lru = new();
+
+    public int MaxEntries => _maxEntries;
+
+    public int Count
+    {
+        get
+        {
+            lock (_lock) return _map.Count;
+        }
+    }
+
+    public Ltx2PromptEmbedCache(int maxEntries = 16)
+    {
+        _maxEntries = Math.Max(1, maxEntries);
+    }
+
+    public bool TryGet(string prompt, bool doCfg, out float[] videoContext, out float[] audioContext)
+    {
+        var key = (prompt, doCfg);
+        lock (_lock)
+        {
+            if (_map.TryGetValue(key, out var node))
+            {
+                _lru.Remove(node);
+                _lru.AddFirst(node);
+                videoContext = node.Value.VideoContext;
+                audioContext = node.Value.AudioContext;
+                return true;
+            }
+        }
+        videoContext = [];
+        audioContext = [];
+        return false;
+    }
+
+    public void Put(string prompt, bool doCfg, float[] videoContext, float[] audioContext)
+    {
+        var key = (prompt, doCfg);
+        lock (_lock)
+        {
+            if (_map.TryGetValue(key, out var existing))
+            {
+                _lru.Remove(existing);
+                _map.Remove(key);
+            }
+
+            var node = new LinkedListNode<CacheNode>(new CacheNode(prompt, doCfg, videoContext, audioContext));
+            _lru.AddFirst(node);
+            _map[key] = node;
+
+            while (_map.Count > _maxEntries && _lru.Last != null)
+            {
+                var tail = _lru.Last;
+                _lru.RemoveLast();
+                _map.Remove((tail.Value.Prompt, tail.Value.DoCfg));
+            }
+        }
+    }
+}
+
+/// <summary>
+/// Zero-Python Native AOT joint audio+video generation pipeline powered by <see cref="Ltx2DiT"/>,
+/// <see cref="Ltx2Scheduler"/>, <see cref="Ltx2LatentUpsampler"/>, <see cref="Ltx2VideoVaeDecoder"/>,
+/// and <see cref="Ltx2AudioVaeVocoder"/>.
+/// </summary>
+public sealed class Ltx2GenerationPipeline : IDisposable
+{
+    public Ltx2ModelConfig Config { get; }
+    public Ltx2DiT DiT { get; }
+    public Ltx2VideoVaeDecoder VideoDecoder { get; }
+    public Ltx2LatentUpsampler Upsampler { get; }
+    public Ltx2AudioVaeVocoder AudioVocoder { get; }
+    public Ltx2PromptEmbedCache PromptCache { get; }
+
+    public long LoadElapsedMilliseconds => DiT.LoadMilliseconds;
+    public double LastEncodeMilliseconds { get; private set; }
+    public double LastDenoiseMilliseconds { get; private set; }
+    public double LastDecodeMilliseconds { get; private set; }
+    public bool LastPromptCacheHit { get; private set; }
+    public string ActiveBackend => DiT.ActiveBackend;
+    public Ltx2WeightPrecision WeightPrecision => DiT.WeightPrecision;
+    public ulong PeakStreamVramBytes => DiT.PeakStreamVramBytes;
+
+    private readonly bool _ownsDiT;
+    private bool _disposed;
+
+    public Ltx2GenerationPipeline(
+        Ltx2ModelConfig config,
+        Ltx2DiT dit,
+        Ltx2VideoVaeDecoder? videoDecoder = null,
+        Ltx2LatentUpsampler? upsampler = null,
+        Ltx2AudioVaeVocoder? audioVocoder = null,
+        int promptCacheSize = 16,
+        bool ownsDiT = true)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        ArgumentNullException.ThrowIfNull(dit);
+        Config = config;
+        DiT = dit;
+        VideoDecoder = videoDecoder ?? new Ltx2VideoVaeDecoder(config.VideoVae);
+        Upsampler = upsampler ?? new Ltx2LatentUpsampler();
+        AudioVocoder = audioVocoder ?? new Ltx2AudioVaeVocoder(config.Vocoder);
+        PromptCache = new Ltx2PromptEmbedCache(promptCacheSize);
+        _ownsDiT = ownsDiT;
+    }
+
+    /// <summary>
+    /// Creates a deterministic synthetic pipeline for unit, parity, and CI tests with zero external weights.
+    /// </summary>
+    public static Ltx2GenerationPipeline CreateSyntheticForTest(
+        Ltx2ModelConfig? config = null,
+        Ltx2WeightPrecision precision = Ltx2WeightPrecision.Bf16,
+        MediaDevicePreference devicePreference = MediaDevicePreference.Auto,
+        int seed = 42)
+    {
+        var cfg = config ?? Ltx2ModelConfig.CreateTinyForTest();
+        var dit = Ltx2DiT.CreateSyntheticForTest(cfg.Transformer, seed, precision, devicePreference);
+        return new Ltx2GenerationPipeline(cfg, dit, ownsDiT: true);
+    }
+
+    /// <summary>
+    /// Generates synchronized video frames and <c>24 kHz</c> stereo audio PCM in a single joint DiT pass.
+    /// </summary>
+    public VideoGenerationResult Generate(string prompt, Ltx2GenerationOptions? options = null)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (string.IsNullOrWhiteSpace(prompt))
+            throw new ArgumentException("Prompt must be non-empty.", nameof(prompt));
+
+        var opts = options ?? Ltx2GenerationOptions.Default;
+        var totalSw = Stopwatch.StartNew();
+
+        int width = Ltx2Scheduler.ClampDimension(opts.Width, minVal: 64, maxVal: 1920, alignment: 32);
+        int height = Ltx2Scheduler.ClampDimension(opts.Height, minVal: 64, maxVal: 1088, alignment: 32);
+        int numFrames = Ltx2Scheduler.ClampNumFrames(opts.DurationSec, opts.Fps, opts.MaxFrames);
+        float actualDuration = numFrames / (float)Math.Max(1, opts.Fps);
+
+        int vFrames = Math.Max(1, (numFrames - 1) / Config.Transformer.TemporalCompression + 1);
+        int vH = Math.Max(1, height / Config.Transformer.SpatialCompression);
+        int vW = Math.Max(1, width / Config.Transformer.SpatialCompression);
+        int aFrames = Math.Max(2, (int)MathF.Ceiling(actualDuration * Config.Transformer.AudioSamplingRate / Math.Max(1, Config.Transformer.AudioHopLength * Config.Transformer.AudioScaleFactor)));
+
+        bool doCfg = opts.GuidanceScale > 1.01f;
+        int txtTokens = Math.Max(1, opts.PromptTokenCount);
+
+        // 1. Prompt conditioning encode (cached in bounded LRU)
+        float[] vCtx, aCtx;
+        if (PromptCache.TryGet(prompt, doCfg, out vCtx, out aCtx))
+        {
+            LastPromptCacheHit = true;
+            LastEncodeMilliseconds = 0.0;
+        }
+        else
+        {
+            var encSw = Stopwatch.StartNew();
+            vCtx = EncodeDeterministicPrompt(prompt, txtTokens, Config.Transformer.CaptionChannels, salt: 11);
+            aCtx = EncodeDeterministicPrompt(prompt, txtTokens, Config.Transformer.CaptionChannels, salt: 29);
+            PromptCache.Put(prompt, doCfg, vCtx, aCtx);
+            LastPromptCacheHit = false;
+            LastEncodeMilliseconds = encSw.Elapsed.TotalMilliseconds;
+        }
+
+        // 2. Initialize joint video + audio Gaussian latents
+        var rng = new Random(opts.Seed);
+        var vLatents = SampleGaussian(rng, checked(vFrames * vH * vW * Config.Transformer.InChannels));
+        var aLatents = SampleGaussian(rng, checked(aFrames * Config.Transformer.AudioInChannels));
+        var vVel = new float[vLatents.Length];
+        var aVel = new float[aLatents.Length];
+
+        // 3. Flow-matching Euler denoising loop
+        var denoiseSw = Stopwatch.StartNew();
+        float[] sigmas = Ltx2Scheduler.BuildSigmas(opts.NumSteps, vFrames * vH * vW, Config.Scheduler, opts.UseDistilledSchedule);
+        for (int s = 0; s < sigmas.Length - 1; s++)
+        {
+            DiT.PredictVelocity(
+                vLatents, vFrames, vH, vW,
+                aLatents, aFrames,
+                sigmas[s],
+                vCtx, txtTokens,
+                aCtx, txtTokens,
+                vVel, aVel);
+
+            Ltx2Scheduler.EulerStep(vLatents, vVel, sigmas[s], sigmas[s + 1]);
+            Ltx2Scheduler.EulerStep(aLatents, aVel, sigmas[s], sigmas[s + 1]);
+        }
+        LastDenoiseMilliseconds = denoiseSw.Elapsed.TotalMilliseconds;
+
+        // 4. Optional 2x spatial latent upscale + video/audio decoding
+        var decSw = Stopwatch.StartNew();
+        int outW = width;
+        int outH = height;
+        float[] finalVLatents = vLatents;
+        int decVH = vH;
+        int decVW = vW;
+        if (opts.Upscale2x)
+        {
+            finalVLatents = Upsampler.Upsample2x(vLatents, vFrames, vH, vW, Config.Transformer.InChannels);
+            decVH = vH * 2;
+            decVW = vW * 2;
+            outW = width * 2;
+            outH = height * 2;
+        }
+
+        List<byte[]> frames = VideoDecoder.Decode(finalVLatents, vFrames, decVH, decVW, Config.Transformer.InChannels, numFrames, outW, outH);
+        float[] audioPcm = AudioVocoder.Decode(aLatents, aFrames, Config.Transformer.AudioInChannels, actualDuration);
+        LastDecodeMilliseconds = decSw.Elapsed.TotalMilliseconds;
+
+        return new VideoGenerationResult(
+            frames,
+            outW,
+            outH,
+            opts.Fps,
+            totalSw.ElapsedMilliseconds,
+            prompt,
+            CameraMotion.Static,
+            audioPcm,
+            AudioVocoder.SampleRate,
+            AudioVocoder.Channels);
+    }
+
+    private static float[] SampleGaussian(Random rng, int count)
+    {
+        var arr = new float[count];
+        for (int i = 0; i < count; i += 2)
+        {
+            double u1 = Math.Max(1e-7, rng.NextDouble());
+            double u2 = rng.NextDouble();
+            double mag = Math.Sqrt(-2.0 * Math.Log(u1));
+            arr[i] = (float)(mag * Math.Cos(2.0 * Math.PI * u2));
+            if (i + 1 < count)
+                arr[i + 1] = (float)(mag * Math.Sin(2.0 * Math.PI * u2));
+        }
+        return arr;
+    }
+
+    private static float[] EncodeDeterministicPrompt(string prompt, int tokens, int dim, int salt)
+    {
+        var outArr = new float[checked(tokens * dim)];
+        uint hash = 2166136261u ^ (uint)salt;
+        foreach (char ch in prompt)
+        {
+            hash ^= ch;
+            hash *= 16777619u;
+        }
+        for (int i = 0; i < outArr.Length; i++)
+        {
+            hash ^= (uint)(i * 2654435761u);
+            hash *= 16777619u;
+            outArr[i] = ((hash & 0xFFFF) / 32768f - 1f) * 0.25f;
+        }
+        return outArr;
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        if (_ownsDiT)
+            DiT.Dispose();
+    }
+}

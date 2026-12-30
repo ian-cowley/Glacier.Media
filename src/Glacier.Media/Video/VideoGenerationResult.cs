@@ -3,10 +3,12 @@ namespace Glacier.Media.Video;
 using System;
 using System.Collections.Generic;
 using System.IO;
+using Glacier.Media.Audio;
 using Glacier.Media.Image;
 
 /// <summary>
-/// Result container for generated video containing frame pixel buffers and multi-format exporters.
+/// Result container for generated video containing frame pixel buffers, optional synchronized audio PCM,
+/// and multi-format exporters.
 /// </summary>
 public sealed class VideoGenerationResult
 {
@@ -19,6 +21,18 @@ public sealed class VideoGenerationResult
     public string Prompt { get; }
     public CameraMotion CameraMotion { get; }
 
+    /// <summary>Optional interleaved PCM audio samples in <c>[-1, 1]</c> (e.g. LTX-2 synchronized 24 kHz stereo).</summary>
+    public float[]? AudioSamples { get; }
+
+    /// <summary>Audio sample rate in Hz when <see cref="HasAudio"/> is true.</summary>
+    public int AudioSampleRate { get; }
+
+    /// <summary>Audio channel count when <see cref="HasAudio"/> is true.</summary>
+    public int AudioChannels { get; }
+
+    /// <summary>True when synchronized audio samples are attached to this generated clip.</summary>
+    public bool HasAudio => AudioSamples is { Length: > 0 } && AudioSampleRate > 0 && AudioChannels > 0;
+
     public VideoGenerationResult(
         IReadOnlyList<byte[]> frames,
         int width,
@@ -26,7 +40,10 @@ public sealed class VideoGenerationResult
         int fps,
         long elapsedMilliseconds,
         string prompt,
-        CameraMotion motion)
+        CameraMotion motion,
+        float[]? audioSamples = null,
+        int audioSampleRate = 0,
+        int audioChannels = 0)
     {
         Frames = frames;
         Width = width;
@@ -35,6 +52,19 @@ public sealed class VideoGenerationResult
         ElapsedMilliseconds = elapsedMilliseconds;
         Prompt = prompt;
         CameraMotion = motion;
+        AudioSamples = audioSamples;
+        AudioSampleRate = audioSampleRate;
+        AudioChannels = audioChannels;
+    }
+
+    /// <summary>
+    /// Exports synchronized audio samples to a 16-bit PCM WAV file using pure-C# <see cref="WavWriter"/>.
+    /// </summary>
+    public void SaveWav(string path)
+    {
+        if (!HasAudio)
+            throw new InvalidOperationException("VideoGenerationResult does not contain audio samples.");
+        WavWriter.WritePcm16(path, AudioSamples!, AudioSampleRate, (short)AudioChannels);
     }
 
     /// <summary>
