@@ -45,6 +45,15 @@ public sealed unsafe class Ltx2RealVideoVaeEncoder : IDisposable
     private IntPtr _fnRep0;
     private IntPtr _fnDown3d;
     private IntPtr _fnVecAdd;
+    private IntPtr _fnConv3dImplicit;
+    private IntPtr _fnNormSiluNhwcF16;
+    private IntPtr _fnF32ToF16;
+    private IntPtr _fnRep0Nhwc;
+    private IntPtr _fnDown3dNhwc;
+    private IntPtr _computeStream;
+    private readonly Dictionary<Conv3dLayer, (IntPtr DW, IntPtr DB)> _gpuWeightCache = new();
+    private long _gpuWeightCacheBytes;
+    private long _gpuWeightCacheBudgetBytes = -1;
 
     private MetalContext? _metalCtx;
     private MetalInferenceKernels? _metalInf;
@@ -54,10 +63,17 @@ public sealed unsafe class Ltx2RealVideoVaeEncoder : IDisposable
     public bool HasTrainedWeights { get; }
     public bool IsGpuAccelerated => _gpu != null || _metalCtx != null;
     public bool IsMetalAccelerated => _metalCtx != null && _metalInf != null && _metalLtx != null;
-    public bool IsGpuIm2ColActive => (_gpu != null && _fnIm2Col != IntPtr.Zero && _fnScatter != IntPtr.Zero) || IsMetalAccelerated;
-    public bool IsFullGpuResidentActive => (_gpu != null && _fnIm2Col != IntPtr.Zero && _fnScatter != IntPtr.Zero && _fnNormSilu != IntPtr.Zero && _fnRep0 != IntPtr.Zero && _fnDown3d != IntPtr.Zero && _fnVecAdd != IntPtr.Zero) || IsMetalAccelerated;
+    public bool IsGpuImplicitGemmActive => _gpu != null
+        && !string.Equals(Environment.GetEnvironmentVariable("GLACIER_LTX2_VAE_NO_IMPLICIT_GEMM"), "1", StringComparison.Ordinal)
+        && _fnConv3dImplicit != IntPtr.Zero
+        && _fnNormSiluNhwcF16 != IntPtr.Zero
+        && _fnF32ToF16 != IntPtr.Zero
+        && _fnRep0Nhwc != IntPtr.Zero
+        && _fnDown3dNhwc != IntPtr.Zero;
+    public bool IsGpuIm2ColActive => IsGpuImplicitGemmActive || (_gpu != null && _fnIm2Col != IntPtr.Zero && _fnScatter != IntPtr.Zero) || IsMetalAccelerated;
+    public bool IsFullGpuResidentActive => IsGpuImplicitGemmActive || (_gpu != null && _fnIm2Col != IntPtr.Zero && _fnScatter != IntPtr.Zero && _fnNormSilu != IntPtr.Zero && _fnRep0 != IntPtr.Zero && _fnDown3d != IntPtr.Zero && _fnVecAdd != IntPtr.Zero) || IsMetalAccelerated;
 
-    private sealed record Conv3dLayer(float[]? W, byte[]? WQ8, float[] B, int OutC, int InC);
+    private sealed record Conv3dLayer(float[]? W, byte[]? WQ8, float[] B, int OutC, int InC, ushort[]? WF16TapOutIn = null);
     private sealed record ResBlock3d(Conv3dLayer Conv1, Conv3dLayer Conv2);
     private sealed record DownBlock3d(ResBlock3d[] Resnets, Conv3dLayer DownsamplerConv, int St, int Sy, int Sx, int TargetOutC);
 
@@ -93,8 +109,24 @@ public sealed unsafe class Ltx2RealVideoVaeEncoder : IDisposable
             _fnRep0 = _gpu.TryGetFunction("vae_replicate_first_frame_f32");
             _fnDown3d = _gpu.TryGetFunction("vae_downsample3d_residual_f32");
             _fnVecAdd = _gpu.TryGetFunction("vec_add_kernel");
+            _fnConv3dImplicit = _gpu.TryGetFunction("conv3d_k3_implicit_f16_mma");
+            _fnNormSiluNhwcF16 = _gpu.TryGetFunction("per_channel_rmsnorm_silu_nhwc_f32_to_f16");
+            _fnF32ToF16 = _gpu.TryGetFunction("f32_to_f16_batch");
+            _fnRep0Nhwc = _gpu.TryGetFunction("vae_replicate_first_frame_nhwc_f32");
+            _fnDown3dNhwc = _gpu.TryGetFunction("vae_downsample3d_residual_nhwc_f32");
+            if (_gpu.Driver.StreamCreate(out IntPtr stream, 1u) == 0)
+                _computeStream = stream;
         }
     }
+
+    private static bool SupportsImplicitGemm(MediaGpuRuntime? gpu) =>
+        gpu != null
+        && !string.Equals(Environment.GetEnvironmentVariable("GLACIER_LTX2_VAE_NO_IMPLICIT_GEMM"), "1", StringComparison.Ordinal)
+        && gpu.TryGetFunction("conv3d_k3_implicit_f16_mma") != IntPtr.Zero
+        && gpu.TryGetFunction("per_channel_rmsnorm_silu_nhwc_f32_to_f16") != IntPtr.Zero
+        && gpu.TryGetFunction("f32_to_f16_batch") != IntPtr.Zero
+        && gpu.TryGetFunction("vae_replicate_first_frame_nhwc_f32") != IntPtr.Zero
+        && gpu.TryGetFunction("vae_downsample3d_residual_nhwc_f32") != IntPtr.Zero;
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static (MetalContext? Ctx, MetalInferenceKernels? Inf, Ltx2MetalKernels? Ltx) TryInitMetal()
@@ -133,7 +165,8 @@ public sealed unsafe class Ltx2RealVideoVaeEncoder : IDisposable
         if (gpu == null && (devicePreference == MediaDevicePreference.Metal || (devicePreference == MediaDevicePreference.Auto && OperatingSystem.IsMacOS())))
             (metalCtx, metalInf, metalLtx) = TryInitMetal();
 
-        bool useQ8Gpu = (gpu != null && gpu.SupportsGpuMatMul(GgufType.Q8_0)) || metalCtx != null;
+        bool useImplicitGpu = SupportsImplicitGemm(gpu);
+        bool useQ8Gpu = (!useImplicitGpu && gpu != null && gpu.SupportsGpuMatMul(GgufType.Q8_0)) || metalCtx != null;
 
         using var store = ShardedSafetensorsStore.Open(vaeDir);
 
@@ -145,6 +178,8 @@ public sealed unsafe class Ltx2RealVideoVaeEncoder : IDisposable
             int kCols = inC * 27;
             float[] wF32 = store.ReadAsFloat32Array(prefix + ".weight");
             float[] b = store.ReadAsFloat32Array(prefix + ".bias");
+            if (useImplicitGpu)
+                return new Conv3dLayer(null, null, b, outC, inC, Ltx2RealVideoVaeDecoder.PackWeightsF16TapOutIn(wF32, outC, inC));
             if (useQ8Gpu && (kCols % Ltx2WeightQuantizer.BlockSize) == 0)
             {
                 var q8 = new byte[Ltx2WeightQuantizer.GetEncodedByteSize(outC, kCols, Ltx2WeightPrecision.Q8_0)];
@@ -205,14 +240,25 @@ public sealed unsafe class Ltx2RealVideoVaeEncoder : IDisposable
         int seed = 101)
     {
         var rng = new Random(seed);
-        Conv3dLayer MakeConv(int outC, int inC, bool useQ8)
+        MediaGpuRuntime? gpu = devicePreference is MediaDevicePreference.Cpu or MediaDevicePreference.Metal
+            ? null
+            : MediaGpuRuntime.TryAcquire(devicePreference);
+        MetalContext? metalCtx = null; MetalInferenceKernels? metalInf = null; Ltx2MetalKernels? metalLtx = null;
+        if (gpu == null && (devicePreference == MediaDevicePreference.Metal || (devicePreference == MediaDevicePreference.Auto && OperatingSystem.IsMacOS())))
+            (metalCtx, metalInf, metalLtx) = TryInitMetal();
+        bool useImplicitGpu = SupportsImplicitGemm(gpu);
+        bool useQ8 = (!useImplicitGpu && gpu != null && gpu.SupportsGpuMatMul(GgufType.Q8_0)) || metalCtx != null;
+
+        Conv3dLayer MakeConv(int outC, int inC, bool q8Flag)
         {
             int kCols = inC * 27;
             var w = new float[outC * kCols];
             float scale = 0.25f / MathF.Sqrt(Math.Max(1, kCols));
             for (int i = 0; i < w.Length; i++) w[i] = (float)(rng.NextDouble() * 2.0 - 1.0) * scale;
             var b = new float[outC];
-            if (useQ8 && (kCols % Ltx2WeightQuantizer.BlockSize) == 0)
+            if (useImplicitGpu)
+                return new Conv3dLayer(null, null, b, outC, inC, Ltx2RealVideoVaeDecoder.PackWeightsF16TapOutIn(w, outC, inC));
+            if (q8Flag && (kCols % Ltx2WeightQuantizer.BlockSize) == 0)
             {
                 var q8 = new byte[Ltx2WeightQuantizer.GetEncodedByteSize(outC, kCols, Ltx2WeightPrecision.Q8_0)];
                 Ltx2WeightQuantizer.QuantizeFloatToQ8_0(w, q8, outC, kCols);
@@ -220,14 +266,6 @@ public sealed unsafe class Ltx2RealVideoVaeEncoder : IDisposable
             }
             return new Conv3dLayer(w, null, b, outC, inC);
         }
-
-        MediaGpuRuntime? gpu = devicePreference is MediaDevicePreference.Cpu or MediaDevicePreference.Metal
-            ? null
-            : MediaGpuRuntime.TryAcquire(devicePreference);
-        MetalContext? metalCtx = null; MetalInferenceKernels? metalInf = null; Ltx2MetalKernels? metalLtx = null;
-        if (gpu == null && (devicePreference == MediaDevicePreference.Metal || (devicePreference == MediaDevicePreference.Auto && OperatingSystem.IsMacOS())))
-            (metalCtx, metalInf, metalLtx) = TryInitMetal();
-        bool useQ8 = (gpu != null && gpu.SupportsGpuMatMul(GgufType.Q8_0)) || metalCtx != null;
 
         int c0 = 3 * patchSizeT * patchSize * patchSize; // 48
         int c1 = 16;
@@ -288,6 +326,55 @@ public sealed unsafe class Ltx2RealVideoVaeEncoder : IDisposable
         int w = width / p;
         int inC = 3 * pt * p * p; // 48
         int totalN = t * h * w;
+
+        // Fast NHWC zero-im2col Implicit-GEMM path (zero channel transpose on input & output!)
+        if (IsGpuImplicitGemmActive && _convIn.WF16TapOutIn != null)
+        {
+            var featNhwc = new float[checked(totalN * inC)];
+            Parallel.For(0, t, ti =>
+            {
+                for (int pti = 0; pti < pt; pti++)
+                {
+                    byte[] rgb = rgbFrames[ti * pt + pti];
+                    for (int yi = 0; yi < h; yi++)
+                    {
+                        for (int py = 0; py < p; py++)
+                        {
+                            int sy = yi * p + py;
+                            for (int xi = 0; xi < w; xi++)
+                            {
+                                for (int px = 0; px < p; px++)
+                                {
+                                    int sx = xi * p + px;
+                                    int srcOff = (sy * width + sx) * 3;
+                                    int posBase = ((ti * h + yi) * w + xi) * inC;
+                                    for (int oc = 0; oc < 3; oc++)
+                                    {
+                                        int dstCh = (((oc * pt) + pti) * p + px) * p + py;
+                                        featNhwc[posBase + dstCh] = (rgb[srcOff + oc] / 255f) * 2f - 1f;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+
+            var (outFeatNhwc, outC, outT, outH, outW) = EncodeGpuResidentImplicit(featNhwc, inC, t, h, w);
+            int latNImpl = outT * outH * outW;
+            var outTHWCImpl = new float[checked(latNImpl * _latentChannels)];
+            for (int pos = 0; pos < latNImpl; pos++)
+            {
+                int srcBase = pos * outC;
+                int dstBase = pos * _latentChannels;
+                for (int ch = 0; ch < _latentChannels; ch++)
+                {
+                    float v = outFeatNhwc[srcBase + ch];
+                    outTHWCImpl[dstBase + ch] = (v - _latentsMean[ch]) / MathF.Max(1e-6f, _latentsStd[ch]) * _scalingFactor;
+                }
+            }
+            return (outTHWCImpl, outT, outH, outW);
+        }
 
         // 1. Normalize [0..255] -> [-1..1] and patchify matching vae_ltx2.py permute(0,1,3,7,5,2,4,6)
         var feat = new float[checked(inC * totalN)];
@@ -812,136 +899,392 @@ public sealed unsafe class Ltx2RealVideoVaeEncoder : IDisposable
         gpu.LaunchKernel(fn, (uint)((tot + 255) / 256), 1, 1, 256, 1, 1, 0, IntPtr.Zero, (IntPtr)dArgs, "vae_downsample3d_residual_f32");
     }
 
+    private (float[] Feat, int C, int T, int H, int W) EncodeGpuResidentImplicit(float[] initFeatNhwc, int c, int t, int h, int w)
+    {
+        MediaGpuRuntime gpu = _gpu!;
+        IntPtr stream = _computeStream;
+        gpu.MakeCurrent();
+
+        if (_gpuWeightCacheBudgetBytes < 0)
+        {
+            var headroom = gpu.QueryVramHeadroom();
+            _gpuWeightCacheBudgetBytes = headroom.SafeAvailableBytes >= 2_500UL * 1024 * 1024
+                ? 1_500L * 1024 * 1024
+                : 200L * 1024 * 1024;
+        }
+        bool cacheLargeLayers = _gpuWeightCacheBudgetBytes >= 1_200L * 1024 * 1024;
+
+        IntPtr dFeat = IntPtr.Zero, dAux = IntPtr.Zero, dTmp16 = IntPtr.Zero, dWScratch = IntPtr.Zero, dBScratch = IntPtr.Zero;
+        nuint featCap = 0, auxCap = 0, tmp16Cap = 0, wScratchCap = 0, bScratchCap = 0;
+
+        IntPtr EnsureBuf(ref IntPtr ptr, ref nuint cap, nuint need)
+        {
+            if (cap < need)
+            {
+                if (ptr != IntPtr.Zero)
+                {
+                    if (stream != IntPtr.Zero) gpu.Driver.StreamSynchronize(stream);
+                    else gpu.Synchronize();
+                    gpu.FreeDevice(ptr);
+                }
+                ptr = gpu.AllocateDevice(need);
+                cap = need;
+            }
+            return ptr;
+        }
+
+        void CopyHtoDStream(IntPtr dstDevice, IntPtr srcHost, nuint bytes)
+        {
+            if (stream != IntPtr.Zero)
+            {
+                gpu.Driver.Check(gpu.Driver.MemcpyHtoDAsync(dstDevice, srcHost, bytes, stream), "MemcpyHtoDAsync(vaeEnc)");
+                gpu.Driver.Check(gpu.Driver.StreamSynchronize(stream), "StreamSynchronize(vaeEncHtoD)");
+            }
+            else
+            {
+                gpu.CopyToDevice(dstDevice, srcHost, bytes);
+            }
+        }
+
+        (IntPtr DW, IntPtr DB) GetLayerWeights(Conv3dLayer conv)
+        {
+            if (_gpuWeightCache.TryGetValue(conv, out var cached))
+                return cached;
+
+            ushort[] wf16 = conv.WF16TapOutIn!;
+            nuint wBytes = (nuint)((long)wf16.Length * sizeof(ushort));
+            nuint bBytes = (nuint)((long)conv.B.Length * sizeof(float));
+            long pairBytes = (long)wBytes + (long)bBytes;
+
+            bool shouldCache = (cacheLargeLayers || (long)wBytes <= 16L * 1024 * 1024)
+                && (_gpuWeightCacheBytes + pairBytes <= _gpuWeightCacheBudgetBytes);
+
+            if (shouldCache)
+            {
+                IntPtr dW = gpu.AllocateDevice(wBytes);
+                IntPtr dB = gpu.AllocateDevice(bBytes);
+                try
+                {
+                    fixed (ushort* pw = wf16) CopyHtoDStream(dW, (IntPtr)pw, wBytes);
+                    fixed (float* pb = conv.B) CopyHtoDStream(dB, (IntPtr)pb, bBytes);
+                    _gpuWeightCache[conv] = (dW, dB);
+                    _gpuWeightCacheBytes += pairBytes;
+                    return (dW, dB);
+                }
+                catch
+                {
+                    gpu.FreeDevice(dW);
+                    gpu.FreeDevice(dB);
+                    throw;
+                }
+            }
+
+            if (dWScratch != IntPtr.Zero)
+            {
+                if (stream != IntPtr.Zero) gpu.Driver.Check(gpu.Driver.StreamSynchronize(stream), "StreamSynchronize(encWScratch)");
+                else gpu.Synchronize();
+            }
+            IntPtr wPtr = EnsureBuf(ref dWScratch, ref wScratchCap, wBytes);
+            IntPtr bPtr = EnsureBuf(ref dBScratch, ref bScratchCap, bBytes);
+            fixed (ushort* pw = wf16) CopyHtoDStream(wPtr, (IntPtr)pw, wBytes);
+            fixed (float* pb = conv.B) CopyHtoDStream(bPtr, (IntPtr)pb, bBytes);
+            return (wPtr, bPtr);
+        }
+
+        void F32ToF16(IntPtr dSrcF32, IntPtr dDstF16, int totalElems)
+        {
+            int nArg = totalElems;
+            void** args = stackalloc void*[3] { &dSrcF32, &dDstF16, &nArg };
+            uint grid = (uint)((((long)totalElems + 3) / 4 + 255) / 256);
+            gpu.LaunchKernel(_fnF32ToF16, grid, 1, 1, 256, 1, 1, 0, stream, (IntPtr)args, "f32_to_f16_batch");
+        }
+
+        void NormSiluToF16(IntPtr dSrcF32, IntPtr dDstF16, int ch, int tt, int hh, int ww)
+        {
+            int n = tt * hh * ww, cA = ch, nA = n, sA = 1;
+            float eA = _normEps;
+            void** args = stackalloc void*[6] { &dSrcF32, &dDstF16, &cA, &nA, &eA, &sA };
+            gpu.LaunchKernel(_fnNormSiluNhwcF16, (uint)n, 1, 1, 128, 1, 1, 0, stream, (IntPtr)args, "per_channel_rmsnorm_silu_nhwc_f32_to_f16");
+        }
+
+        void Conv3dImplicit(IntPtr dInF16, IntPtr dOutF32, IntPtr dResidualF32, int inC, int tt, int hh, int ww, Conv3dLayer conv)
+        {
+            var (dW, dB) = GetLayerWeights(conv);
+            int outC = conv.OutC, inCA = inC, outCA = outC, tA = tt, hA = hh, wA = ww;
+            int flagsA = 1; // causal=1, reflect_pad=0 (zeros spatial pad)
+            IntPtr biasPtr = dB, resPtr = dResidualF32;
+            void** args = stackalloc void*[11];
+            args[0] = &dInF16; args[1] = &dW; args[2] = &dOutF32; args[3] = &biasPtr; args[4] = &resPtr;
+            args[5] = &inCA; args[6] = &outCA; args[7] = &tA; args[8] = &hA; args[9] = &wA; args[10] = &flagsA;
+            int totalN = tt * hh * ww;
+            uint gx = (uint)((outC + 127) / 128);
+            uint gy = (uint)((totalN + 127) / 128);
+            gpu.LaunchKernel(_fnConv3dImplicit, gx, gy, 1, 256, 1, 1, 0, stream, (IntPtr)args, "conv3d_k3_implicit_f16_mma");
+        }
+
+        void ApplyResInPlace(IntPtr featPtr, int ch, int tt, int hh, int ww, ResBlock3d rb)
+        {
+            int totalN = tt * hh * ww;
+            IntPtr tmp16 = EnsureBuf(ref dTmp16, ref tmp16Cap, (nuint)((long)totalN * ch * sizeof(ushort)));
+            IntPtr yPtr = EnsureBuf(ref dAux, ref auxCap, (nuint)((long)totalN * rb.Conv1.OutC * sizeof(float)));
+
+            NormSiluToF16(featPtr, tmp16, ch, tt, hh, ww);
+            Conv3dImplicit(tmp16, yPtr, IntPtr.Zero, ch, tt, hh, ww, rb.Conv1);
+
+            if (rb.Conv1.OutC != ch)
+                tmp16 = EnsureBuf(ref dTmp16, ref tmp16Cap, (nuint)((long)totalN * rb.Conv1.OutC * sizeof(ushort)));
+            NormSiluToF16(yPtr, tmp16, rb.Conv1.OutC, tt, hh, ww);
+            Conv3dImplicit(tmp16, featPtr, featPtr, rb.Conv1.OutC, tt, hh, ww, rb.Conv2);
+        }
+
+        try
+        {
+            nuint initBytes = (nuint)((long)initFeatNhwc.Length * sizeof(float));
+            IntPtr initPtr = EnsureBuf(ref dFeat, ref featCap, initBytes);
+            fixed (float* pInit = initFeatNhwc) CopyHtoDStream(initPtr, (IntPtr)pInit, initBytes);
+
+            IntPtr tmp16 = EnsureBuf(ref dTmp16, ref tmp16Cap, (nuint)((long)t * h * w * c * sizeof(ushort)));
+            F32ToF16(dFeat, tmp16, t * h * w * c);
+            IntPtr nextPtr = EnsureBuf(ref dAux, ref auxCap, (nuint)((long)t * h * w * _convIn.OutC * sizeof(float)));
+            Conv3dImplicit(tmp16, nextPtr, IntPtr.Zero, c, t, h, w, _convIn);
+            (dFeat, dAux) = (dAux, dFeat);
+            (featCap, auxCap) = (auxCap, featCap);
+            c = _convIn.OutC;
+
+            void** rArgs = stackalloc void*[6];
+            void** dArgs = stackalloc void*[10];
+            foreach (var db in _downBlocks)
+            {
+                foreach (var rb in db.Resnets)
+                    ApplyResInPlace(dFeat, c, t, h, w, rb);
+
+                int padT = db.St - 1, pt = t + padT, hw = h * w;
+                IntPtr dXp = dFeat;
+                bool ownsXp = false;
+                if (padT > 0)
+                {
+                    dXp = gpu.AllocateDevice((nuint)((long)pt * hw * c * sizeof(float)));
+                    ownsXp = true;
+                    int icA = c, tA = t, hwA = hw, padA = padT;
+                    long repTot = (long)pt * hw * c;
+                    rArgs[0] = &dFeat; rArgs[1] = &dXp; rArgs[2] = &icA; rArgs[3] = &tA; rArgs[4] = &hwA; rArgs[5] = &padA;
+                    gpu.LaunchKernel(_fnRep0Nhwc, (uint)((repTot + 255) / 256), 1, 1, 256, 1, 1, 0, stream, (IntPtr)rArgs, "vae_replicate_first_frame_nhwc_f32");
+                }
+
+                IntPtr dCx;
+                try
+                {
+                    tmp16 = EnsureBuf(ref dTmp16, ref tmp16Cap, (nuint)((long)pt * hw * c * sizeof(ushort)));
+                    F32ToF16(dXp, tmp16, pt * hw * c);
+                    dCx = EnsureBuf(ref dAux, ref auxCap, (nuint)((long)pt * hw * db.DownsamplerConv.OutC * sizeof(float)));
+                    Conv3dImplicit(tmp16, dCx, IntPtr.Zero, c, pt, h, w, db.DownsamplerConv);
+                }
+                finally
+                {
+                    if (ownsXp)
+                    {
+                        if (stream != IntPtr.Zero) gpu.Driver.Check(gpu.Driver.StreamSynchronize(stream), "StreamSynchronize(freeXp)");
+                        else gpu.Synchronize();
+                        gpu.FreeDevice(dXp);
+                    }
+                }
+
+                int outT = pt / db.St, outH = h / db.Sy, outW = w / db.Sx;
+                nuint downBytes = (nuint)((long)db.TargetOutC * outT * outH * outW * sizeof(float));
+                IntPtr dDown = gpu.AllocateDevice(downBytes);
+                try
+                {
+                    int convCA = db.DownsamplerConv.OutC, inCA = c, tgtCA = db.TargetOutC, tA = t, hA = h, wA = w;
+                    int stridesPacked = db.St | (db.Sy << 8) | (db.Sx << 16);
+                    long totDown = (long)db.TargetOutC * outT * outH * outW;
+                    dArgs[0] = &dCx; dArgs[1] = &dFeat; dArgs[2] = &dDown; dArgs[3] = &convCA; dArgs[4] = &inCA;
+                    dArgs[5] = &tgtCA; dArgs[6] = &tA; dArgs[7] = &hA; dArgs[8] = &wA; dArgs[9] = &stridesPacked;
+                    gpu.LaunchKernel(_fnDown3dNhwc, (uint)((totDown + 255) / 256), 1, 1, 256, 1, 1, 0, stream, (IntPtr)dArgs, "vae_downsample3d_residual_nhwc_f32");
+                }
+                catch
+                {
+                    gpu.FreeDevice(dDown);
+                    throw;
+                }
+
+                if (stream != IntPtr.Zero) gpu.Driver.Check(gpu.Driver.StreamSynchronize(stream), "StreamSynchronize(downSwap)");
+                else gpu.Synchronize();
+                gpu.FreeDevice(dFeat);
+                dFeat = dDown;
+                featCap = downBytes;
+                c = db.TargetOutC; t = outT; h = outH; w = outW;
+            }
+
+            foreach (var rb in _midBlocks)
+                ApplyResInPlace(dFeat, c, t, h, w, rb);
+
+            tmp16 = EnsureBuf(ref dTmp16, ref tmp16Cap, (nuint)((long)t * h * w * c * sizeof(ushort)));
+            NormSiluToF16(dFeat, tmp16, c, t, h, w);
+            IntPtr convOutPtr = EnsureBuf(ref dAux, ref auxCap, (nuint)((long)t * h * w * _convOut.OutC * sizeof(float)));
+            Conv3dImplicit(tmp16, convOutPtr, IntPtr.Zero, c, t, h, w, _convOut);
+            c = _convOut.OutC;
+
+            var outHost = new float[checked(c * t * h * w)];
+            if (stream != IntPtr.Zero) gpu.Driver.Check(gpu.Driver.StreamSynchronize(stream), "StreamSynchronize(encEnd)");
+            else gpu.Synchronize();
+            fixed (float* po = outHost) gpu.CopyToHost((IntPtr)po, convOutPtr, (nuint)((long)outHost.Length * sizeof(float)));
+            return (outHost, c, t, h, w);
+        }
+        finally
+        {
+            if (stream != IntPtr.Zero)
+            {
+                try { gpu.Driver.StreamSynchronize(stream); } catch { /* ignore */ }
+            }
+            if (dFeat != IntPtr.Zero) gpu.FreeDevice(dFeat);
+            if (dAux != IntPtr.Zero) gpu.FreeDevice(dAux);
+            if (dTmp16 != IntPtr.Zero) gpu.FreeDevice(dTmp16);
+            if (dWScratch != IntPtr.Zero) gpu.FreeDevice(dWScratch);
+            if (dBScratch != IntPtr.Zero) gpu.FreeDevice(dBScratch);
+        }
+    }
+
     private (float[] Feat, int C, int T, int H, int W) EncodeMetalResident(float[] initFeat, int c, int t, int h, int w)
     {
         MetalContext ctx = _metalCtx!;
-        MetalInferenceKernels inf = _metalInf!;
         Ltx2MetalKernels ltx = _metalLtx!;
-        const long maxIm2ColFloats = 32L * 1024 * 1024;
+        var deferredFree = new List<MetalBufferSlice>(128);
+
+        MetalBufferSlice Track(MetalBufferSlice s)
+        {
+            deferredFree.Add(s);
+            return s;
+        }
 
         MetalBufferSlice AllocCopy(float[] arr)
         {
-            var s = ctx.AllocateSlice((nuint)((long)arr.Length * sizeof(float)));
+            var s = Track(ctx.AllocateSlice((nuint)((long)arr.Length * sizeof(float))));
             arr.AsSpan().CopyTo(new Span<float>((void*)s.ContentsPtr, arr.Length));
             return s;
         }
 
-        MetalBufferSlice Conv3d(MetalBufferSlice sIn, int inC, int tt, int hh, int ww, Conv3dLayer conv)
+        MetalBufferSlice UploadWeights(Conv3dLayer conv, out bool isQ8)
         {
-            int outC = conv.OutC, hw = hh * ww, kCols = inC * 27, totalN = tt * hw;
-            int chunkT = Math.Clamp((int)(maxIm2ColFloats / Math.Max(1L, (long)hw * kCols)), 1, Math.Max(1, tt));
-            int maxN = chunkT * hw;
-            bool useQ8 = conv.WQ8 != null;
-
-            var sOut = ctx.AllocateSlice((nuint)((long)outC * totalN * sizeof(float)));
-            var sCol = ctx.AllocateSlice((nuint)((long)maxN * kCols * sizeof(float)));
-            var sYNT = ctx.AllocateSlice((nuint)((long)maxN * outC * sizeof(float)));
-            var sB = AllocCopy(conv.B);
-            MetalBufferSlice sW;
-            if (useQ8)
+            isQ8 = conv.WQ8 != null;
+            if (isQ8)
             {
-                sW = ctx.AllocateSlice((nuint)conv.WQ8!.Length);
+                var sW = Track(ctx.AllocateSlice((nuint)conv.WQ8!.Length));
                 conv.WQ8.AsSpan().CopyTo(new Span<byte>((void*)sW.ContentsPtr, conv.WQ8.Length));
+                return sW;
             }
-            else
-            {
-                sW = AllocCopy(conv.W!);
-            }
-
-            try
-            {
-                ctx.BeginBatch();
-                try
-                {
-                    for (int t0 = 0; t0 < tt; t0 += chunkT)
-                    {
-                        int tc = Math.Min(chunkT, tt - t0), n = tc * hw;
-                        ltx.Conv3dIm2Col(sIn, sCol, inC, tt, hh, ww, t0, tc, causal: true, reflectPad: false);
-                        inf.LinearGemm(useQ8 ? GgufType.Q8_0 : GgufType.F32, sW, sCol, sB, sYNT, (uint)n, (uint)outC, (uint)kCols, hasBias: true, useFp16TensorCore: true);
-                        ltx.Conv3dScatter(sYNT, sOut, outC, totalN, t0 * hw, n);
-                    }
-                    ctx.EndBatchAndWait();
-                }
-                catch { ctx.CancelBatch(); throw; }
-                return sOut;
-            }
-            finally
-            {
-                ctx.FreeDevice(sCol.ContentsPtr);
-                ctx.FreeDevice(sYNT.ContentsPtr);
-                ctx.FreeDevice(sB.ContentsPtr);
-                ctx.FreeDevice(sW.ContentsPtr);
-            }
+            return AllocCopy(conv.W!);
         }
 
-        MetalBufferSlice ApplyRes(MetalBufferSlice sX, int ch, int tt, int hh, int ww, ResBlock3d rb)
+        MetalBufferSlice EncodeConv(MetalBufferSlice sIn, int inC, int tt, int hh, int ww, Conv3dLayer conv, MetalBufferSlice residualOrDummy, bool addResidual)
         {
-            int cnt = checked(ch * tt * hh * ww);
-            var sTmp = ctx.AllocateSlice((nuint)((long)cnt * sizeof(float)));
-            new Span<float>((void*)sX.ContentsPtr, cnt).CopyTo(new Span<float>((void*)sTmp.ContentsPtr, cnt));
-            ltx.PerChannelRmsNormSilu(sTmp, ch, tt * hh * ww, _normEps, applySilu: true);
-            var sY = Conv3d(sTmp, ch, tt, hh, ww, rb.Conv1);
-            ctx.FreeDevice(sTmp.ContentsPtr);
-            ltx.PerChannelRmsNormSilu(sY, rb.Conv1.OutC, tt * hh * ww, _normEps, applySilu: true);
-            var sZ = Conv3d(sY, rb.Conv1.OutC, tt, hh, ww, rb.Conv2);
-            ctx.FreeDevice(sY.ContentsPtr);
-            ltx.VecAdd(sZ, sX, cnt);
-            return sZ;
+            var sW = UploadWeights(conv, out bool isQ8);
+            var sB = AllocCopy(conv.B);
+            var sOut = Track(ctx.AllocateSlice((nuint)((long)conv.OutC * tt * hh * ww * sizeof(float))));
+            ltx.Conv3dImplicit(isQ8, sIn, sW, sB, residualOrDummy, sOut, inC, conv.OutC, tt, hh, ww, t0: 0, tc: tt, causal: true, reflectPad: false, hasBias: true, addResidual: addResidual);
+            return sOut;
         }
 
+        // Single MTLCommandBuffer encoding the entire VAE encode pipeline:
+        // ZERO im2col, ZERO scatter, ZERO ResBlock CPU clones, ZERO intermediate sync barriers.
         var sFeat = AllocCopy(initFeat);
+        int curC = c, curT = t, curH = h, curW = w;
+
         try
         {
-            var sNext = Conv3d(sFeat, c, t, h, w, _convIn);
-            ctx.FreeDevice(sFeat.ContentsPtr); sFeat = sNext; c = _convIn.OutC;
-
-            foreach (var db in _downBlocks)
+            ctx.BeginBatch();
+            try
             {
-                foreach (var rb in db.Resnets)
-                {
-                    sNext = ApplyRes(sFeat, c, t, h, w, rb);
-                    ctx.FreeDevice(sFeat.ContentsPtr); sFeat = sNext;
-                }
-                int padT = db.St - 1, pt = t + padT, hw = h * w;
-                var sXp = sFeat;
-                bool ownsXp = false;
-                if (padT > 0)
-                {
-                    sXp = ctx.AllocateSlice((nuint)((long)c * pt * hw * sizeof(float)));
-                    ownsXp = true;
-                    ltx.ReplicateFirstFrame(sFeat, sXp, c, t, hw, padT);
-                }
-                var sCx = Conv3d(sXp, c, pt, h, w, db.DownsamplerConv);
-                if (ownsXp) ctx.FreeDevice(sXp.ContentsPtr);
+                sFeat = EncodeConv(sFeat, curC, curT, curH, curW, _convIn, ctx.DummySlice, addResidual: false);
+                curC = _convIn.OutC;
 
-                int outT = pt / db.St, outH = h / db.Sy, outW = w / db.Sx;
-                var sDown = ctx.AllocateSlice((nuint)((long)db.TargetOutC * outT * outH * outW * sizeof(float)));
-                ltx.Downsample3dResidual(sCx, sFeat, sDown, db.DownsamplerConv.OutC, c, db.TargetOutC, t, h, w, db.St, db.Sy, db.Sx);
-                ctx.FreeDevice(sCx.ContentsPtr);
-                ctx.FreeDevice(sFeat.ContentsPtr); sFeat = sDown; c = db.TargetOutC; t = outT; h = outH; w = outW;
+                foreach (var db in _downBlocks)
+                {
+                    foreach (var rb in db.Resnets)
+                    {
+                        int n = curT * curH * curW;
+                        var sTmp = Track(ctx.AllocateSlice((nuint)((long)curC * n * sizeof(float))));
+                        ltx.PerChannelRmsNormSiluOut(sFeat, sTmp, curC, n, _normEps, applySilu: true);
+                        var sY = EncodeConv(sTmp, curC, curT, curH, curW, rb.Conv1, ctx.DummySlice, addResidual: false);
+                        ltx.PerChannelRmsNormSilu(sY, rb.Conv1.OutC, n, _normEps, applySilu: true);
+                        sFeat = EncodeConv(sY, rb.Conv1.OutC, curT, curH, curW, rb.Conv2, sFeat, addResidual: true);
+                    }
+
+                    int padT = db.St - 1, pt = curT + padT, hw = curH * curW;
+                    var sXp = sFeat;
+                    if (padT > 0)
+                    {
+                        sXp = Track(ctx.AllocateSlice((nuint)((long)curC * pt * hw * sizeof(float))));
+                        ltx.ReplicateFirstFrame(sFeat, sXp, curC, curT, hw, padT);
+                    }
+                    var sCx = EncodeConv(sXp, curC, pt, curH, curW, db.DownsamplerConv, ctx.DummySlice, addResidual: false);
+
+                    int outT = pt / db.St, outH = curH / db.Sy, outW = curW / db.Sx;
+                    var sDown = Track(ctx.AllocateSlice((nuint)((long)db.TargetOutC * outT * outH * outW * sizeof(float))));
+                    ltx.Downsample3dResidual(sCx, sFeat, sDown, db.DownsamplerConv.OutC, curC, db.TargetOutC, curT, curH, curW, db.St, db.Sy, db.Sx);
+                    sFeat = sDown; curC = db.TargetOutC; curT = outT; curH = outH; curW = outW;
+                }
+
+                foreach (var rb in _midBlocks)
+                {
+                    int n = curT * curH * curW;
+                    var sTmp = Track(ctx.AllocateSlice((nuint)((long)curC * n * sizeof(float))));
+                    ltx.PerChannelRmsNormSiluOut(sFeat, sTmp, curC, n, _normEps, applySilu: true);
+                    var sY = EncodeConv(sTmp, curC, curT, curH, curW, rb.Conv1, ctx.DummySlice, addResidual: false);
+                    ltx.PerChannelRmsNormSilu(sY, rb.Conv1.OutC, n, _normEps, applySilu: true);
+                    sFeat = EncodeConv(sY, rb.Conv1.OutC, curT, curH, curW, rb.Conv2, sFeat, addResidual: true);
+                }
+
+                ltx.PerChannelRmsNormSilu(sFeat, curC, curT * curH * curW, _normEps, applySilu: true);
+                sFeat = EncodeConv(sFeat, curC, curT, curH, curW, _convOut, ctx.DummySlice, addResidual: false);
+                curC = _convOut.OutC;
+
+                ctx.EndBatchAndWait();
+            }
+            catch
+            {
+                ctx.CancelBatch();
+                throw;
             }
 
-            foreach (var rb in _midBlocks)
-            {
-                sNext = ApplyRes(sFeat, c, t, h, w, rb);
-                ctx.FreeDevice(sFeat.ContentsPtr); sFeat = sNext;
-            }
-
-            ltx.PerChannelRmsNormSilu(sFeat, c, t * h * w, _normEps, applySilu: true);
-            sNext = Conv3d(sFeat, c, t, h, w, _convOut);
-            ctx.FreeDevice(sFeat.ContentsPtr); sFeat = sNext; c = _convOut.OutC;
-
-            var outHost = new float[checked(c * t * h * w)];
+            var outHost = new float[checked(curC * curT * curH * curW)];
             new Span<float>((void*)sFeat.ContentsPtr, outHost.Length).CopyTo(outHost);
-            return (outHost, c, t, h, w);
+            return (outHost, curC, curT, curH, curW);
         }
-        finally { ctx.FreeDevice(sFeat.ContentsPtr); }
+        finally
+        {
+            for (int i = deferredFree.Count - 1; i >= 0; i--)
+                ctx.FreeDevice(deferredFree[i].ContentsPtr);
+        }
     }
 
     public void Dispose()
     {
         if (_disposed) return;
         _disposed = true;
+        if (_gpu != null)
+        {
+            try
+            {
+                _gpu.MakeCurrent();
+                if (_computeStream != IntPtr.Zero)
+                {
+                    _gpu.Driver.StreamSynchronize(_computeStream);
+                    _gpu.Driver.StreamDestroy(_computeStream);
+                    _computeStream = IntPtr.Zero;
+                }
+                foreach (var kv in _gpuWeightCache)
+                {
+                    if (kv.Value.DW != IntPtr.Zero) _gpu.FreeDevice(kv.Value.DW);
+                    if (kv.Value.DB != IntPtr.Zero) _gpu.FreeDevice(kv.Value.DB);
+                }
+                _gpuWeightCache.Clear();
+                _gpuWeightCacheBytes = 0;
+            }
+            catch
+            {
+                // Ignore cleanup errors during teardown.
+            }
+        }
         _gpu?.Dispose(); _gpu = null;
         _metalLtx?.Dispose(); _metalLtx = null;
         _metalInf?.Dispose(); _metalInf = null;

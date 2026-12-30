@@ -130,8 +130,12 @@ public sealed class Ltx2GenerationPipeline : IDisposable
     public long LoadElapsedMilliseconds => DiT.LoadMilliseconds;
     public double LastImageEncodeMilliseconds { get; private set; }
     public double LastEncodeMilliseconds { get; private set; }
+    public double LastGemmaEncodeMilliseconds { get; private set; }
+    public double LastConnectorsMilliseconds { get; private set; }
     public double LastDenoiseMilliseconds { get; private set; }
     public double LastDecodeMilliseconds { get; private set; }
+    public double LastVideoDecodeMilliseconds { get; private set; }
+    public double LastAudioDecodeMilliseconds { get; private set; }
     public bool LastPromptCacheHit { get; private set; }
     public string ActiveBackend => DiT.ActiveBackend;
     public Ltx2WeightPrecision WeightPrecision => DiT.WeightPrecision;
@@ -141,6 +145,10 @@ public sealed class Ltx2GenerationPipeline : IDisposable
     public bool HasTrainedTextEncoder => _gemma3 != null && _connectors != null;
     public bool HasTrainedImageEncoder => _realVideoVaeEncoder != null || (!string.IsNullOrWhiteSpace(_vaeDirForLazyEncoder) && Directory.Exists(_vaeDirForLazyEncoder));
     public bool IsVideoVaeGpuIm2ColActive => _realVideoVae?.IsGpuIm2ColActive ?? false;
+    public bool IsConnectorsGpuAccelerated => _connectors?.IsGpuAccelerated ?? false;
+    public string ConnectorsBackend => _connectors?.ActiveBackend ?? "None";
+    public bool IsAudioVocoderGpuAccelerated => _realAudioVocoder?.IsGpuAccelerated ?? false;
+    public string AudioVocoderBackend => _realAudioVocoder?.ActiveBackend ?? "None";
 
     private readonly Ltx2Gemma3TextEncoder? _gemma3;
     private readonly Ltx2TextConnectors? _connectors;
@@ -267,14 +275,14 @@ public sealed class Ltx2GenerationPipeline : IDisposable
                 gemma3 = Ltx2Gemma3TextEncoder.LoadFromDirectory(modelDir, devicePreference, resolvedGemmaCache);
             }
             if (Directory.Exists(connDir))
-                connectors = Ltx2TextConnectors.LoadFromDirectory(connDir, cfg.Connectors);
+                connectors = Ltx2TextConnectors.LoadFromDirectory(connDir, cfg.Connectors, devicePreference);
             if (Directory.Exists(vaeDir))
             {
                 realVae = Ltx2RealVideoVaeDecoder.LoadFromDirectory(vaeDir, cfg.VideoVae, devicePreference);
                 lazyVaeDir = vaeDir;
             }
             if (Directory.Exists(aVaeDir) && Directory.Exists(vocDir))
-                realAudio = Ltx2RealAudioVaeVocoder.LoadFromDirectories(aVaeDir, vocDir, cfg.AudioVae, cfg.Vocoder);
+                realAudio = Ltx2RealAudioVaeVocoder.LoadFromDirectories(aVaeDir, vocDir, cfg.AudioVae, cfg.Vocoder, devicePreference);
         }
 
         return new Ltx2GenerationPipeline(
@@ -328,6 +336,8 @@ public sealed class Ltx2GenerationPipeline : IDisposable
         {
             LastPromptCacheHit = true;
             LastEncodeMilliseconds = 0.0;
+            LastGemmaEncodeMilliseconds = 0.0;
+            LastConnectorsMilliseconds = 0.0;
             txtTokens = vCtx.Length / Math.Max(1, Config.Transformer.CaptionChannels);
         }
         else
@@ -336,14 +346,20 @@ public sealed class Ltx2GenerationPipeline : IDisposable
             if (_gemma3 != null && _connectors != null)
             {
                 int seqLen = Math.Max(128, ((txtTokens + 127) / 128) * 128);
+                var gemmaSw = Stopwatch.StartNew();
                 var (hiddenStates, attnMask) = _gemma3.Encode(prompt, seqLen);
+                LastGemmaEncodeMilliseconds = gemmaSw.Elapsed.TotalMilliseconds;
+                var connSw = Stopwatch.StartNew();
                 (vCtx, aCtx) = _connectors.Forward(hiddenStates, seqLen, attnMask, leftPadded: true);
+                LastConnectorsMilliseconds = connSw.Elapsed.TotalMilliseconds;
                 txtTokens = seqLen;
             }
             else
             {
                 vCtx = EncodeDeterministicPrompt(prompt, txtTokens, Config.Transformer.CaptionChannels, salt: 11);
                 aCtx = EncodeDeterministicPrompt(prompt, txtTokens, Config.Transformer.CaptionChannels, salt: 29);
+                LastGemmaEncodeMilliseconds = 0.0;
+                LastConnectorsMilliseconds = 0.0;
             }
             PromptCache.Put(prompt, doCfg, vCtx, aCtx);
             LastPromptCacheHit = false;
@@ -424,12 +440,17 @@ public sealed class Ltx2GenerationPipeline : IDisposable
             outH = height * 2;
         }
 
+        var vDecSw = Stopwatch.StartNew();
         List<byte[]> frames = _realVideoVae != null
             ? _realVideoVae.Decode(finalVLatents, vFrames, decVH, decVW, Config.Transformer.InChannels)
             : VideoDecoder.Decode(finalVLatents, vFrames, decVH, decVW, Config.Transformer.InChannels, numFrames, outW, outH);
+        LastVideoDecodeMilliseconds = vDecSw.Elapsed.TotalMilliseconds;
+
+        var aDecSw = Stopwatch.StartNew();
         float[] audioPcm = _realAudioVocoder != null
             ? _realAudioVocoder.Decode(aLatents, aFrames, Config.Transformer.AudioInChannels)
             : AudioVocoder.Decode(aLatents, aFrames, Config.Transformer.AudioInChannels, actualDuration);
+        LastAudioDecodeMilliseconds = aDecSw.Elapsed.TotalMilliseconds;
         int outSampleRate = _realAudioVocoder?.SampleRate ?? AudioVocoder.SampleRate;
         int outChannels = _realAudioVocoder?.Channels ?? AudioVocoder.Channels;
         LastDecodeMilliseconds = decSw.Elapsed.TotalMilliseconds;

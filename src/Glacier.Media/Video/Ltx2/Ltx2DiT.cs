@@ -4,6 +4,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -280,15 +281,46 @@ public sealed class Ltx2AdaLnSingle
         for (int i = 0; i < x.Length; i++) x[i] = Silu(x[i]);
     }
 
-    private static void MatVec(ReadOnlySpan<float> w, ReadOnlySpan<float> b, ReadOnlySpan<float> x, Span<float> y, int cols, int rows)
+    private static unsafe void MatVec(float[] w, float[] b, float[] x, float[] y, int cols, int rows)
     {
-        for (int r = 0; r < rows; r++)
+        long totalWork = (long)rows * cols;
+        if (totalWork < 65_536)
         {
-            int off = r * cols;
-            float sum = b[r];
-            for (int c = 0; c < cols; c++)
-                sum += w[off + c] * x[c];
-            y[r] = sum;
+            for (int r = 0; r < rows; r++)
+            {
+                int off = r * cols;
+                float sum = b[r];
+                for (int c = 0; c < cols; c++)
+                    sum += w[off + c] * x[c];
+                y[r] = sum;
+            }
+            return;
+        }
+
+        int vecWidth = Vector<float>.Count;
+        int simdEnd = cols - (cols % vecWidth);
+        fixed (float* pW = w) fixed (float* pB = b) fixed (float* pX = x) fixed (float* pY = y)
+        {
+            nint wAddr = (nint)pW, bAddr = (nint)pB, xAddr = (nint)pX, yAddr = (nint)pY;
+            int chunk = Math.Max(64, rows / Math.Max(1, Environment.ProcessorCount * 2));
+            Parallel.For(0, (rows + chunk - 1) / chunk, chunkIdx =>
+            {
+                float* wp = (float*)wAddr, bp = (float*)bAddr, xp = (float*)xAddr, yp = (float*)yAddr;
+                int rStart = chunkIdx * chunk;
+                int rEnd = Math.Min(rows, rStart + chunk);
+                for (int r = rStart; r < rEnd; r++)
+                {
+                    float* rowPtr = wp + (long)r * cols;
+                    var acc = Vector<float>.Zero;
+                    int c = 0;
+                    for (; c < simdEnd; c += vecWidth)
+                        acc += Vector.Load(rowPtr + c) * Vector.Load(xp + c);
+                    float sum = bp[r] + Vector.Sum(acc);
+                    for (; c < cols; c++)
+                        sum += rowPtr[c] * xp[c];
+                    yp[r] = sum;
+                }
+            });
         }
     }
 }
@@ -344,6 +376,14 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
     private float[] _aRopeCos = [], _aRopeSin = [];
     private bool _ropeUploadedToGpu;
 
+    // Step-invariant projected caption cache (avoids recomputing ~11.4 GFLOPs/step across 8 Euler steps)
+    private float[]? _cachedVTxtSrc;
+    private int _cachedVTxtTok;
+    private float[]? _cachedVTxtOut;
+    private float[]? _cachedATxtSrc;
+    private int _cachedATxtTok;
+    private float[]? _cachedATxtOut;
+
     // Dual-vendor GPU state (CUDA + ROCm/HIP)
     private MediaGpuRuntime? _gpu;
     private AsyncBlockStreamer? _streamer;
@@ -364,6 +404,12 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
     public string ActiveBackend => _gpu != null && _streamer != null ? _gpu.ActiveBackend : (IsMetalAccelerated ? "Metal" : "Cpu");
     public string? GpuDeviceName => _gpu?.DeviceName ?? _metalCtx?.DeviceName;
     public ulong PeakStreamVramBytes => _streamer?.PeakResidentVramBytes ?? (IsMetalAccelerated ? (ulong)BlockLayout.TotalBytes : 0UL);
+    public int ResidentBlockCount => _streamer?.ResidentBlockCount ?? 0;
+    public int TotalBlockCount => Config.NumLayers;
+    public ulong ResidentWeightVramBytes => _streamer?.ResidentWeightVramBytes ?? 0UL;
+    public long BlocksServedFromVram => _streamer?.BlocksServedFromVram ?? 0L;
+    public long BlocksStreamedOverPcie => _streamer?.BlocksStreamed ?? 0L;
+    public int RegisteredHostRangeCount => _streamer?.RegisteredHostRangeCount ?? 0;
 
     private Ltx2DiT(
         Ltx2TransformerConfig config,
@@ -832,25 +878,55 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
         MatMulF32Cpu(_videoProjInW, _videoProjInB, videoLatents, vX, Config.InChannels, vDim, vTokens);
         MatMulF32Cpu(_audioProjInW, _audioProjInB, audioLatents, aX, Config.AudioInChannels, aDim, aFrames);
 
-        // Exact 2-layer GELU caption projections matching LTX2VideoTransformer3DModel
+        // Exact 2-layer GELU caption projections matching LTX2VideoTransformer3DModel (cached across steps!)
         float[] vTxt = [];
         if (numVideoTxtTokens > 0 && videoPromptContext.Length >= numVideoTxtTokens * Config.CaptionChannels)
         {
-            vTxt = new float[numVideoTxtTokens * Config.CrossAttentionDim];
-            var h = new float[numVideoTxtTokens * Config.CrossAttentionDim];
-            MatMulF32Cpu(_videoCaption1W, _videoCaption1B, videoPromptContext, h, Config.CaptionChannels, Config.CrossAttentionDim, numVideoTxtTokens);
-            GeluApproxInPlaceCpu(h);
-            MatMulF32Cpu(_videoCaption2W, _videoCaption2B, h, vTxt, Config.CrossAttentionDim, Config.CrossAttentionDim, numVideoTxtTokens);
+            int needed = numVideoTxtTokens * Config.CaptionChannels;
+            ReadOnlySpan<float> srcSlice = videoPromptContext[..needed];
+            if (_cachedVTxtTok == numVideoTxtTokens &&
+                _cachedVTxtSrc != null &&
+                _cachedVTxtOut != null &&
+                MemoryMarshal.AsBytes(_cachedVTxtSrc.AsSpan()).SequenceEqual(MemoryMarshal.AsBytes(srcSlice)))
+            {
+                vTxt = _cachedVTxtOut;
+            }
+            else
+            {
+                vTxt = new float[numVideoTxtTokens * Config.CrossAttentionDim];
+                var h = new float[numVideoTxtTokens * Config.CrossAttentionDim];
+                MatMulF32Cpu(_videoCaption1W, _videoCaption1B, srcSlice, h, Config.CaptionChannels, Config.CrossAttentionDim, numVideoTxtTokens);
+                GeluApproxInPlaceCpu(h);
+                MatMulF32Cpu(_videoCaption2W, _videoCaption2B, h, vTxt, Config.CrossAttentionDim, Config.CrossAttentionDim, numVideoTxtTokens);
+                _cachedVTxtSrc = srcSlice.ToArray();
+                _cachedVTxtTok = numVideoTxtTokens;
+                _cachedVTxtOut = vTxt;
+            }
         }
 
         float[] aTxt = [];
         if (numAudioTxtTokens > 0 && audioPromptContext.Length >= numAudioTxtTokens * Config.CaptionChannels)
         {
-            aTxt = new float[numAudioTxtTokens * Config.AudioCrossAttentionDim];
-            var h = new float[numAudioTxtTokens * Config.AudioCrossAttentionDim];
-            MatMulF32Cpu(_audioCaption1W, _audioCaption1B, audioPromptContext, h, Config.CaptionChannels, Config.AudioCrossAttentionDim, numAudioTxtTokens);
-            GeluApproxInPlaceCpu(h);
-            MatMulF32Cpu(_audioCaption2W, _audioCaption2B, h, aTxt, Config.AudioCrossAttentionDim, Config.AudioCrossAttentionDim, numAudioTxtTokens);
+            int needed = numAudioTxtTokens * Config.CaptionChannels;
+            ReadOnlySpan<float> srcSlice = audioPromptContext[..needed];
+            if (_cachedATxtTok == numAudioTxtTokens &&
+                _cachedATxtSrc != null &&
+                _cachedATxtOut != null &&
+                MemoryMarshal.AsBytes(_cachedATxtSrc.AsSpan()).SequenceEqual(MemoryMarshal.AsBytes(srcSlice)))
+            {
+                aTxt = _cachedATxtOut;
+            }
+            else
+            {
+                aTxt = new float[numAudioTxtTokens * Config.AudioCrossAttentionDim];
+                var h = new float[numAudioTxtTokens * Config.AudioCrossAttentionDim];
+                MatMulF32Cpu(_audioCaption1W, _audioCaption1B, srcSlice, h, Config.CaptionChannels, Config.AudioCrossAttentionDim, numAudioTxtTokens);
+                GeluApproxInPlaceCpu(h);
+                MatMulF32Cpu(_audioCaption2W, _audioCaption2B, h, aTxt, Config.AudioCrossAttentionDim, Config.AudioCrossAttentionDim, numAudioTxtTokens);
+                _cachedATxtSrc = srcSlice.ToArray();
+                _cachedATxtTok = numAudioTxtTokens;
+                _cachedATxtOut = aTxt;
+            }
         }
 
         // Exact sinusoidal AdaLN-single timestep embeddings
@@ -1085,16 +1161,45 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
 
     private static void MatMulF32Cpu(ReadOnlySpan<float> w, ReadOnlySpan<float> b, ReadOnlySpan<float> x, Span<float> y, int cols, int rows, int batch)
     {
-        for (int t = 0; t < batch; t++)
+        long work = (long)batch * rows * cols;
+        if (work < 65_536 || cols < Vector<float>.Count)
         {
-            int xOff = t * cols; int yOff = t * rows;
-            for (int r = 0; r < rows; r++)
+            for (int t = 0; t < batch; t++)
             {
-                int wOff = r * cols;
-                float sum = b.IsEmpty ? 0f : b[r];
-                for (int c = 0; c < cols; c++) sum += x[xOff + c] * w[wOff + c];
-                y[yOff + r] = sum;
+                int xOff = t * cols; int yOff = t * rows;
+                for (int r = 0; r < rows; r++)
+                {
+                    int wOff = r * cols;
+                    float sum = b.IsEmpty ? 0f : b[r];
+                    for (int c = 0; c < cols; c++) sum += x[xOff + c] * w[wOff + c];
+                    y[yOff + r] = sum;
+                }
             }
+            return;
+        }
+
+        int vecWidth = Vector<float>.Count;
+        int simdEnd = cols - (cols % vecWidth);
+        bool hasBias = !b.IsEmpty;
+        fixed (float* pW = w) fixed (float* pB = b) fixed (float* pX = x) fixed (float* pY = y)
+        {
+            nint wAddr = (nint)pW, bAddr = (nint)pB, xAddr = (nint)pX, yAddr = (nint)pY;
+            Parallel.For(0, batch, t =>
+            {
+                float* wp = (float*)wAddr, bp = (float*)bAddr, xp = (float*)xAddr + (long)t * cols, yp = (float*)yAddr + (long)t * rows;
+                for (int r = 0; r < rows; r++)
+                {
+                    float* rowPtr = wp + (long)r * cols;
+                    var acc = Vector<float>.Zero;
+                    int c = 0;
+                    for (; c < simdEnd; c += vecWidth)
+                        acc += Vector.Load(xp + c) * Vector.Load(rowPtr + c);
+                    float sum = (hasBias ? bp[r] : 0f) + Vector.Sum(acc);
+                    for (; c < cols; c++)
+                        sum += xp[c] * rowPtr[c];
+                    yp[r] = sum;
+                }
+            });
         }
     }
 
