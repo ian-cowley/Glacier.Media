@@ -109,6 +109,11 @@ public sealed unsafe partial class Ltx2DiT
         }
     }
 
+    private IntPtr _fnAttnBiFlash;
+    private IntPtr _fnAttnCrossFlash;
+
+    public bool IsFlashAttentionActive => IsGpuAccelerated && _fnAttnBiFlash != IntPtr.Zero && _fnAttnCrossFlash != IntPtr.Zero;
+
     private void TryInitGpu(MediaDevicePreference preference)
     {
         if (preference == MediaDevicePreference.Cpu) return;
@@ -121,6 +126,8 @@ public sealed unsafe partial class Ltx2DiT
 
             _fnAttnBidirectional = gpu.GetFunction("attention_bidirectional_batch");
             _fnAttnCross = gpu.GetFunction("attention_cross_batch");
+            _fnAttnBiFlash = gpu.TryGetFunction("attention_bidirectional_flash_batch");
+            _fnAttnCrossFlash = gpu.TryGetFunction("attention_cross_flash_batch");
             _fnGelu = gpu.GetFunction("flux_gelu_kernel");
             _fnRmsNorm = gpu.GetFunction("rms_norm_batch");
             _fnAdaLn = gpu.GetFunction("flux_adaln_kernel");
@@ -380,6 +387,11 @@ public sealed unsafe partial class Ltx2DiT
         int h = heads, hd = headDim, t = tokens; float sc = scale;
         void** a = stackalloc void*[8];
         a[0] = &dQ; a[1] = &dK; a[2] = &dV; a[3] = &dOut; a[4] = &h; a[5] = &hd; a[6] = &t; a[7] = &sc;
+        if (_fnAttnBiFlash != IntPtr.Zero && headDim <= 128)
+        {
+            gpu.LaunchKernel(_fnAttnBiFlash, (uint)heads, (uint)((tokens + 31) / 32), 1, 128, 1, 1, 0, stream, (IntPtr)a, "attention_bidirectional_flash_batch");
+            return;
+        }
         gpu.LaunchKernel(_fnAttnBidirectional, (uint)heads, (uint)tokens, 1, 128, 1, 1, 0, stream, (IntPtr)a, "attention_bidirectional_batch");
     }
 
@@ -388,6 +400,11 @@ public sealed unsafe partial class Ltx2DiT
         int h = heads, hd = headDim, qt = qTokens, kt = kvTokens; float sc = scale;
         void** a = stackalloc void*[9];
         a[0] = &dQ; a[1] = &dK; a[2] = &dV; a[3] = &dOut; a[4] = &h; a[5] = &hd; a[6] = &qt; a[7] = &kt; a[8] = &sc;
+        if (_fnAttnCrossFlash != IntPtr.Zero && headDim <= 128)
+        {
+            gpu.LaunchKernel(_fnAttnCrossFlash, (uint)heads, (uint)((qTokens + 31) / 32), 1, 128, 1, 1, 0, stream, (IntPtr)a, "attention_cross_flash_batch");
+            return;
+        }
         gpu.LaunchKernel(_fnAttnCross, (uint)heads, (uint)qTokens, 1, 128, 1, 1, 0, stream, (IntPtr)a, "attention_cross_batch");
     }
 

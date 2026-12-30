@@ -174,7 +174,8 @@ public sealed class Ltx2GenerationPipeline : IDisposable
         MediaDevicePreference devicePreference = MediaDevicePreference.Auto,
         int promptCacheSize = 16,
         string? slabCachePath = null,
-        bool loadRealTextAndDecoders = true)
+        bool loadRealTextAndDecoders = true,
+        string? gemmaCachePath = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(modelDir);
         if (!Directory.Exists(modelDir))
@@ -227,7 +228,18 @@ public sealed class Ltx2GenerationPipeline : IDisposable
             string vocDir = Path.Combine(modelDir, "vocoder");
 
             if (Directory.Exists(teDir) && File.Exists(Path.Combine(modelDir, "tokenizer", "tokenizer.json")))
-                gemma3 = Ltx2Gemma3TextEncoder.LoadFromDirectory(modelDir, devicePreference);
+            {
+                string? resolvedGemmaCache = gemmaCachePath;
+                if (string.IsNullOrWhiteSpace(resolvedGemmaCache))
+                    resolvedGemmaCache = Environment.GetEnvironmentVariable("GLACIER_LTX2_GEMMA_CACHE_PATH");
+                if (string.IsNullOrWhiteSpace(resolvedGemmaCache) && !string.IsNullOrWhiteSpace(slabCachePath))
+                {
+                    string? cacheDir = Path.GetDirectoryName(Path.GetFullPath(slabCachePath));
+                    if (!string.IsNullOrEmpty(cacheDir))
+                        resolvedGemmaCache = Path.Combine(cacheDir, "gemma3_12b_text.gemma3q4k");
+                }
+                gemma3 = Ltx2Gemma3TextEncoder.LoadFromDirectory(modelDir, devicePreference, resolvedGemmaCache);
+            }
             if (Directory.Exists(connDir))
                 connectors = Ltx2TextConnectors.LoadFromDirectory(connDir, cfg.Connectors);
             if (Directory.Exists(vaeDir))
