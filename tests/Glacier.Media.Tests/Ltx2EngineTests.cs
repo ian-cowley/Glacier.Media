@@ -211,6 +211,7 @@ public sealed class Ltx2EngineTests
 
             Assert.Equal("Cpu", cpuDit.ActiveBackend);
             Assert.True(gpuDit.IsGpuAccelerated, $"Expected CUDA acceleration for {precision}");
+            Assert.True(gpuDit.IsInVramSplitRopeActive, $"Expected in-VRAM rope_split_in_vram kernel for {precision}");
 
             var cpuV = new float[vLat.Length]; var cpuA = new float[aLat.Length];
             var gpuV = new float[vLat.Length]; var gpuA = new float[aLat.Length];
@@ -222,12 +223,57 @@ public sealed class Ltx2EngineTests
             double cosA = Cosine(cpuA, gpuA);
             float maxV = MaxAbsDiff(cpuV, gpuV);
             float maxA = MaxAbsDiff(cpuA, gpuA);
-            _output.WriteLine($"{precision}: gpu={gpuDit.GpuDeviceName}, slab={gpuDit.BlockSlabBytes / 1024.0:F1}KB, cosV={cosV:F6}, cosA={cosA:F6}, maxV={maxV:E3}, maxA={maxA:E3}");
+            _output.WriteLine($"{precision}: gpu={gpuDit.GpuDeviceName}, inVramRope={gpuDit.IsInVramSplitRopeActive}, slab={gpuDit.BlockSlabBytes / 1024.0:F1}KB, cosV={cosV:F6}, cosA={cosA:F6}, maxV={maxV:E3}, maxA={maxA:E3}");
 
-            Assert.True(cosV > 0.999, $"Video cosine parity failed for {precision}: {cosV}");
-            Assert.True(cosA > 0.999, $"Audio cosine parity failed for {precision}: {cosA}");
+            Assert.True(cosV > 0.9999, $"Video cosine parity failed for {precision}: {cosV}");
+            Assert.True(cosA > 0.9999, $"Audio cosine parity failed for {precision}: {cosA}");
             Assert.True(maxV < 5e-2f, $"Video maxAbsDiff too large for {precision}: {maxV}");
             Assert.True(maxA < 5e-2f, $"Audio maxAbsDiff too large for {precision}: {maxA}");
+        }
+    }
+
+    [Fact]
+    public void SlabCacheFile_RoundTripMmapMatchesInMemoryDiT()
+    {
+        var cfg = Ltx2ModelConfig.CreateTinyForTest(numLayers: 2).Transformer;
+        var vLat = MakeRamp(2 * 2 * 2 * cfg.InChannels, 0.1f);
+        var aLat = MakeRamp(4 * cfg.AudioInChannels, -0.15f);
+        var vCtx = MakeRamp(4 * cfg.CaptionChannels, 0.05f);
+        var aCtx = MakeRamp(4 * cfg.CaptionChannels, 0.08f);
+
+        string tmpDir = Path.Combine(Path.GetTempPath(), "glacier_ltx2_slab_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            string cachePath = Path.Combine(tmpDir, "tiny.ltx2q4");
+            var memV = new float[vLat.Length];
+            var memA = new float[aLat.Length];
+            using (var memDit = Ltx2DiT.CreateSyntheticForTest(cfg, seed: 77, Ltx2WeightPrecision.Q4_0, MediaDevicePreference.Cpu))
+            {
+                Assert.False(memDit.IsMmapBacked);
+                memDit.PredictVelocity(vLat, 2, 2, 2, aLat, 4, 0.5f, vCtx, 4, aCtx, 4, memV, memA);
+                Ltx2SlabCacheFile.Save(cachePath, memDit);
+            }
+
+            Assert.True(File.Exists(cachePath));
+            using var mmapDit = Ltx2DiT.LoadFromSlabCache(cfg, cachePath, Ltx2WeightPrecision.Q4_0, MediaDevicePreference.Cpu);
+            Assert.True(mmapDit.IsMmapBacked);
+            Assert.Equal(cfg.NumLayers, mmapDit.Config.NumLayers);
+
+            var mmapV = new float[vLat.Length];
+            var mmapA = new float[aLat.Length];
+            mmapDit.PredictVelocity(vLat, 2, 2, 2, aLat, 4, 0.5f, vCtx, 4, aCtx, 4, mmapV, mmapA);
+
+            float maxV = MaxAbsDiff(memV, mmapV);
+            float maxA = MaxAbsDiff(memA, mmapA);
+            _output.WriteLine($"SlabCache mmap round-trip: fileBytes={new FileInfo(cachePath).Length}, openMs={mmapDit.LoadMilliseconds}, maxV={maxV:E3}, maxA={maxA:E3}");
+            Assert.Equal(0.0f, maxV);
+            Assert.Equal(0.0f, maxA);
+        }
+        finally
+        {
+            if (Directory.Exists(tmpDir))
+                Directory.Delete(tmpDir, recursive: true);
         }
     }
 
@@ -314,28 +360,93 @@ public sealed class Ltx2EngineTests
         long packQ4Ms = sw.ElapsedMilliseconds;
         _output.WriteLine($"[REAL LTX-2] Pack block 0 from BF16 mmap: Q8_0={packQ8Ms} ms | Q4_0={packQ4Ms} ms");
 
-        using var gpu = MediaGpuRuntime.TryAcquire(MediaDevicePreference.Cuda);
-        if (gpu != null)
+        using (var gpu = MediaGpuRuntime.TryAcquire(MediaDevicePreference.Cuda))
         {
-            using (var streamer = new AsyncBlockStreamer(gpu, (nuint)q4Slab.Length, usePinnedStaging: false))
+            if (gpu != null)
             {
-                byte[][] ring = [q4Slab, q4Slab, q4Slab, q4Slab];
-                sw.Restart();
-                streamer.StreamBlocks(ring, (_, _, _) => { });
-                double streamMs = sw.Elapsed.TotalMilliseconds;
-                double gbps = (4.0 * q4Slab.Length / 1073741824.0) / Math.Max(1e-6, streamMs / 1000.0);
-                _output.WriteLine($"[REAL LTX-2] CUDA {gpu.DeviceName} AsyncBlockStreamer Q4_0 (4 blocks): {streamMs:F2} ms ({gbps:F2} GB/s H2D), peak VRAM={streamer.PeakResidentVramBytes / 1048576.0:F1} MB");
-            }
-            using (var streamer = new AsyncBlockStreamer(gpu, (nuint)q8Slab.Length, usePinnedStaging: false))
-            {
-                byte[][] ring = [q8Slab, q8Slab, q8Slab, q8Slab];
-                sw.Restart();
-                streamer.StreamBlocks(ring, (_, _, _) => { });
-                double streamMs = sw.Elapsed.TotalMilliseconds;
-                double gbps = (4.0 * q8Slab.Length / 1073741824.0) / Math.Max(1e-6, streamMs / 1000.0);
-                _output.WriteLine($"[REAL LTX-2] CUDA {gpu.DeviceName} AsyncBlockStreamer Q8_0 (4 blocks): {streamMs:F2} ms ({gbps:F2} GB/s H2D), peak VRAM={streamer.PeakResidentVramBytes / 1048576.0:F1} MB");
+                using (var streamer = new AsyncBlockStreamer(gpu, (nuint)q4Slab.Length, usePinnedStaging: false))
+                {
+                    byte[][] ring = [q4Slab, q4Slab, q4Slab, q4Slab];
+                    sw.Restart();
+                    streamer.StreamBlocks(ring, (_, _, _) => { });
+                    double streamMs = sw.Elapsed.TotalMilliseconds;
+                    double gbps = (4.0 * q4Slab.Length / 1073741824.0) / Math.Max(1e-6, streamMs / 1000.0);
+                    _output.WriteLine($"[REAL LTX-2] CUDA {gpu.DeviceName} AsyncBlockStreamer Q4_0 (4 blocks): {streamMs:F2} ms ({gbps:F2} GB/s H2D), peak VRAM={streamer.PeakResidentVramBytes / 1048576.0:F1} MB");
+                }
+                using (var streamer = new AsyncBlockStreamer(gpu, (nuint)q8Slab.Length, usePinnedStaging: false))
+                {
+                    byte[][] ring = [q8Slab, q8Slab, q8Slab, q8Slab];
+                    sw.Restart();
+                    streamer.StreamBlocks(ring, (_, _, _) => { });
+                    double streamMs = sw.Elapsed.TotalMilliseconds;
+                    double gbps = (4.0 * q8Slab.Length / 1073741824.0) / Math.Max(1e-6, streamMs / 1000.0);
+                    _output.WriteLine($"[REAL LTX-2] CUDA {gpu.DeviceName} AsyncBlockStreamer Q8_0 (4 blocks): {streamMs:F2} ms ({gbps:F2} GB/s H2D), peak VRAM={streamer.PeakResidentVramBytes / 1048576.0:F1} MB");
+                }
             }
         }
+
+        if (Environment.GetEnvironmentVariable("GLACIER_LTX2_FULL_BENCH") != "1")
+            return;
+
+        string cachePath = Environment.GetEnvironmentVariable("GLACIER_LTX2_CACHE_PATH")
+            ?? Path.Combine(ltx2Dir, "ltx2_19b_distilled.ltx2q4");
+        string? loraPath = Environment.GetEnvironmentVariable("GLACIER_LTX2_LORA_PATH");
+        if (string.IsNullOrWhiteSpace(loraPath))
+        {
+            string autoLora = Path.Combine(ltx2Dir, "ltx-2-19b-distilled-lora-384.safetensors");
+            if (File.Exists(autoLora))
+                loraPath = autoLora;
+        }
+
+        if (!File.Exists(cachePath))
+        {
+            using var loraStore = !string.IsNullOrWhiteSpace(loraPath) && File.Exists(loraPath)
+                ? ShardedSafetensorsStore.Open(loraPath)
+                : null;
+            _output.WriteLine($"[REAL LTX-2 FULL] Building .ltx2q4 slab cache: {cachePath} (lora={loraPath ?? "none"})");
+            sw.Restart();
+            using var built = Ltx2DiT.LoadFromStore(cfg.Transformer, store, Ltx2WeightPrecision.Q4_0, loraStore, MediaDevicePreference.Cpu);
+            long buildMs = sw.ElapsedMilliseconds;
+            sw.Restart();
+            Ltx2SlabCacheFile.Save(cachePath, built);
+            long saveMs = sw.ElapsedMilliseconds;
+            _output.WriteLine($"[REAL LTX-2 FULL] Built 48 Q4_0 blocks in {buildMs} ms (fused LoRA tensors={built.DistilledLoraTensorsFused}), saved {new FileInfo(cachePath).Length / 1073741824.0:F2} GB in {saveMs} ms");
+        }
+
+        sw.Restart();
+        using var dit = Ltx2DiT.LoadFromSlabCache(cfg.Transformer, cachePath, Ltx2WeightPrecision.Q4_0, MediaDevicePreference.Cuda);
+        long cachedOpenMs = sw.ElapsedMilliseconds;
+        _output.WriteLine($"[REAL LTX-2 FULL] Cached mmap open: {cachedOpenMs} ms | backend={dit.ActiveBackend} | gpu={dit.GpuDeviceName} | inVramRope={dit.IsInVramSplitRopeActive} | loraFused={dit.DistilledLoraTensorsFused}");
+        Assert.True(dit.IsMmapBacked);
+        Assert.True(dit.IsGpuAccelerated);
+        Assert.True(dit.IsInVramSplitRopeActive);
+
+        // Real 512x320, 2.0s (49 frames @ 24 fps) => 7x10x16 = 1,120 video tokens + 50 audio frames
+        const int vF = 7, vH = 10, vW = 16, aF = 50, txtTok = 16;
+        var vLat = MakeRamp(vF * vH * vW * cfg.Transformer.InChannels, 0.5f);
+        var aLat = MakeRamp(aF * cfg.Transformer.AudioInChannels, 0.5f);
+        var vVel = new float[vLat.Length];
+        var aVel = new float[aLat.Length];
+        var vCtx = MakeRamp(txtTok * cfg.Transformer.CaptionChannels, 0.1f);
+        var aCtx = MakeRamp(txtTok * cfg.Transformer.CaptionChannels, 0.1f);
+        float[] sigmas = Ltx2Scheduler.BuildSigmas(8, vF * vH * vW, cfg.Scheduler, useDistilledSchedule: true);
+
+        var totalSw = System.Diagnostics.Stopwatch.StartNew();
+        for (int s = 0; s < sigmas.Length - 1; s++)
+        {
+            sw.Restart();
+            dit.PredictVelocity(vLat, vF, vH, vW, aLat, aF, sigmas[s], vCtx, txtTok, aCtx, txtTok, vVel, aVel);
+            Ltx2Scheduler.EulerStep(vLat, vVel, sigmas[s], sigmas[s + 1]);
+            Ltx2Scheduler.EulerStep(aLat, aVel, sigmas[s], sigmas[s + 1]);
+            _output.WriteLine($"[REAL LTX-2 FULL] Step {s + 1}/8 (sigma {sigmas[s]:F3}->{sigmas[s + 1]:F3}): {sw.Elapsed.TotalMilliseconds:F1} ms | peakVRAM={dit.PeakStreamVramBytes / 1048576.0:F1} MB");
+        }
+        double totalSec = totalSw.Elapsed.TotalSeconds;
+        _output.WriteLine($"[REAL LTX-2 FULL] 48-block x 8-step 512x320 2.0s TOTAL: {totalSec:F2} s ({totalSec / 8.0:F2} s/step) | peakVRAM={dit.PeakStreamVramBytes / 1048576.0:F1} MB | normV={Norm(vLat):F3} | normA={Norm(aLat):F3}");
+
+        Assert.All(vLat, f => Assert.True(float.IsFinite(f)));
+        Assert.All(aLat, f => Assert.True(float.IsFinite(f)));
+        Assert.True(Norm(vLat) > 0.0);
+        Assert.True(Norm(aLat) > 0.0);
     }
 
     private static void WriteMinimalSafetensors(string path, string tensorName, float[] values)

@@ -3,7 +3,9 @@ namespace Glacier.Media.Video.Ltx2;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Runtime.InteropServices;
+using System.Threading;
 using System.Threading.Tasks;
 using Glacier.Inference.Diagnostics;
 using Glacier.Inference.Format;
@@ -26,7 +28,6 @@ public sealed class Ltx2BlockSlabLayout
     public int TotalBytes { get; }
     public Ltx2WeightPrecision Precision { get; }
 
-    // Video self-attention (attn1)
     public Ltx2SlabTensorSlice VAttn1Q_W { get; }
     public Ltx2SlabTensorSlice VAttn1Q_B { get; }
     public Ltx2SlabTensorSlice VAttn1K_W { get; }
@@ -38,7 +39,6 @@ public sealed class Ltx2BlockSlabLayout
     public Ltx2SlabTensorSlice VAttn1NormQ { get; }
     public Ltx2SlabTensorSlice VAttn1NormK { get; }
 
-    // Video cross-attention (attn2)
     public Ltx2SlabTensorSlice VAttn2Q_W { get; }
     public Ltx2SlabTensorSlice VAttn2Q_B { get; }
     public Ltx2SlabTensorSlice VAttn2K_W { get; }
@@ -50,7 +50,6 @@ public sealed class Ltx2BlockSlabLayout
     public Ltx2SlabTensorSlice VAttn2NormQ { get; }
     public Ltx2SlabTensorSlice VAttn2NormK { get; }
 
-    // Audio self-attention (audio_attn1)
     public Ltx2SlabTensorSlice AAttn1Q_W { get; }
     public Ltx2SlabTensorSlice AAttn1Q_B { get; }
     public Ltx2SlabTensorSlice AAttn1K_W { get; }
@@ -62,7 +61,6 @@ public sealed class Ltx2BlockSlabLayout
     public Ltx2SlabTensorSlice AAttn1NormQ { get; }
     public Ltx2SlabTensorSlice AAttn1NormK { get; }
 
-    // Audio cross-attention (audio_attn2)
     public Ltx2SlabTensorSlice AAttn2Q_W { get; }
     public Ltx2SlabTensorSlice AAttn2Q_B { get; }
     public Ltx2SlabTensorSlice AAttn2K_W { get; }
@@ -74,7 +72,6 @@ public sealed class Ltx2BlockSlabLayout
     public Ltx2SlabTensorSlice AAttn2NormQ { get; }
     public Ltx2SlabTensorSlice AAttn2NormK { get; }
 
-    // Bidirectional audio <-> video cross-modal attention
     public Ltx2SlabTensorSlice A2VQ_W { get; }
     public Ltx2SlabTensorSlice A2VQ_B { get; }
     public Ltx2SlabTensorSlice A2VK_W { get; }
@@ -97,7 +94,6 @@ public sealed class Ltx2BlockSlabLayout
     public Ltx2SlabTensorSlice V2ANormQ { get; }
     public Ltx2SlabTensorSlice V2ANormK { get; }
 
-    // Video & Audio FFNs (4x expansion, GELU-approximate)
     public Ltx2SlabTensorSlice VFf0_W { get; }
     public Ltx2SlabTensorSlice VFf0_B { get; }
     public Ltx2SlabTensorSlice VFf2_W { get; }
@@ -108,11 +104,11 @@ public sealed class Ltx2BlockSlabLayout
     public Ltx2SlabTensorSlice AFf2_W { get; }
     public Ltx2SlabTensorSlice AFf2_B { get; }
 
-    // AdaLN scale/shift/gate modulation tables (FP32)
+    // AdaLN modulation tables matching Lightricks LTX-2.0 exact shapes
     public Ltx2SlabTensorSlice VScaleShift { get; }      // [6 * VDim]
     public Ltx2SlabTensorSlice AScaleShift { get; }      // [6 * ADim]
-    public Ltx2SlabTensorSlice VA2VScaleShift { get; }   // [2 * VDim]
-    public Ltx2SlabTensorSlice AA2VScaleShift { get; }   // [2 * ADim]
+    public Ltx2SlabTensorSlice VA2VScaleShift { get; }   // [5 * VDim]: (a2v_s, a2v_sh, v2a_s, v2a_sh, a2v_gate)
+    public Ltx2SlabTensorSlice AA2VScaleShift { get; }   // [5 * ADim]: (a2v_s, a2v_sh, v2a_s, v2a_sh, v2a_gate)
 
     public Ltx2BlockSlabLayout(Ltx2TransformerConfig cfg, Ltx2WeightPrecision precision)
     {
@@ -140,59 +136,51 @@ public sealed class Ltx2BlockSlabLayout
             return new Ltx2SlabTensorSlice(off, bytes, 1, count, IsQuantized: false);
         }
 
-        // attn1
         VAttn1Q_W = AddW(v, v); VAttn1Q_B = AddF32(v);
         VAttn1K_W = AddW(v, v); VAttn1K_B = AddF32(v);
         VAttn1V_W = AddW(v, v); VAttn1V_B = AddF32(v);
         VAttn1O_W = AddW(v, v); VAttn1O_B = AddF32(v);
         VAttn1NormQ = AddF32(v); VAttn1NormK = AddF32(v);
 
-        // attn2
         VAttn2Q_W = AddW(v, v); VAttn2Q_B = AddF32(v);
         VAttn2K_W = AddW(v, cfg.CrossAttentionDim); VAttn2K_B = AddF32(v);
         VAttn2V_W = AddW(v, cfg.CrossAttentionDim); VAttn2V_B = AddF32(v);
         VAttn2O_W = AddW(v, v); VAttn2O_B = AddF32(v);
         VAttn2NormQ = AddF32(v); VAttn2NormK = AddF32(v);
 
-        // audio_attn1
         AAttn1Q_W = AddW(a, a); AAttn1Q_B = AddF32(a);
         AAttn1K_W = AddW(a, a); AAttn1K_B = AddF32(a);
         AAttn1V_W = AddW(a, a); AAttn1V_B = AddF32(a);
         AAttn1O_W = AddW(a, a); AAttn1O_B = AddF32(a);
         AAttn1NormQ = AddF32(a); AAttn1NormK = AddF32(a);
 
-        // audio_attn2
         AAttn2Q_W = AddW(a, a); AAttn2Q_B = AddF32(a);
         AAttn2K_W = AddW(a, cfg.AudioCrossAttentionDim); AAttn2K_B = AddF32(a);
         AAttn2V_W = AddW(a, cfg.AudioCrossAttentionDim); AAttn2V_B = AddF32(a);
         AAttn2O_W = AddW(a, a); AAttn2O_B = AddF32(a);
         AAttn2NormQ = AddF32(a); AAttn2NormK = AddF32(a);
 
-        // audio_to_video_attn (Q: video [a], K/V: audio [a], O: video [v <- a])
         A2VQ_W = AddW(a, v); A2VQ_B = AddF32(a);
         A2VK_W = AddW(a, a); A2VK_B = AddF32(a);
         A2VV_W = AddW(a, a); A2VV_B = AddF32(a);
         A2VO_W = AddW(v, a); A2VO_B = AddF32(v);
         A2VNormQ = AddF32(a); A2VNormK = AddF32(a);
 
-        // video_to_audio_attn (Q: audio [a], K/V: video [a <- v], O: audio [a])
         V2AQ_W = AddW(a, a); V2AQ_B = AddF32(a);
         V2AK_W = AddW(a, v); V2AK_B = AddF32(a);
         V2AV_W = AddW(a, v); V2AV_B = AddF32(a);
         V2AO_W = AddW(a, a); V2AO_B = AddF32(a);
         V2ANormQ = AddF32(a); V2ANormK = AddF32(a);
 
-        // FFNs
         VFf0_W = AddW(vf, v); VFf0_B = AddF32(vf);
         VFf2_W = AddW(v, vf); VFf2_B = AddF32(v);
         AFf0_W = AddW(af, a); AFf0_B = AddF32(af);
         AFf2_W = AddW(a, af); AFf2_B = AddF32(a);
 
-        // Modulation tables
         VScaleShift = AddF32(6 * v);
         AScaleShift = AddF32(6 * a);
-        VA2VScaleShift = AddF32(2 * v);
-        AA2VScaleShift = AddF32(2 * a);
+        VA2VScaleShift = AddF32(5 * v);
+        AA2VScaleShift = AddF32(5 * a);
 
         TotalBytes = cursor;
     }
@@ -201,11 +189,116 @@ public sealed class Ltx2BlockSlabLayout
 }
 
 /// <summary>
+/// Sinusoidal timestep embedding + SiLU MLP matching Lightricks <c>LTX2AdaLayerNormSingle</c>.
+/// </summary>
+public sealed class Ltx2AdaLnSingle
+{
+    public const int TimeProjDim = 256;
+
+    public int Dim { get; }
+    public int OutDim { get; }
+    public float[] EmbLinear1W { get; }
+    public float[] EmbLinear1B { get; }
+    public float[] EmbLinear2W { get; }
+    public float[] EmbLinear2B { get; }
+    public float[] OutLinearW { get; }
+    public float[] OutLinearB { get; }
+
+    public bool HasWeights { get; }
+
+    public Ltx2AdaLnSingle(int dim, int outDim, float[] l1w, float[] l1b, float[] l2w, float[] l2b, float[] ow, float[] ob, bool hasWeights)
+    {
+        Dim = dim; OutDim = outDim;
+        EmbLinear1W = l1w; EmbLinear1B = l1b;
+        EmbLinear2W = l2w; EmbLinear2B = l2b;
+        OutLinearW = ow; OutLinearB = ob;
+        HasWeights = hasWeights;
+    }
+
+    public static Ltx2AdaLnSingle Empty(int dim, int outDim) => new(
+        dim, outDim,
+        new float[dim * TimeProjDim], new float[dim],
+        new float[dim * dim], new float[dim],
+        new float[outDim * dim], new float[outDim],
+        hasWeights: false);
+
+    public static Ltx2AdaLnSingle Load(ShardedSafetensorsStore store, string prefix, int dim, int outDim)
+    {
+        string k1w = $"{prefix}.emb.timestep_embedder.linear_1.weight";
+        if (!store.Contains(k1w))
+            return Empty(dim, outDim);
+
+        return new Ltx2AdaLnSingle(
+            dim, outDim,
+            store.ReadAsFloat32Array(k1w),
+            store.ReadAsFloat32Array($"{prefix}.emb.timestep_embedder.linear_1.bias"),
+            store.ReadAsFloat32Array($"{prefix}.emb.timestep_embedder.linear_2.weight"),
+            store.ReadAsFloat32Array($"{prefix}.emb.timestep_embedder.linear_2.bias"),
+            store.ReadAsFloat32Array($"{prefix}.linear.weight"),
+            store.ReadAsFloat32Array($"{prefix}.linear.bias"),
+            hasWeights: true);
+    }
+
+    /// <summary>
+    /// Computes <c>(temb[OutDim], embeddedTimestep[Dim])</c> for a scalar scaled timestep.
+    /// </summary>
+    public (float[] Temb, float[] EmbeddedTimestep) Forward(float scaledTimestep)
+    {
+        if (!HasWeights)
+            return (new float[OutDim], new float[Dim]);
+
+        var sinEmb = new float[TimeProjDim];
+        int half = TimeProjDim / 2;
+        double logMax = Math.Log(10000.0);
+        for (int i = 0; i < half; i++)
+        {
+            double freq = Math.Exp(-logMax * i / half);
+            double arg = scaledTimestep * freq;
+            sinEmb[i] = (float)Math.Cos(arg);
+            sinEmb[half + i] = (float)Math.Sin(arg);
+        }
+
+        var h1 = new float[Dim];
+        MatVec(EmbLinear1W, EmbLinear1B, sinEmb, h1, TimeProjDim, Dim);
+        SiluInPlace(h1);
+
+        var embedded = new float[Dim];
+        MatVec(EmbLinear2W, EmbLinear2B, h1, embedded, Dim, Dim);
+
+        var hAct = new float[Dim];
+        for (int i = 0; i < Dim; i++)
+            hAct[i] = Silu(embedded[i]);
+
+        var temb = new float[OutDim];
+        MatVec(OutLinearW, OutLinearB, hAct, temb, Dim, OutDim);
+        return (temb, embedded);
+    }
+
+    private static float Silu(float x) => x / (1f + MathF.Exp(-x));
+    private static void SiluInPlace(Span<float> x)
+    {
+        for (int i = 0; i < x.Length; i++) x[i] = Silu(x[i]);
+    }
+
+    private static void MatVec(ReadOnlySpan<float> w, ReadOnlySpan<float> b, ReadOnlySpan<float> x, Span<float> y, int cols, int rows)
+    {
+        for (int r = 0; r < rows; r++)
+        {
+            int off = r * cols;
+            float sum = b[r];
+            for (int c = 0; c < cols; c++)
+                sum += w[off + c] * x[c];
+            y[r] = sum;
+        }
+    }
+}
+
+/// <summary>
 /// Pure .NET 10 dual-stream joint Audio+Video Diffusion Transformer matching Lightricks <c>LTX-2</c>.
-/// Implements video self-attn, audio self-attn, text cross-attn, bidirectional audio&lt;-&gt;video cross-modal
-/// attention, GELU-approximate FFNs, FP64 split RoPE, optional distilled-LoRA fusion, and
-/// GGML-compatible <c>BF16</c>/<c>Q8_0</c>/<c>Q4_0</c> block slabs streamed across CUDA/HIP via
-/// <see cref="AsyncBlockStreamer"/> (2-slot ping-pong VRAM ring).
+/// Implements exact <see cref="Ltx2AdaLnSingle"/> timestep conditioning, 2-layer GELU caption projections,
+/// <c>[5, dim]</c> cross-modal scale/shift/gate modulation, in-VRAM <c>rope_split_in_vram</c>,
+/// <c>diffusion_model.*</c> distilled LoRA fusion, and zero-copy <see cref="Ltx2SlabCacheFile"/> mmap
+/// streaming through <see cref="AsyncBlockStreamer"/> (2-slot ping-pong VRAM ring).
 /// </summary>
 public sealed unsafe partial class Ltx2DiT : IDisposable
 {
@@ -217,25 +310,39 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
     public double LastStepMilliseconds { get; private set; }
     public int DistilledLoraTensorsFused { get; private set; }
 
-    private readonly byte[][] _blockSlabs;
+    private readonly byte[][]? _blockSlabs;
+    private Ltx2SlabCacheFile? _slabCache;
+    private readonly bool _ownsSlabCache;
 
-    // Input/output projections (stored in float32 for high-precision latent endpoints)
+    // Input/output projections & 2-layer GELU caption projections
     private readonly float[] _videoProjInW, _videoProjInB;
     private readonly float[] _videoProjOutW, _videoProjOutB;
-    private readonly float[] _videoCaptionW, _videoCaptionB;
+    private readonly float[] _videoCaption1W, _videoCaption1B;
+    private readonly float[] _videoCaption2W, _videoCaption2B;
 
     private readonly float[] _audioProjInW, _audioProjInB;
     private readonly float[] _audioProjOutW, _audioProjOutB;
-    private readonly float[] _audioCaptionW, _audioCaptionB;
+    private readonly float[] _audioCaption1W, _audioCaption1B;
+    private readonly float[] _audioCaption2W, _audioCaption2B;
 
     private readonly float[] _videoFinalScaleShift; // [2 * VDim]
     private readonly float[] _audioFinalScaleShift; // [2 * ADim]
 
+    // Sinusoidal AdaLN-single timestep embedders
+    private readonly Ltx2AdaLnSingle _videoTimeEmbed;
+    private readonly Ltx2AdaLnSingle _audioTimeEmbed;
+    private readonly Ltx2AdaLnSingle _videoCaScaleShift;
+    private readonly Ltx2AdaLnSingle _videoCaGate;
+    private readonly Ltx2AdaLnSingle _audioCaScaleShift;
+    private readonly Ltx2AdaLnSingle _audioCaGate;
+
     // Cached FP64 split RoPE tables
     private int _cachedVFrames = -1, _cachedVH = -1, _cachedVW = -1;
     private float[] _vRopeCos = [], _vRopeSin = [];
+    private float[] _vCaRopeCos = [], _vCaRopeSin = [];
     private int _cachedAFrames = -1;
     private float[] _aRopeCos = [], _aRopeSin = [];
+    private bool _ropeUploadedToGpu;
 
     // Dual-vendor GPU state (CUDA + ROCm/HIP)
     private MediaGpuRuntime? _gpu;
@@ -247,10 +354,13 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
     private IntPtr _fnAdaLn;
     private IntPtr _fnResidualGated;
     private IntPtr _fnVecAdd;
+    private IntPtr _fnRopeSplit;
     private GpuWorkspace? _gpuWs;
     private bool _disposed;
 
     public bool IsGpuAccelerated => _gpu != null && _streamer != null;
+    public bool IsInVramSplitRopeActive => IsGpuAccelerated && _fnRopeSplit != IntPtr.Zero;
+    public bool IsMmapBacked => _slabCache != null;
     public string ActiveBackend => IsGpuAccelerated ? _gpu!.ActiveBackend : "Cpu";
     public string? GpuDeviceName => _gpu?.DeviceName;
     public ulong PeakStreamVramBytes => _streamer?.PeakResidentVramBytes ?? 0UL;
@@ -259,36 +369,159 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
         Ltx2TransformerConfig config,
         Ltx2WeightPrecision precision,
         Ltx2BlockSlabLayout layout,
-        byte[][] blockSlabs,
+        byte[][]? blockSlabs,
+        Ltx2SlabCacheFile? slabCache,
+        bool ownsSlabCache,
         float[] videoProjInW, float[] videoProjInB,
         float[] videoProjOutW, float[] videoProjOutB,
-        float[] videoCaptionW, float[] videoCaptionB,
+        float[] videoCaption1W, float[] videoCaption1B,
+        float[] videoCaption2W, float[] videoCaption2B,
         float[] audioProjInW, float[] audioProjInB,
         float[] audioProjOutW, float[] audioProjOutB,
-        float[] audioCaptionW, float[] audioCaptionB,
+        float[] audioCaption1W, float[] audioCaption1B,
+        float[] audioCaption2W, float[] audioCaption2B,
         float[] videoFinalScaleShift,
         float[] audioFinalScaleShift,
+        Ltx2AdaLnSingle videoTimeEmbed,
+        Ltx2AdaLnSingle audioTimeEmbed,
+        Ltx2AdaLnSingle videoCaScaleShift,
+        Ltx2AdaLnSingle videoCaGate,
+        Ltx2AdaLnSingle audioCaScaleShift,
+        Ltx2AdaLnSingle audioCaGate,
         MediaDevicePreference devicePreference)
     {
         Config = config;
         WeightPrecision = precision;
         BlockLayout = layout;
         _blockSlabs = blockSlabs;
+        _slabCache = slabCache;
+        _ownsSlabCache = ownsSlabCache;
         _videoProjInW = videoProjInW; _videoProjInB = videoProjInB;
         _videoProjOutW = videoProjOutW; _videoProjOutB = videoProjOutB;
-        _videoCaptionW = videoCaptionW; _videoCaptionB = videoCaptionB;
+        _videoCaption1W = videoCaption1W; _videoCaption1B = videoCaption1B;
+        _videoCaption2W = videoCaption2W; _videoCaption2B = videoCaption2B;
         _audioProjInW = audioProjInW; _audioProjInB = audioProjInB;
         _audioProjOutW = audioProjOutW; _audioProjOutB = audioProjOutB;
-        _audioCaptionW = audioCaptionW; _audioCaptionB = audioCaptionB;
+        _audioCaption1W = audioCaption1W; _audioCaption1B = audioCaption1B;
+        _audioCaption2W = audioCaption2W; _audioCaption2B = audioCaption2B;
         _videoFinalScaleShift = videoFinalScaleShift;
         _audioFinalScaleShift = audioFinalScaleShift;
+        _videoTimeEmbed = videoTimeEmbed;
+        _audioTimeEmbed = audioTimeEmbed;
+        _videoCaScaleShift = videoCaScaleShift;
+        _videoCaGate = videoCaGate;
+        _audioCaScaleShift = audioCaScaleShift;
+        _audioCaGate = audioCaGate;
 
         TryInitGpu(devicePreference);
     }
 
+    internal ReadOnlySpan<byte> GetPackedBlockSpan(int blockIndex)
+    {
+        if (_blockSlabs != null)
+            return _blockSlabs[blockIndex];
+        var (ptr, len) = _slabCache!.GetBlockPointer(blockIndex);
+        return new ReadOnlySpan<byte>((void*)ptr, checked((int)len));
+    }
+
+    internal byte[] SerializeNonBlockParameters()
+    {
+        using var ms = new MemoryStream();
+        using var bw = new BinaryWriter(ms);
+        void WriteArr(float[] a)
+        {
+            bw.Write(a.Length);
+            bw.Write(MemoryMarshal.AsBytes(a.AsSpan()));
+        }
+        void WriteAda(Ltx2AdaLnSingle ada)
+        {
+            bw.Write(ada.HasWeights);
+            WriteArr(ada.EmbLinear1W); WriteArr(ada.EmbLinear1B);
+            WriteArr(ada.EmbLinear2W); WriteArr(ada.EmbLinear2B);
+            WriteArr(ada.OutLinearW); WriteArr(ada.OutLinearB);
+        }
+
+        WriteArr(_videoProjInW); WriteArr(_videoProjInB);
+        WriteArr(_videoProjOutW); WriteArr(_videoProjOutB);
+        WriteArr(_videoCaption1W); WriteArr(_videoCaption1B);
+        WriteArr(_videoCaption2W); WriteArr(_videoCaption2B);
+        WriteArr(_audioProjInW); WriteArr(_audioProjInB);
+        WriteArr(_audioProjOutW); WriteArr(_audioProjOutB);
+        WriteArr(_audioCaption1W); WriteArr(_audioCaption1B);
+        WriteArr(_audioCaption2W); WriteArr(_audioCaption2B);
+        WriteArr(_videoFinalScaleShift);
+        WriteArr(_audioFinalScaleShift);
+        WriteAda(_videoTimeEmbed);
+        WriteAda(_audioTimeEmbed);
+        WriteAda(_videoCaScaleShift);
+        WriteAda(_videoCaGate);
+        WriteAda(_audioCaScaleShift);
+        WriteAda(_audioCaGate);
+        return ms.ToArray();
+    }
+
     /// <summary>
-    /// Creates a deterministic synthetic dual-stream LTX-2 model for CPU/GPU parity and pipeline tests.
+    /// Opens a pre-packed zero-copy <see cref="Ltx2SlabCacheFile"/> (<c>.ltx2q4</c>/<c>.ltx2q8</c>)
+    /// in milliseconds with zero managed heap copies of the block weight slabs.
     /// </summary>
+    public static Ltx2DiT LoadFromSlabCache(
+        Ltx2TransformerConfig config,
+        string cachePath,
+        Ltx2WeightPrecision precision = Ltx2WeightPrecision.Q4_0,
+        MediaDevicePreference devicePreference = MediaDevicePreference.Auto)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        var sw = Stopwatch.StartNew();
+        var cache = Ltx2SlabCacheFile.TryOpen(cachePath, config, precision)
+            ?? throw new InvalidDataException($"Could not open valid LTX-2 slab cache '{cachePath}'.");
+        try
+        {
+            var layout = new Ltx2BlockSlabLayout(config, precision);
+            byte[] blob = cache.GetNonBlockBlob().ToArray();
+            using var ms = new MemoryStream(blob, writable: false);
+            using var br = new BinaryReader(ms);
+
+            float[] ReadArr()
+            {
+                int count = br.ReadInt32();
+                var arr = new float[count];
+                byte[] bytes = br.ReadBytes(checked(count * sizeof(float)));
+                MemoryMarshal.Cast<byte, float>(bytes).CopyTo(arr);
+                return arr;
+            }
+            Ltx2AdaLnSingle ReadAda(int dim, int outDim)
+            {
+                bool hasW = br.ReadBoolean();
+                return new Ltx2AdaLnSingle(dim, outDim, ReadArr(), ReadArr(), ReadArr(), ReadArr(), ReadArr(), ReadArr(), hasW);
+            }
+
+            var model = new Ltx2DiT(
+                config, precision, layout, blockSlabs: null, slabCache: cache, ownsSlabCache: true,
+                ReadArr(), ReadArr(), ReadArr(), ReadArr(),
+                ReadArr(), ReadArr(), ReadArr(), ReadArr(),
+                ReadArr(), ReadArr(), ReadArr(), ReadArr(),
+                ReadArr(), ReadArr(), ReadArr(), ReadArr(),
+                ReadArr(), ReadArr(),
+                ReadAda(config.VideoDim, 6 * config.VideoDim),
+                ReadAda(config.AudioDim, 6 * config.AudioDim),
+                ReadAda(config.VideoDim, 4 * config.VideoDim),
+                ReadAda(config.VideoDim, config.VideoDim),
+                ReadAda(config.AudioDim, 4 * config.AudioDim),
+                ReadAda(config.AudioDim, config.AudioDim),
+                devicePreference)
+            {
+                LoadMilliseconds = sw.ElapsedMilliseconds,
+                DistilledLoraTensorsFused = cache.Header.LoraFusedCount
+            };
+            return model;
+        }
+        catch
+        {
+            cache.Dispose();
+            throw;
+        }
+    }
+
     public static Ltx2DiT CreateSyntheticForTest(
         Ltx2TransformerConfig config,
         int seed = 42,
@@ -307,14 +540,7 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
                 a[i] = (float)((rng.NextDouble() * 2.0 - 1.0) * scale);
             return a;
         }
-
-        float[] Ones(int count)
-        {
-            var a = new float[count];
-            Array.Fill(a, 1.0f);
-            return a;
-        }
-
+        float[] Ones(int count) { var a = new float[count]; Array.Fill(a, 1.0f); return a; }
         float[] Zeros(int count) => new float[count];
 
         void PackW(byte[] slab, Ltx2SlabTensorSlice slice, float scale)
@@ -322,11 +548,8 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
             var w = RandArr(slice.Rows * slice.Cols, scale);
             Ltx2WeightQuantizer.QuantizeFloatToPrecision(w, slab.AsSpan(slice.Offset, slice.ByteLength), slice.Rows, slice.Cols, precision);
         }
-
         void PackF32(byte[] slab, Ltx2SlabTensorSlice slice, float[] data)
-        {
-            MemoryMarshal.AsBytes(data.AsSpan()).CopyTo(slab.AsSpan(slice.Offset, slice.ByteLength));
-        }
+            => MemoryMarshal.AsBytes(data.AsSpan()).CopyTo(slab.AsSpan(slice.Offset, slice.ByteLength));
 
         var slabs = new byte[config.NumLayers][];
         for (int b = 0; b < config.NumLayers; b++)
@@ -381,52 +604,48 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
             PackW(slab, layout.AFf0_W, ws * 0.5f); PackF32(slab, layout.AFf0_B, Zeros(layout.AFf0_B.Cols));
             PackW(slab, layout.AFf2_W, ws * 0.5f); PackF32(slab, layout.AFf2_B, Zeros(layout.AFf2_B.Cols));
 
-            // Non-zero gates so cross-modal A2V and V2A paths contribute cleanly
             var vMod = RandArr(layout.VScaleShift.Cols, 0.05f);
-            for (int i = 0; i < config.VideoDim; i++)
-            {
-                vMod[2 * config.VideoDim + i] = 0.5f; // gate_msa
-                vMod[5 * config.VideoDim + i] = 0.5f; // gate_ff
-            }
+            for (int i = 0; i < config.VideoDim; i++) { vMod[2 * config.VideoDim + i] = 0.5f; vMod[5 * config.VideoDim + i] = 0.5f; }
             PackF32(slab, layout.VScaleShift, vMod);
 
             var aMod = RandArr(layout.AScaleShift.Cols, 0.05f);
-            for (int i = 0; i < config.AudioDim; i++)
-            {
-                aMod[2 * config.AudioDim + i] = 0.5f;
-                aMod[5 * config.AudioDim + i] = 0.5f;
-            }
+            for (int i = 0; i < config.AudioDim; i++) { aMod[2 * config.AudioDim + i] = 0.5f; aMod[5 * config.AudioDim + i] = 0.5f; }
             PackF32(slab, layout.AScaleShift, aMod);
-            PackF32(slab, layout.VA2VScaleShift, RandArr(layout.VA2VScaleShift.Cols, 0.05f));
-            PackF32(slab, layout.AA2VScaleShift, RandArr(layout.AA2VScaleShift.Cols, 0.05f));
+
+            var va2v = RandArr(layout.VA2VScaleShift.Cols, 0.05f);
+            for (int i = 0; i < config.VideoDim; i++) va2v[4 * config.VideoDim + i] = 0.5f;
+            PackF32(slab, layout.VA2VScaleShift, va2v);
+
+            var aa2v = RandArr(layout.AA2VScaleShift.Cols, 0.05f);
+            for (int i = 0; i < config.AudioDim; i++) aa2v[4 * config.AudioDim + i] = 0.5f;
+            PackF32(slab, layout.AA2VScaleShift, aa2v);
 
             slabs[b] = slab;
         }
 
-        int vDim = config.VideoDim;
-        int aDim = config.AudioDim;
+        int vDim = config.VideoDim, aDim = config.AudioDim;
         var model = new Ltx2DiT(
-            config,
-            precision,
-            layout,
-            slabs,
+            config, precision, layout, slabs, slabCache: null, ownsSlabCache: false,
             RandArr(vDim * config.InChannels, 0.1f), Zeros(vDim),
             RandArr(config.OutChannels * vDim, 0.1f), Zeros(config.OutChannels),
             RandArr(config.CrossAttentionDim * config.CaptionChannels, 0.05f), Zeros(config.CrossAttentionDim),
+            RandArr(config.CrossAttentionDim * config.CrossAttentionDim, 0.05f), Zeros(config.CrossAttentionDim),
             RandArr(aDim * config.AudioInChannels, 0.1f), Zeros(aDim),
             RandArr(config.AudioOutChannels * aDim, 0.1f), Zeros(config.AudioOutChannels),
             RandArr(config.AudioCrossAttentionDim * config.CaptionChannels, 0.05f), Zeros(config.AudioCrossAttentionDim),
-            Zeros(2 * vDim),
-            Zeros(2 * aDim),
-            devicePreference);
-        model.LoadMilliseconds = sw.ElapsedMilliseconds;
+            RandArr(config.AudioCrossAttentionDim * config.AudioCrossAttentionDim, 0.05f), Zeros(config.AudioCrossAttentionDim),
+            Zeros(2 * vDim), Zeros(2 * aDim),
+            Ltx2AdaLnSingle.Empty(vDim, 6 * vDim),
+            Ltx2AdaLnSingle.Empty(aDim, 6 * aDim),
+            Ltx2AdaLnSingle.Empty(vDim, 4 * vDim),
+            Ltx2AdaLnSingle.Empty(vDim, vDim),
+            Ltx2AdaLnSingle.Empty(aDim, 4 * aDim),
+            Ltx2AdaLnSingle.Empty(aDim, aDim),
+            devicePreference)
+        { LoadMilliseconds = sw.ElapsedMilliseconds };
         return model;
     }
 
-    /// <summary>
-    /// Packs a single real Hugging Face <c>transformer_blocks.{blockIndex}</c> directly from a zero-copy
-    /// <see cref="ShardedSafetensorsStore"/> into a contiguous BF16/Q8_0/Q4_0 slab (with optional LoRA fusion).
-    /// </summary>
     public static (byte[] Slab, int LoraFusedCount) PackBlockFromStore(
         Ltx2TransformerConfig config,
         Ltx2BlockSlabLayout layout,
@@ -530,10 +749,6 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
         return (slab, fused);
     }
 
-    /// <summary>
-    /// Loads a full LTX-2 checkpoint from <paramref name="store"/> into quantized ping-pong block slabs
-    /// (with optional distilled LoRA fused in float32 prior to quantization).
-    /// </summary>
     public static Ltx2DiT LoadFromStore(
         Ltx2TransformerConfig config,
         ShardedSafetensorsStore store,
@@ -549,35 +764,43 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
         var slabs = new byte[config.NumLayers][];
         int totalFused = 0;
 
-        for (int b = 0; b < config.NumLayers; b++)
+        int maxDop = Math.Max(1, Math.Min(4, Environment.ProcessorCount));
+        Parallel.For(0, config.NumLayers, new ParallelOptions { MaxDegreeOfParallelism = maxDop }, b =>
         {
             var (slab, fused) = PackBlockFromStore(config, layout, store, b, distilledLora);
             slabs[b] = slab;
-            totalFused += fused;
-        }
+            Interlocked.Add(ref totalFused, fused);
+        });
 
         float[] LoadF32(string key, int fallbackCount)
             => store.Contains(key) ? store.ReadAsFloat32Array(key) : new float[fallbackCount];
 
         var model = new Ltx2DiT(
-            config,
-            precision,
-            layout,
-            slabs,
+            config, precision, layout, slabs, slabCache: null, ownsSlabCache: false,
             LoadF32("proj_in.weight", config.VideoDim * config.InChannels),
             LoadF32("proj_in.bias", config.VideoDim),
             LoadF32("proj_out.weight", config.OutChannels * config.VideoDim),
             LoadF32("proj_out.bias", config.OutChannels),
             LoadF32("caption_projection.linear_1.weight", config.CrossAttentionDim * config.CaptionChannels),
             LoadF32("caption_projection.linear_1.bias", config.CrossAttentionDim),
+            LoadF32("caption_projection.linear_2.weight", config.CrossAttentionDim * config.CrossAttentionDim),
+            LoadF32("caption_projection.linear_2.bias", config.CrossAttentionDim),
             LoadF32("audio_proj_in.weight", config.AudioDim * config.AudioInChannels),
             LoadF32("audio_proj_in.bias", config.AudioDim),
             LoadF32("audio_proj_out.weight", config.AudioOutChannels * config.AudioDim),
             LoadF32("audio_proj_out.bias", config.AudioOutChannels),
             LoadF32("audio_caption_projection.linear_1.weight", config.AudioCrossAttentionDim * config.CaptionChannels),
             LoadF32("audio_caption_projection.linear_1.bias", config.AudioCrossAttentionDim),
+            LoadF32("audio_caption_projection.linear_2.weight", config.AudioCrossAttentionDim * config.AudioCrossAttentionDim),
+            LoadF32("audio_caption_projection.linear_2.bias", config.AudioCrossAttentionDim),
             LoadF32("scale_shift_table", 2 * config.VideoDim),
             LoadF32("audio_scale_shift_table", 2 * config.AudioDim),
+            Ltx2AdaLnSingle.Load(store, "time_embed", config.VideoDim, 6 * config.VideoDim),
+            Ltx2AdaLnSingle.Load(store, "audio_time_embed", config.AudioDim, 6 * config.AudioDim),
+            Ltx2AdaLnSingle.Load(store, "av_cross_attn_video_scale_shift", config.VideoDim, 4 * config.VideoDim),
+            Ltx2AdaLnSingle.Load(store, "av_cross_attn_video_a2v_gate", config.VideoDim, config.VideoDim),
+            Ltx2AdaLnSingle.Load(store, "av_cross_attn_audio_scale_shift", config.AudioDim, 4 * config.AudioDim),
+            Ltx2AdaLnSingle.Load(store, "av_cross_attn_audio_v2a_gate", config.AudioDim, config.AudioDim),
             devicePreference)
         {
             LoadMilliseconds = sw.ElapsedMilliseconds,
@@ -587,25 +810,13 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
         return model;
     }
 
-    /// <summary>
-    /// Runs one joint dual-stream Audio+Video velocity prediction step.
-    /// Automatically uses the 2-slot ping-pong GPU <see cref="AsyncBlockStreamer"/> when CUDA/HIP is available,
-    /// otherwise executes identically on CPU SIMD.
-    /// </summary>
     public void PredictVelocity(
-        ReadOnlySpan<float> videoLatents,
-        int vFrames,
-        int vH,
-        int vW,
-        ReadOnlySpan<float> audioLatents,
-        int aFrames,
+        ReadOnlySpan<float> videoLatents, int vFrames, int vH, int vW,
+        ReadOnlySpan<float> audioLatents, int aFrames,
         float timestep,
-        ReadOnlySpan<float> videoPromptContext,
-        int numVideoTxtTokens,
-        ReadOnlySpan<float> audioPromptContext,
-        int numAudioTxtTokens,
-        Span<float> videoVelocityOut,
-        Span<float> audioVelocityOut)
+        ReadOnlySpan<float> videoPromptContext, int numVideoTxtTokens,
+        ReadOnlySpan<float> audioPromptContext, int numAudioTxtTokens,
+        Span<float> videoVelocityOut, Span<float> audioVelocityOut)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         var sw = Stopwatch.StartNew();
@@ -616,41 +827,59 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
 
         EnsureRoPECached(vFrames, vH, vW, aFrames);
 
-        // Input projections (latent -> hidden)
         var vX = new float[checked(vTokens * vDim)];
         var aX = new float[checked(aFrames * aDim)];
         MatMulF32Cpu(_videoProjInW, _videoProjInB, videoLatents, vX, Config.InChannels, vDim, vTokens);
         MatMulF32Cpu(_audioProjInW, _audioProjInB, audioLatents, aX, Config.AudioInChannels, aDim, aFrames);
 
-        // Prompt caption projections (optional)
+        // Exact 2-layer GELU caption projections matching LTX2VideoTransformer3DModel
         float[] vTxt = [];
         if (numVideoTxtTokens > 0 && videoPromptContext.Length >= numVideoTxtTokens * Config.CaptionChannels)
         {
             vTxt = new float[numVideoTxtTokens * Config.CrossAttentionDim];
-            MatMulF32Cpu(_videoCaptionW, _videoCaptionB, videoPromptContext, vTxt, Config.CaptionChannels, Config.CrossAttentionDim, numVideoTxtTokens);
+            var h = new float[numVideoTxtTokens * Config.CrossAttentionDim];
+            MatMulF32Cpu(_videoCaption1W, _videoCaption1B, videoPromptContext, h, Config.CaptionChannels, Config.CrossAttentionDim, numVideoTxtTokens);
+            GeluApproxInPlaceCpu(h);
+            MatMulF32Cpu(_videoCaption2W, _videoCaption2B, h, vTxt, Config.CrossAttentionDim, Config.CrossAttentionDim, numVideoTxtTokens);
         }
 
         float[] aTxt = [];
         if (numAudioTxtTokens > 0 && audioPromptContext.Length >= numAudioTxtTokens * Config.CaptionChannels)
         {
             aTxt = new float[numAudioTxtTokens * Config.AudioCrossAttentionDim];
-            MatMulF32Cpu(_audioCaptionW, _audioCaptionB, audioPromptContext, aTxt, Config.CaptionChannels, Config.AudioCrossAttentionDim, numAudioTxtTokens);
+            var h = new float[numAudioTxtTokens * Config.AudioCrossAttentionDim];
+            MatMulF32Cpu(_audioCaption1W, _audioCaption1B, audioPromptContext, h, Config.CaptionChannels, Config.AudioCrossAttentionDim, numAudioTxtTokens);
+            GeluApproxInPlaceCpu(h);
+            MatMulF32Cpu(_audioCaption2W, _audioCaption2B, h, aTxt, Config.AudioCrossAttentionDim, Config.AudioCrossAttentionDim, numAudioTxtTokens);
         }
 
-        float timeBias = MathF.Sin(timestep * MathF.PI * 0.5f) * 0.1f;
+        // Exact sinusoidal AdaLN-single timestep embeddings
+        float scaledT = timestep * Config.TimestepScaleMultiplier;
+        var (vTemb, vEmbT) = _videoTimeEmbed.Forward(scaledT);
+        var (aTemb, aEmbT) = _audioTimeEmbed.Forward(scaledT);
+        var (vCaSs, _) = _videoCaScaleShift.Forward(scaledT);
+        var (vCaGate, _) = _videoCaGate.Forward(scaledT);
+        var (aCaSs, _) = _audioCaScaleShift.Forward(scaledT);
+        var (aCaGate, _) = _audioCaGate.Forward(scaledT);
+
+        if (!_videoTimeEmbed.HasWeights)
+        {
+            float fallbackBias = MathF.Sin(timestep * MathF.PI * 0.5f) * 0.1f;
+            for (int i = 0; i < vDim; i++) { vTemb[vDim + i] = fallbackBias; vTemb[4 * vDim + i] = fallbackBias; }
+            for (int i = 0; i < aDim; i++) { aTemb[aDim + i] = fallbackBias; aTemb[4 * aDim + i] = fallbackBias; }
+        }
 
         if (IsGpuAccelerated)
         {
-            ExecuteBlocksGpu(vX, vTokens, aX, aFrames, vTxt, numVideoTxtTokens, aTxt, numAudioTxtTokens, timeBias);
+            ExecuteBlocksGpu(vX, vTokens, aX, aFrames, vTxt, numVideoTxtTokens, aTxt, numAudioTxtTokens, vTemb, aTemb, vCaSs, vCaGate, aCaSs, aCaGate);
         }
         else
         {
-            ExecuteBlocksCpu(vX, vTokens, aX, aFrames, vTxt, numVideoTxtTokens, aTxt, numAudioTxtTokens, timeBias);
+            ExecuteBlocksCpu(vX, vTokens, aX, aFrames, vTxt, numVideoTxtTokens, aTxt, numAudioTxtTokens, vTemb, aTemb, vCaSs, vCaGate, aCaSs, aCaGate);
         }
 
-        // Final output norm + projection (hidden -> latent velocity)
-        ApplyFinalNormInPlace(vX, vTokens, vDim, _videoFinalScaleShift, timeBias);
-        ApplyFinalNormInPlace(aX, aFrames, aDim, _audioFinalScaleShift, timeBias);
+        ApplyFinalNormInPlace(vX, vTokens, vDim, _videoFinalScaleShift, vEmbT);
+        ApplyFinalNormInPlace(aX, aFrames, aDim, _audioFinalScaleShift, aEmbT);
 
         MatMulF32Cpu(_videoProjOutW, _videoProjOutB, vX, videoVelocityOut, vDim, Config.OutChannels, vTokens);
         MatMulF32Cpu(_audioProjOutW, _audioProjOutB, aX, audioVelocityOut, aDim, Config.AudioOutChannels, aFrames);
@@ -660,18 +889,22 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
 
     private void EnsureRoPECached(int vFrames, int vH, int vW, int aFrames)
     {
+        bool changed = false;
         if (vFrames != _cachedVFrames || vH != _cachedVH || vW != _cachedVW)
         {
             (_vRopeCos, _vRopeSin) = Ltx2RoPE.BuildVideo3D(vFrames, vH, vW, Config.AttentionHeadDim, Config.RopeTheta, Config.PosEmbedMaxPos);
-            _cachedVFrames = vFrames;
-            _cachedVH = vH;
-            _cachedVW = vW;
+            (_vCaRopeCos, _vCaRopeSin) = Ltx2RoPE.BuildAudio1D(vFrames * vH * vW, Config.AudioAttentionHeadDim, Config.RopeTheta, Config.PosEmbedMaxPos);
+            _cachedVFrames = vFrames; _cachedVH = vH; _cachedVW = vW;
+            changed = true;
         }
         if (aFrames != _cachedAFrames)
         {
             (_aRopeCos, _aRopeSin) = Ltx2RoPE.BuildAudio1D(aFrames, Config.AudioAttentionHeadDim, Config.RopeTheta, Config.AudioPosEmbedMaxPos);
             _cachedAFrames = aFrames;
+            changed = true;
         }
+        if (changed)
+            _ropeUploadedToGpu = false;
     }
 
     private void ExecuteBlocksCpu(
@@ -679,53 +912,50 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
         float[] aX, int aFrames,
         float[] vTxt, int numVTxt,
         float[] aTxt, int numATxt,
-        float timeBias)
+        float[] vTemb, float[] aTemb,
+        float[] vCaSs, float[] vCaGate,
+        float[] aCaSs, float[] aCaGate)
     {
-        int vDim = Config.VideoDim;
-        int aDim = Config.AudioDim;
-        int vHeads = Config.NumAttentionHeads;
-        int vHeadDim = Config.AttentionHeadDim;
-        int aHeads = Config.AudioNumAttentionHeads;
-        int aHeadDim = Config.AudioAttentionHeadDim;
-        float vScale = 1f / MathF.Sqrt(vHeadDim);
-        float aScale = 1f / MathF.Sqrt(aHeadDim);
+        int vDim = Config.VideoDim, aDim = Config.AudioDim;
+        int vHeads = Config.NumAttentionHeads, vHeadDim = Config.AttentionHeadDim;
+        int aHeads = Config.AudioNumAttentionHeads, aHeadDim = Config.AudioAttentionHeadDim;
+        float vScale = 1f / MathF.Sqrt(vHeadDim), aScale = 1f / MathF.Sqrt(aHeadDim);
 
         var vY = new float[vTokens * vDim];
-        var vQ = new float[vTokens * vDim];
-        var vK = new float[vTokens * vDim];
-        var vV = new float[vTokens * vDim];
-        var vAttn = new float[vTokens * vDim];
-        var vFfn = new float[vTokens * Config.VideoFfnDim];
-
+        var vQ = new float[vTokens * vDim]; var vK = new float[vTokens * vDim]; var vV = new float[vTokens * vDim];
+        var vAttn = new float[vTokens * vDim]; var vFfn = new float[vTokens * Config.VideoFfnDim];
         var aY = new float[aFrames * aDim];
-        var aQ = new float[aFrames * aDim];
-        var aK = new float[aFrames * aDim];
-        var aV = new float[aFrames * aDim];
-        var aAttn = new float[aFrames * aDim];
-        var aFfn = new float[aFrames * Config.AudioFfnDim];
-
-        var cmVQ = new float[vTokens * aDim];
-        var cmAK = new float[aFrames * aDim];
-        var cmAV = new float[aFrames * aDim];
+        var aQ = new float[aFrames * aDim]; var aK = new float[aFrames * aDim]; var aV = new float[aFrames * aDim];
+        var aAttn = new float[aFrames * aDim]; var aFfn = new float[aFrames * Config.AudioFfnDim];
+        var cmVQ = new float[vTokens * aDim]; var cmAK = new float[aFrames * aDim]; var cmAV = new float[aFrames * aDim];
         var cmVAttn = new float[vTokens * aDim];
-        var cmAQ = new float[aFrames * aDim];
-        var cmVK = new float[vTokens * aDim];
-        var cmVV = new float[vTokens * aDim];
+        var cmAQ = new float[aFrames * aDim]; var cmVK = new float[vTokens * aDim]; var cmVV = new float[vTokens * aDim];
         var cmAAttn = new float[aFrames * aDim];
 
-        ReadOnlySpan<float> vTxtSpan = vTxt;
-        ReadOnlySpan<float> aTxtSpan = aTxt;
+        var vMod = new float[6 * vDim];
+        var aMod = new float[6 * aDim];
+        var vCaMod = new float[5 * vDim];
+        var aCaMod = new float[5 * aDim];
         var onesV = new float[vDim]; Array.Fill(onesV, 1f);
         var onesA = new float[aDim]; Array.Fill(onesA, 1f);
 
         for (int b = 0; b < Config.NumLayers; b++)
         {
-            ReadOnlySpan<byte> slab = _blockSlabs[b];
-            ReadOnlySpan<float> vMod = SliceF32(slab, BlockLayout.VScaleShift);
-            ReadOnlySpan<float> aMod = SliceF32(slab, BlockLayout.AScaleShift);
+            ReadOnlySpan<byte> slab = GetPackedBlockSpan(b);
+            ReadOnlySpan<float> vTbl = SliceF32(slab, BlockLayout.VScaleShift);
+            ReadOnlySpan<float> aTbl = SliceF32(slab, BlockLayout.AScaleShift);
+            ReadOnlySpan<float> vCaTbl = SliceF32(slab, BlockLayout.VA2VScaleShift);
+            ReadOnlySpan<float> aCaTbl = SliceF32(slab, BlockLayout.AA2VScaleShift);
+
+            for (int i = 0; i < vMod.Length; i++) vMod[i] = vTbl[i] + vTemb[i];
+            for (int i = 0; i < aMod.Length; i++) aMod[i] = aTbl[i] + aTemb[i];
+            for (int i = 0; i < 4 * vDim; i++) vCaMod[i] = vCaTbl[i] + vCaSs[i];
+            for (int i = 0; i < vDim; i++) vCaMod[4 * vDim + i] = vCaTbl[4 * vDim + i] + vCaGate[i];
+            for (int i = 0; i < 4 * aDim; i++) aCaMod[i] = aCaTbl[i] + aCaSs[i];
+            for (int i = 0; i < aDim; i++) aCaMod[4 * aDim + i] = aCaTbl[4 * aDim + i] + aCaGate[i];
 
             // 1a. Video Self-Attention
-            AdaLnCpu(vX, vY, vMod[..vDim], vMod.Slice(vDim, vDim), timeBias, vTokens, vDim, Config.NormEps);
+            AdaLnCpu(vX, vY, vMod.AsSpan(0, vDim), vMod.AsSpan(vDim, vDim), vTokens, vDim, Config.NormEps);
             Proj(slab, BlockLayout.VAttn1Q_W, BlockLayout.VAttn1Q_B, vY, vQ, vTokens);
             Proj(slab, BlockLayout.VAttn1K_W, BlockLayout.VAttn1K_B, vY, vK, vTokens);
             Proj(slab, BlockLayout.VAttn1V_W, BlockLayout.VAttn1V_B, vY, vV, vTokens);
@@ -735,10 +965,10 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
             Ltx2RoPE.ApplySplitRoPECpu(vK, _vRopeCos, _vRopeSin, vTokens, vHeads, vHeadDim);
             AttentionCpu(vQ, vK, vV, vAttn, vHeads, vHeadDim, vTokens, vTokens, vScale);
             Proj(slab, BlockLayout.VAttn1O_W, BlockLayout.VAttn1O_B, vAttn, vY, vTokens);
-            ResidualGatedCpu(vX, vY, vMod.Slice(2 * vDim, vDim), vTokens, vDim);
+            ResidualGatedCpu(vX, vY, vMod.AsSpan(2 * vDim, vDim), vTokens, vDim);
 
             // 1b. Audio Self-Attention
-            AdaLnCpu(aX, aY, aMod[..aDim], aMod.Slice(aDim, aDim), timeBias, aFrames, aDim, Config.NormEps);
+            AdaLnCpu(aX, aY, aMod.AsSpan(0, aDim), aMod.AsSpan(aDim, aDim), aFrames, aDim, Config.NormEps);
             Proj(slab, BlockLayout.AAttn1Q_W, BlockLayout.AAttn1Q_B, aY, aQ, aFrames);
             Proj(slab, BlockLayout.AAttn1K_W, BlockLayout.AAttn1K_B, aY, aK, aFrames);
             Proj(slab, BlockLayout.AAttn1V_W, BlockLayout.AAttn1V_B, aY, aV, aFrames);
@@ -748,17 +978,16 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
             Ltx2RoPE.ApplySplitRoPECpu(aK, _aRopeCos, _aRopeSin, aFrames, aHeads, aHeadDim);
             AttentionCpu(aQ, aK, aV, aAttn, aHeads, aHeadDim, aFrames, aFrames, aScale);
             Proj(slab, BlockLayout.AAttn1O_W, BlockLayout.AAttn1O_B, aAttn, aY, aFrames);
-            ResidualGatedCpu(aX, aY, aMod.Slice(2 * aDim, aDim), aFrames, aDim);
+            ResidualGatedCpu(aX, aY, aMod.AsSpan(2 * aDim, aDim), aFrames, aDim);
 
             // 2a. Video Text Cross-Attention
             if (numVTxt > 0)
             {
                 RmsNormCopyCpu(vX, vY, onesV, vTokens, vDim, Config.NormEps);
                 Proj(slab, BlockLayout.VAttn2Q_W, BlockLayout.VAttn2Q_B, vY, vQ, vTokens);
-                var vTxtK = new float[numVTxt * vDim];
-                var vTxtV = new float[numVTxt * vDim];
-                Proj(slab, BlockLayout.VAttn2K_W, BlockLayout.VAttn2K_B, vTxtSpan, vTxtK, numVTxt);
-                Proj(slab, BlockLayout.VAttn2V_W, BlockLayout.VAttn2V_B, vTxtSpan, vTxtV, numVTxt);
+                var vTxtK = new float[numVTxt * vDim]; var vTxtV = new float[numVTxt * vDim];
+                Proj(slab, BlockLayout.VAttn2K_W, BlockLayout.VAttn2K_B, vTxt, vTxtK, numVTxt);
+                Proj(slab, BlockLayout.VAttn2V_W, BlockLayout.VAttn2V_B, vTxt, vTxtV, numVTxt);
                 RmsNormCpu(vQ, SliceF32(slab, BlockLayout.VAttn2NormQ), vTokens, vDim, Config.NormEps);
                 RmsNormCpu(vTxtK, SliceF32(slab, BlockLayout.VAttn2NormK), numVTxt, vDim, Config.NormEps);
                 AttentionCpu(vQ, vTxtK, vTxtV, vAttn, vHeads, vHeadDim, vTokens, numVTxt, vScale);
@@ -771,10 +1000,9 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
             {
                 RmsNormCopyCpu(aX, aY, onesA, aFrames, aDim, Config.NormEps);
                 Proj(slab, BlockLayout.AAttn2Q_W, BlockLayout.AAttn2Q_B, aY, aQ, aFrames);
-                var aTxtK = new float[numATxt * aDim];
-                var aTxtV = new float[numATxt * aDim];
-                Proj(slab, BlockLayout.AAttn2K_W, BlockLayout.AAttn2K_B, aTxtSpan, aTxtK, numATxt);
-                Proj(slab, BlockLayout.AAttn2V_W, BlockLayout.AAttn2V_B, aTxtSpan, aTxtV, numATxt);
+                var aTxtK = new float[numATxt * aDim]; var aTxtV = new float[numATxt * aDim];
+                Proj(slab, BlockLayout.AAttn2K_W, BlockLayout.AAttn2K_B, aTxt, aTxtK, numATxt);
+                Proj(slab, BlockLayout.AAttn2V_W, BlockLayout.AAttn2V_B, aTxt, aTxtV, numATxt);
                 RmsNormCpu(aQ, SliceF32(slab, BlockLayout.AAttn2NormQ), aFrames, aDim, Config.NormEps);
                 RmsNormCpu(aTxtK, SliceF32(slab, BlockLayout.AAttn2NormK), numATxt, aDim, Config.NormEps);
                 AttentionCpu(aQ, aTxtK, aTxtV, aAttn, aHeads, aHeadDim, aFrames, numATxt, aScale);
@@ -782,58 +1010,53 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
                 VecAddCpu(aX, aY);
             }
 
-            // 3. Bidirectional Audio <-> Video Cross-Modal Attention (snapshot pre-update vX/aX)
-            RmsNormCopyCpu(vX, vY, onesV, vTokens, vDim, Config.NormEps);
-            RmsNormCopyCpu(aX, aY, onesA, aFrames, aDim, Config.NormEps);
-
-            // Audio -> Video
+            // 3. Bidirectional Audio <-> Video Cross-Modal Attention with [5, dim] scale/shift/gate
+            AdaLnCpu(vX, vY, vCaMod.AsSpan(vDim, vDim), vCaMod.AsSpan(0, vDim), vTokens, vDim, Config.NormEps);
+            AdaLnCpu(aX, aY, aCaMod.AsSpan(aDim, aDim), aCaMod.AsSpan(0, aDim), aFrames, aDim, Config.NormEps);
             Proj(slab, BlockLayout.A2VQ_W, BlockLayout.A2VQ_B, vY, cmVQ, vTokens);
             Proj(slab, BlockLayout.A2VK_W, BlockLayout.A2VK_B, aY, cmAK, aFrames);
             Proj(slab, BlockLayout.A2VV_W, BlockLayout.A2VV_B, aY, cmAV, aFrames);
             RmsNormCpu(cmVQ, SliceF32(slab, BlockLayout.A2VNormQ), vTokens, aDim, Config.NormEps);
             RmsNormCpu(cmAK, SliceF32(slab, BlockLayout.A2VNormK), aFrames, aDim, Config.NormEps);
+            Ltx2RoPE.ApplySplitRoPECpu(cmVQ, _vCaRopeCos, _vCaRopeSin, vTokens, aHeads, aHeadDim);
+            Ltx2RoPE.ApplySplitRoPECpu(cmAK, _aRopeCos, _aRopeSin, aFrames, aHeads, aHeadDim);
             AttentionCpu(cmVQ, cmAK, cmAV, cmVAttn, aHeads, aHeadDim, vTokens, aFrames, aScale);
             Proj(slab, BlockLayout.A2VO_W, BlockLayout.A2VO_B, cmVAttn, vQ, vTokens);
 
-            // Video -> Audio
+            AdaLnCpu(vX, vY, vCaMod.AsSpan(3 * vDim, vDim), vCaMod.AsSpan(2 * vDim, vDim), vTokens, vDim, Config.NormEps);
+            AdaLnCpu(aX, aY, aCaMod.AsSpan(3 * aDim, aDim), aCaMod.AsSpan(2 * aDim, aDim), aFrames, aDim, Config.NormEps);
             Proj(slab, BlockLayout.V2AQ_W, BlockLayout.V2AQ_B, aY, cmAQ, aFrames);
             Proj(slab, BlockLayout.V2AK_W, BlockLayout.V2AK_B, vY, cmVK, vTokens);
             Proj(slab, BlockLayout.V2AV_W, BlockLayout.V2AV_B, vY, cmVV, vTokens);
             RmsNormCpu(cmAQ, SliceF32(slab, BlockLayout.V2ANormQ), aFrames, aDim, Config.NormEps);
             RmsNormCpu(cmVK, SliceF32(slab, BlockLayout.V2ANormK), vTokens, aDim, Config.NormEps);
+            Ltx2RoPE.ApplySplitRoPECpu(cmAQ, _aRopeCos, _aRopeSin, aFrames, aHeads, aHeadDim);
+            Ltx2RoPE.ApplySplitRoPECpu(cmVK, _vCaRopeCos, _vCaRopeSin, vTokens, aHeads, aHeadDim);
             AttentionCpu(cmAQ, cmVK, cmVV, cmAAttn, aHeads, aHeadDim, aFrames, vTokens, aScale);
             Proj(slab, BlockLayout.V2AO_W, BlockLayout.V2AO_B, cmAAttn, aQ, aFrames);
 
-            VecAddCpu(vX, vQ);
-            VecAddCpu(aX, aQ);
+            ResidualGatedCpu(vX, vQ, vCaMod.AsSpan(4 * vDim, vDim), vTokens, vDim);
+            ResidualGatedCpu(aX, aQ, aCaMod.AsSpan(4 * aDim, aDim), aFrames, aDim);
 
             // 4a. Video FFN
-            AdaLnCpu(vX, vY, vMod.Slice(3 * vDim, vDim), vMod.Slice(4 * vDim, vDim), timeBias, vTokens, vDim, Config.NormEps);
+            AdaLnCpu(vX, vY, vMod.AsSpan(3 * vDim, vDim), vMod.AsSpan(4 * vDim, vDim), vTokens, vDim, Config.NormEps);
             Proj(slab, BlockLayout.VFf0_W, BlockLayout.VFf0_B, vY, vFfn, vTokens);
             GeluApproxInPlaceCpu(vFfn);
             Proj(slab, BlockLayout.VFf2_W, BlockLayout.VFf2_B, vFfn, vY, vTokens);
-            ResidualGatedCpu(vX, vY, vMod.Slice(5 * vDim, vDim), vTokens, vDim);
+            ResidualGatedCpu(vX, vY, vMod.AsSpan(5 * vDim, vDim), vTokens, vDim);
 
             // 4b. Audio FFN
-            AdaLnCpu(aX, aY, aMod.Slice(3 * aDim, aDim), aMod.Slice(4 * aDim, aDim), timeBias, aFrames, aDim, Config.NormEps);
+            AdaLnCpu(aX, aY, aMod.AsSpan(3 * aDim, aDim), aMod.AsSpan(4 * aDim, aDim), aFrames, aDim, Config.NormEps);
             Proj(slab, BlockLayout.AFf0_W, BlockLayout.AFf0_B, aY, aFfn, aFrames);
             GeluApproxInPlaceCpu(aFfn);
             Proj(slab, BlockLayout.AFf2_W, BlockLayout.AFf2_B, aFfn, aY, aFrames);
-            ResidualGatedCpu(aX, aY, aMod.Slice(5 * aDim, aDim), aFrames, aDim);
+            ResidualGatedCpu(aX, aY, aMod.AsSpan(5 * aDim, aDim), aFrames, aDim);
         }
     }
 
     private void Proj(ReadOnlySpan<byte> slab, Ltx2SlabTensorSlice wSlice, Ltx2SlabTensorSlice bSlice, ReadOnlySpan<float> x, Span<float> y, int batch)
     {
-        Ltx2WeightQuantizer.MatMulQuantizedCpu(
-            WeightPrecision,
-            slab.Slice(wSlice.Offset, wSlice.ByteLength),
-            SliceF32(slab, bSlice),
-            x,
-            y,
-            wSlice.Cols,
-            wSlice.Rows,
-            batch);
+        Ltx2WeightQuantizer.MatMulQuantizedCpu(WeightPrecision, slab.Slice(wSlice.Offset, wSlice.ByteLength), SliceF32(slab, bSlice), x, y, wSlice.Cols, wSlice.Rows, batch);
     }
 
     private static ReadOnlySpan<float> SliceF32(ReadOnlySpan<byte> slab, Ltx2SlabTensorSlice slice)
@@ -843,20 +1066,18 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
     {
         for (int t = 0; t < batch; t++)
         {
-            int xOff = t * cols;
-            int yOff = t * rows;
+            int xOff = t * cols; int yOff = t * rows;
             for (int r = 0; r < rows; r++)
             {
                 int wOff = r * cols;
                 float sum = b.IsEmpty ? 0f : b[r];
-                for (int c = 0; c < cols; c++)
-                    sum += x[xOff + c] * w[wOff + c];
+                for (int c = 0; c < cols; c++) sum += x[xOff + c] * w[wOff + c];
                 y[yOff + r] = sum;
             }
         }
     }
 
-    private static void AdaLnCpu(ReadOnlySpan<float> x, Span<float> y, ReadOnlySpan<float> shift, ReadOnlySpan<float> scale, float timeBias, int tokens, int dim, float eps)
+    private static void AdaLnCpu(ReadOnlySpan<float> x, Span<float> y, ReadOnlySpan<float> shift, ReadOnlySpan<float> scale, int tokens, int dim, float eps)
     {
         for (int t = 0; t < tokens; t++)
         {
@@ -865,23 +1086,19 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
             for (int c = 0; c < dim; c++) mean += x[off + c];
             mean /= dim;
             float var = 0f;
-            for (int c = 0; c < dim; c++)
-            {
-                float d = x[off + c] - mean;
-                var += d * d;
-            }
+            for (int c = 0; c < dim; c++) { float d = x[off + c] - mean; var += d * d; }
             float invStd = 1f / MathF.Sqrt(var / dim + eps);
             for (int c = 0; c < dim; c++)
-                y[off + c] = (x[off + c] - mean) * invStd * (1f + scale[c] + timeBias) + shift[c];
+                y[off + c] = (x[off + c] - mean) * invStd * (1f + scale[c]) + shift[c];
         }
     }
 
-    private static void ApplyFinalNormInPlace(Span<float> x, int tokens, int dim, ReadOnlySpan<float> scaleShift, float timeBias)
+    private static void ApplyFinalNormInPlace(Span<float> x, int tokens, int dim, ReadOnlySpan<float> scaleShift, ReadOnlySpan<float> embeddedT)
     {
-        ReadOnlySpan<float> shift = scaleShift[..dim];
-        ReadOnlySpan<float> scale = scaleShift.Slice(dim, dim);
+        var shift = new float[dim]; var scale = new float[dim];
+        for (int i = 0; i < dim; i++) { shift[i] = scaleShift[i] + embeddedT[i]; scale[i] = scaleShift[dim + i] + embeddedT[i]; }
         var tmp = new float[x.Length];
-        AdaLnCpu(x, tmp, shift, scale, timeBias, tokens, dim, 1e-6f);
+        AdaLnCpu(x, tmp, shift, scale, tokens, dim, 1e-6f);
         tmp.CopyTo(x);
     }
 
@@ -891,11 +1108,9 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
         {
             int off = t * dim;
             float ss = 0f;
-            for (int c = 0; c < dim; c++)
-                ss += x[off + c] * x[off + c];
+            for (int c = 0; c < dim; c++) ss += x[off + c] * x[off + c];
             float inv = 1f / MathF.Sqrt(ss / dim + eps);
-            for (int c = 0; c < dim; c++)
-                x[off + c] *= inv * w[c];
+            for (int c = 0; c < dim; c++) x[off + c] *= inv * w[c];
         }
     }
 
@@ -905,24 +1120,13 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
         {
             int off = t * dim;
             float ss = 0f;
-            for (int c = 0; c < dim; c++)
-                ss += x[off + c] * x[off + c];
+            for (int c = 0; c < dim; c++) ss += x[off + c] * x[off + c];
             float inv = 1f / MathF.Sqrt(ss / dim + eps);
-            for (int c = 0; c < dim; c++)
-                dst[off + c] = x[off + c] * inv * w[c];
+            for (int c = 0; c < dim; c++) dst[off + c] = x[off + c] * inv * w[c];
         }
     }
 
-    private static void AttentionCpu(
-        ReadOnlySpan<float> q,
-        ReadOnlySpan<float> k,
-        ReadOnlySpan<float> v,
-        Span<float> dst,
-        int heads,
-        int headDim,
-        int qTokens,
-        int kvTokens,
-        float scale)
+    private static void AttentionCpu(ReadOnlySpan<float> q, ReadOnlySpan<float> k, ReadOnlySpan<float> v, Span<float> dst, int heads, int headDim, int qTokens, int kvTokens, float scale)
     {
         int dim = heads * headDim;
         var scores = new float[kvTokens];
@@ -937,25 +1141,18 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
                 {
                     int kh = kt * dim + h * headDim;
                     float dot = 0f;
-                    for (int d = 0; d < headDim; d++)
-                        dot += q[qh + d] * k[kh + d];
+                    for (int d = 0; d < headDim; d++) dot += q[qh + d] * k[kh + d];
                     float s = dot * scale;
                     scores[kt] = s;
                     if (s > maxScore) maxScore = s;
                 }
                 float sumExp = 0f;
-                for (int kt = 0; kt < kvTokens; kt++)
-                {
-                    float e = MathF.Exp(scores[kt] - maxScore);
-                    scores[kt] = e;
-                    sumExp += e;
-                }
+                for (int kt = 0; kt < kvTokens; kt++) { float e = MathF.Exp(scores[kt] - maxScore); scores[kt] = e; sumExp += e; }
                 float invSum = sumExp > 0f ? 1f / sumExp : 0f;
                 for (int d = 0; d < headDim; d++)
                 {
                     float acc = 0f;
-                    for (int kt = 0; kt < kvTokens; kt++)
-                        acc += scores[kt] * v[kt * dim + h * headDim + d];
+                    for (int kt = 0; kt < kvTokens; kt++) acc += scores[kt] * v[kt * dim + h * headDim + d];
                     dst[qh + d] = acc * invSum;
                 }
             }
@@ -964,12 +1161,11 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
 
     private static void GeluApproxInPlaceCpu(Span<float> x)
     {
-        const float k = 0.7978845608f; // sqrt(2/pi)
+        const float k = 0.7978845608f;
         for (int i = 0; i < x.Length; i++)
         {
             float v = x[i];
-            float inner = k * (v + 0.044715f * v * v * v);
-            x[i] = 0.5f * v * (1f + MathF.Tanh(inner));
+            x[i] = 0.5f * v * (1f + MathF.Tanh(k * (v + 0.044715f * v * v * v)));
         }
     }
 
@@ -978,15 +1174,13 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
         for (int t = 0; t < tokens; t++)
         {
             int off = t * dim;
-            for (int c = 0; c < dim; c++)
-                x[off + c] += update[off + c] * gate[c];
+            for (int c = 0; c < dim; c++) x[off + c] += update[off + c] * gate[c];
         }
     }
 
     private static void VecAddCpu(Span<float> target, ReadOnlySpan<float> src)
     {
-        for (int i = 0; i < target.Length; i++)
-            target[i] += src[i];
+        for (int i = 0; i < target.Length; i++) target[i] += src[i];
     }
 
     public void Dispose()
@@ -994,5 +1188,10 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
         if (_disposed) return;
         _disposed = true;
         DisposeGpu();
+        if (_ownsSlabCache)
+        {
+            _slabCache?.Dispose();
+            _slabCache = null;
+        }
     }
 }
