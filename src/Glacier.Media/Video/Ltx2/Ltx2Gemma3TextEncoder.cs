@@ -1,8 +1,11 @@
 namespace Glacier.Media.Video.Ltx2;
 
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.MemoryMappedFiles;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Threading.Tasks;
@@ -182,20 +185,90 @@ public sealed unsafe class Ltx2Gemma3TextEncoder : IDisposable
     private readonly ShardedSafetensorsStore _store;
     private readonly Gemma3JsonTokenizer _tokenizer;
     private readonly MediaGpuRuntime? _gpu;
+    private readonly MemoryMappedFile? _slabMmf;
+    private readonly MemoryMappedViewAccessor? _slabAcc;
+    private byte* _slabBasePtr;
+    private readonly int _slabBytes;
+    private readonly Gemma3LayerLayout? _slabLayout;
     private bool _disposed;
 
     public bool IsGpuAccelerated => _gpu != null;
+    public bool IsQ4KCacheActive => _slabBasePtr != null && _slabLayout != null;
 
-    private Ltx2Gemma3TextEncoder(ShardedSafetensorsStore store, Gemma3JsonTokenizer tokenizer, MediaGpuRuntime? gpu)
+    private const ulong GemmaSlabMagic = 0x31304B3451334747UL; // "GG3Q4K01"
+    private const int GemmaSlabAlign = 256;
+
+    private sealed class Gemma3LayerLayout
+    {
+        public readonly int QOff, QBytes;
+        public readonly int KOff, KBytes;
+        public readonly int VOff, VBytes;
+        public readonly int OOff, OBytes;
+        public readonly int GateOff, GateBytes;
+        public readonly int UpOff, UpBytes;
+        public readonly int DownOff, DownBytes;
+        public readonly int InNormOff, PostAttnNormOff, PreFfNormOff, PostFfNormOff, QNormOff, KNormOff;
+        public readonly int TotalBytes;
+
+        public Gemma3LayerLayout()
+        {
+            int cur = 0;
+            (int, int) AddQ4K(int rows, int cols)
+            {
+                int bytes = checked((int)Ltx2WeightQuantizer.GetEncodedByteSize(rows, cols, Ltx2WeightPrecision.Q4_K));
+                int off = cur;
+                cur = (cur + bytes + GemmaSlabAlign - 1) & ~(GemmaSlabAlign - 1);
+                return (off, bytes);
+            }
+            int AddF32(int count)
+            {
+                int bytes = checked(count * sizeof(float));
+                int off = cur;
+                cur = (cur + bytes + GemmaSlabAlign - 1) & ~(GemmaSlabAlign - 1);
+                return off;
+            }
+
+            (QOff, QBytes) = AddQ4K(NumQHeads * HeadDim, HiddenSize);
+            (KOff, KBytes) = AddQ4K(NumKvHeads * HeadDim, HiddenSize);
+            (VOff, VBytes) = AddQ4K(NumKvHeads * HeadDim, HiddenSize);
+            (OOff, OBytes) = AddQ4K(HiddenSize, NumQHeads * HeadDim);
+            (GateOff, GateBytes) = AddQ4K(IntermediateSize, HiddenSize);
+            (UpOff, UpBytes) = AddQ4K(IntermediateSize, HiddenSize);
+            (DownOff, DownBytes) = AddQ4K(HiddenSize, IntermediateSize);
+            InNormOff = AddF32(HiddenSize);
+            PostAttnNormOff = AddF32(HiddenSize);
+            PreFfNormOff = AddF32(HiddenSize);
+            PostFfNormOff = AddF32(HiddenSize);
+            QNormOff = AddF32(HeadDim);
+            KNormOff = AddF32(HeadDim);
+            TotalBytes = cur;
+        }
+    }
+
+    private Ltx2Gemma3TextEncoder(
+        ShardedSafetensorsStore store,
+        Gemma3JsonTokenizer tokenizer,
+        MediaGpuRuntime? gpu,
+        MemoryMappedFile? slabMmf = null,
+        MemoryMappedViewAccessor? slabAcc = null,
+        byte* slabBasePtr = null,
+        int slabBytes = 0,
+        Gemma3LayerLayout? slabLayout = null)
     {
         _store = store;
         _tokenizer = tokenizer;
         _gpu = gpu;
+        _slabMmf = slabMmf;
+        _slabAcc = slabAcc;
+        _slabBasePtr = slabBasePtr;
+        _slabBytes = slabBytes;
+        _slabLayout = slabLayout;
     }
 
     public static Ltx2Gemma3TextEncoder LoadFromDirectory(
         string modelDir,
-        MediaDevicePreference devicePreference = MediaDevicePreference.Auto)
+        MediaDevicePreference devicePreference = MediaDevicePreference.Auto,
+        string? gemmaCachePath = null)
     {
         string teDir = Path.Combine(modelDir, "text_encoder");
         string tokPath = Path.Combine(modelDir, "tokenizer", "tokenizer.json");
@@ -211,7 +284,99 @@ public sealed unsafe class Ltx2Gemma3TextEncoder : IDisposable
         MediaGpuRuntime? gpu = devicePreference == MediaDevicePreference.Cpu
             ? null
             : MediaGpuRuntime.TryAcquire(devicePreference);
-        return new Ltx2Gemma3TextEncoder(store, tok, gpu);
+
+        MemoryMappedFile? mmf = null;
+        MemoryMappedViewAccessor? acc = null;
+        byte* basePtr = null;
+        Gemma3LayerLayout? layout = null;
+        int slabBytes = 0;
+
+        if (!string.IsNullOrWhiteSpace(gemmaCachePath) && gpu != null && gpu.SupportsGpuMatMul(GgufType.Q4_K))
+        {
+            layout = new Gemma3LayerLayout();
+            slabBytes = layout.TotalBytes;
+            if (!File.Exists(gemmaCachePath))
+                BuildQ4KSlabCache(store, layout, gemmaCachePath);
+
+            try
+            {
+                mmf = MemoryMappedFile.CreateFromFile(gemmaCachePath, FileMode.Open, null, 0, MemoryMappedFileAccess.Read);
+                acc = mmf.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read);
+                byte* raw = null;
+                acc.SafeMemoryMappedViewHandle.AcquirePointer(ref raw);
+                if (BinaryPrimitives.ReadUInt64LittleEndian(new ReadOnlySpan<byte>(raw, 8)) == GemmaSlabMagic &&
+                    BinaryPrimitives.ReadInt32LittleEndian(new ReadOnlySpan<byte>(raw + 8, 4)) == NumLayers &&
+                    BinaryPrimitives.ReadInt32LittleEndian(new ReadOnlySpan<byte>(raw + 12, 4)) == slabBytes)
+                {
+                    basePtr = raw + GemmaSlabAlign;
+                }
+                else
+                {
+                    acc.SafeMemoryMappedViewHandle.ReleasePointer();
+                    acc.Dispose(); mmf.Dispose();
+                    mmf = null; acc = null; basePtr = null; layout = null;
+                }
+            }
+            catch
+            {
+                acc?.Dispose(); mmf?.Dispose();
+                mmf = null; acc = null; basePtr = null; layout = null;
+            }
+        }
+
+        return new Ltx2Gemma3TextEncoder(store, tok, gpu, mmf, acc, basePtr, slabBytes, layout);
+    }
+
+    private static void BuildQ4KSlabCache(ShardedSafetensorsStore store, Gemma3LayerLayout layout, string cachePath)
+    {
+        string full = Path.GetFullPath(cachePath);
+        string? dir = Path.GetDirectoryName(full);
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        string tmp = full + ".tmp";
+        var slabs = new byte[NumLayers][];
+        int maxDop = Math.Max(1, Math.Min(4, Environment.ProcessorCount));
+        Parallel.For(0, NumLayers, new ParallelOptions { MaxDegreeOfParallelism = maxDop }, l =>
+        {
+            string p = $"language_model.model.layers.{l}.";
+            var slab = new byte[layout.TotalBytes];
+            void PackQ4K(string key, int off, int bytes, int rows, int cols)
+            {
+                float[] w = store.ReadAsFloat32Array(p + key);
+                Ltx2WeightQuantizer.QuantizeFloatToQ4_K(w, slab.AsSpan(off, bytes), rows, cols);
+            }
+            void PackF32(string key, int off)
+            {
+                float[] w = store.ReadAsFloat32Array(p + key);
+                MemoryMarshal.AsBytes(w.AsSpan()).CopyTo(slab.AsSpan(off, w.Length * sizeof(float)));
+            }
+            PackQ4K("self_attn.q_proj.weight", layout.QOff, layout.QBytes, NumQHeads * HeadDim, HiddenSize);
+            PackQ4K("self_attn.k_proj.weight", layout.KOff, layout.KBytes, NumKvHeads * HeadDim, HiddenSize);
+            PackQ4K("self_attn.v_proj.weight", layout.VOff, layout.VBytes, NumKvHeads * HeadDim, HiddenSize);
+            PackQ4K("self_attn.o_proj.weight", layout.OOff, layout.OBytes, HiddenSize, NumQHeads * HeadDim);
+            PackQ4K("mlp.gate_proj.weight", layout.GateOff, layout.GateBytes, IntermediateSize, HiddenSize);
+            PackQ4K("mlp.up_proj.weight", layout.UpOff, layout.UpBytes, IntermediateSize, HiddenSize);
+            PackQ4K("mlp.down_proj.weight", layout.DownOff, layout.DownBytes, HiddenSize, IntermediateSize);
+            PackF32("input_layernorm.weight", layout.InNormOff);
+            PackF32("post_attention_layernorm.weight", layout.PostAttnNormOff);
+            PackF32("pre_feedforward_layernorm.weight", layout.PreFfNormOff);
+            PackF32("post_feedforward_layernorm.weight", layout.PostFfNormOff);
+            PackF32("self_attn.q_norm.weight", layout.QNormOff);
+            PackF32("self_attn.k_norm.weight", layout.KNormOff);
+            slabs[l] = slab;
+        });
+
+        using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20))
+        {
+            var hdr = new byte[GemmaSlabAlign];
+            BinaryPrimitives.WriteUInt64LittleEndian(hdr.AsSpan(0, 8), GemmaSlabMagic);
+            BinaryPrimitives.WriteInt32LittleEndian(hdr.AsSpan(8, 4), NumLayers);
+            BinaryPrimitives.WriteInt32LittleEndian(hdr.AsSpan(12, 4), layout.TotalBytes);
+            fs.Write(hdr);
+            for (int l = 0; l < NumLayers; l++)
+                fs.Write(slabs[l]);
+        }
+        if (File.Exists(full)) File.Delete(full);
+        File.Move(tmp, full);
     }
 
     /// <summary>
@@ -270,7 +435,135 @@ public sealed unsafe class Ltx2Gemma3TextEncoder : IDisposable
         var mlpOut = new float[checked(seqLen * HiddenSize)];
         float attnScale = 1f / MathF.Sqrt(HeadDim); // query_pre_attn_scalar = 256
 
-        // 2. Stream all 48 Gemma 3 layers directly from mmap
+        // 2. Fast path: stream Q4_K slabs through AsyncBlockStreamer on INT8 Tensor Cores!
+        if (IsQ4KCacheActive)
+        {
+            Gemma3LayerLayout layout = _slabLayout!;
+            MediaGpuRuntime gpu = _gpu!;
+            byte* slabBase = _slabBasePtr;
+            int sb = _slabBytes;
+
+            nuint hBytes = (nuint)(hNorm.Length * sizeof(float));
+            nuint qBytes = (nuint)(q.Length * sizeof(float));
+            nuint kvBytes = (nuint)(k.Length * sizeof(float));
+            nuint mBytes = (nuint)(gate.Length * sizeof(float));
+            IntPtr dH = gpu.AllocateDevice(hBytes);
+            IntPtr dQ = gpu.AllocateDevice(qBytes);
+            IntPtr dK = gpu.AllocateDevice(kvBytes);
+            IntPtr dV = gpu.AllocateDevice(kvBytes);
+            IntPtr dAttn = gpu.AllocateDevice(qBytes);
+            IntPtr dProj = gpu.AllocateDevice(hBytes);
+            IntPtr dGate = gpu.AllocateDevice(mBytes);
+            IntPtr dUp = gpu.AllocateDevice(mBytes);
+            IntPtr dMlp = gpu.AllocateDevice(hBytes);
+            var inNorm = new float[HiddenSize];
+            var postAttnNorm = new float[HiddenSize];
+            var preFfNorm = new float[HiddenSize];
+            var postFfNorm = new float[HiddenSize];
+            var qNorm = new float[HeadDim];
+            var kNorm = new float[HeadDim];
+            float[] finalNorm = _store.ReadAsFloat32Array("language_model.model.norm.weight");
+
+            try
+            {
+                using var streamer = new AsyncBlockStreamer(gpu, (nuint)sb, usePinnedStaging: false);
+                streamer.StreamBlocks(
+                    NumLayers,
+                    l => ((IntPtr)(slabBase + (long)l * sb), (nuint)sb),
+                    (l, dSlab, stream) =>
+                    {
+                        byte* hostSlab = slabBase + (long)l * sb;
+                        new ReadOnlySpan<float>(hostSlab + layout.InNormOff, HiddenSize).CopyTo(inNorm);
+                        new ReadOnlySpan<float>(hostSlab + layout.PostAttnNormOff, HiddenSize).CopyTo(postAttnNorm);
+                        new ReadOnlySpan<float>(hostSlab + layout.PreFfNormOff, HiddenSize).CopyTo(preFfNorm);
+                        new ReadOnlySpan<float>(hostSlab + layout.PostFfNormOff, HiddenSize).CopyTo(postFfNorm);
+                        new ReadOnlySpan<float>(hostSlab + layout.QNormOff, HeadDim).CopyTo(qNorm);
+                        new ReadOnlySpan<float>(hostSlab + layout.KNormOff, HeadDim).CopyTo(kNorm);
+
+                        bool isGlobal = ((l + 1) % SlidingWindowPattern) == 0;
+                        float[] rCos = isGlobal ? glbCos : locCos;
+                        float[] rSin = isGlobal ? glbSin : locSin;
+
+                        GemmaRmsNorm(x, inNorm, hNorm, seqLen, HiddenSize);
+                        fixed (float* pH = hNorm) fixed (float* pQ = q) fixed (float* pK = k) fixed (float* pV = v)
+                        {
+                            gpu.Driver.Check(gpu.Driver.MemcpyHtoDAsync(dH, (IntPtr)pH, hBytes, stream), "HtoD(g3 hNorm)");
+                            gpu.LaunchMatMulBatch(GgufType.Q4_K, dSlab + layout.QOff, IntPtr.Zero, dH, dQ, HiddenSize, NumQHeads * HeadDim, seqLen, stream: stream, allowMmaQ8: true);
+                            gpu.LaunchMatMulBatch(GgufType.Q4_K, dSlab + layout.KOff, IntPtr.Zero, dH, dK, HiddenSize, NumKvHeads * HeadDim, seqLen, stream: stream, allowMmaQ8: true);
+                            gpu.LaunchMatMulBatch(GgufType.Q4_K, dSlab + layout.VOff, IntPtr.Zero, dH, dV, HiddenSize, NumKvHeads * HeadDim, seqLen, stream: stream, allowMmaQ8: true);
+                            gpu.Driver.Check(gpu.Driver.StreamSynchronize(stream), "Sync(g3 qkv)");
+                            gpu.CopyToHost((IntPtr)pQ, dQ, qBytes);
+                            gpu.CopyToHost((IntPtr)pK, dK, kvBytes);
+                            gpu.CopyToHost((IntPtr)pV, dV, kvBytes);
+                        }
+
+                        GemmaHeadRmsNormInPlace(q, qNorm, seqLen, NumQHeads, HeadDim);
+                        GemmaHeadRmsNormInPlace(k, kNorm, seqLen, NumKvHeads, HeadDim);
+                        ApplyRopeHalfInPlace(q, rCos, rSin, seqLen, NumQHeads, HeadDim);
+                        ApplyRopeHalfInPlace(k, rCos, rSin, seqLen, NumKvHeads, HeadDim);
+                        CausalGqaAttention(q, k, v, attnOut, mask, seqLen, attnScale, isGlobal ? seqLen : SlidingWindow);
+
+                        fixed (float* pA = attnOut) fixed (float* pP = projOut)
+                        {
+                            gpu.Driver.Check(gpu.Driver.MemcpyHtoDAsync(dAttn, (IntPtr)pA, qBytes, stream), "HtoD(g3 attn)");
+                            gpu.LaunchMatMulBatch(GgufType.Q4_K, dSlab + layout.OOff, IntPtr.Zero, dAttn, dProj, NumQHeads * HeadDim, HiddenSize, seqLen, stream: stream, allowMmaQ8: true);
+                            gpu.Driver.Check(gpu.Driver.StreamSynchronize(stream), "Sync(g3 o_proj)");
+                            gpu.CopyToHost((IntPtr)pP, dProj, hBytes);
+                        }
+
+                        GemmaRmsNormInPlace(projOut, postAttnNorm, seqLen, HiddenSize);
+                        for (int i = 0; i < x.Length; i++) x[i] += projOut[i];
+
+                        GemmaRmsNorm(x, preFfNorm, hNorm, seqLen, HiddenSize);
+                        fixed (float* pH = hNorm) fixed (float* pG = gate) fixed (float* pU = up)
+                        {
+                            gpu.Driver.Check(gpu.Driver.MemcpyHtoDAsync(dH, (IntPtr)pH, hBytes, stream), "HtoD(g3 preFf)");
+                            gpu.LaunchMatMulBatch(GgufType.Q4_K, dSlab + layout.GateOff, IntPtr.Zero, dH, dGate, HiddenSize, IntermediateSize, seqLen, stream: stream, allowMmaQ8: true);
+                            gpu.LaunchMatMulBatch(GgufType.Q4_K, dSlab + layout.UpOff, IntPtr.Zero, dH, dUp, HiddenSize, IntermediateSize, seqLen, stream: stream, allowMmaQ8: true);
+                            gpu.Driver.Check(gpu.Driver.StreamSynchronize(stream), "Sync(g3 gate/up)");
+                            gpu.CopyToHost((IntPtr)pG, dGate, mBytes);
+                            gpu.CopyToHost((IntPtr)pU, dUp, mBytes);
+                        }
+
+                        for (int i = 0; i < gate.Length; i++)
+                        {
+                            float g = gate[i];
+                            float gelu = 0.5f * g * (1f + MathF.Tanh(0.7978845608f * (g + 0.044715f * g * g * g)));
+                            gate[i] = gelu * up[i];
+                        }
+
+                        fixed (float* pG = gate) fixed (float* pM = mlpOut)
+                        {
+                            gpu.Driver.Check(gpu.Driver.MemcpyHtoDAsync(dGate, (IntPtr)pG, mBytes, stream), "HtoD(g3 act)");
+                            gpu.LaunchMatMulBatch(GgufType.Q4_K, dSlab + layout.DownOff, IntPtr.Zero, dGate, dMlp, IntermediateSize, HiddenSize, seqLen, stream: stream, allowMmaQ8: true);
+                            gpu.Driver.Check(gpu.Driver.StreamSynchronize(stream), "Sync(g3 down)");
+                            gpu.CopyToHost((IntPtr)pM, dMlp, hBytes);
+                        }
+
+                        GemmaRmsNormInPlace(mlpOut, postFfNorm, seqLen, HiddenSize);
+                        for (int i = 0; i < x.Length; i++) x[i] += mlpOut[i];
+
+                        if (l < NumLayers - 1)
+                        {
+                            StoreHiddenLayer(stacked, x, seqLen, layerIdx: l + 1, numOutLayers);
+                        }
+                        else
+                        {
+                            GemmaRmsNorm(x, finalNorm, hNorm, seqLen, HiddenSize);
+                            StoreHiddenLayer(stacked, hNorm, seqLen, layerIdx: NumLayers, numOutLayers);
+                        }
+                    });
+                return (stacked, mask);
+            }
+            finally
+            {
+                gpu.FreeDevice(dH); gpu.FreeDevice(dQ); gpu.FreeDevice(dK); gpu.FreeDevice(dV);
+                gpu.FreeDevice(dAttn); gpu.FreeDevice(dProj); gpu.FreeDevice(dGate);
+                gpu.FreeDevice(dUp); gpu.FreeDevice(dMlp);
+            }
+        }
+
+        // 2b. Fallback: stream all 48 Gemma 3 layers directly from BF16/F32 mmap
         for (int l = 0; l < NumLayers; l++)
         {
             string p = $"language_model.model.layers.{l}.";
@@ -531,6 +824,13 @@ public sealed unsafe class Ltx2Gemma3TextEncoder : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        if (_slabBasePtr != null && _slabAcc != null)
+        {
+            _slabAcc.SafeMemoryMappedViewHandle.ReleasePointer();
+            _slabBasePtr = null;
+        }
+        _slabAcc?.Dispose();
+        _slabMmf?.Dispose();
         _gpu?.Dispose();
         _store.Dispose();
     }

@@ -227,6 +227,7 @@ public sealed class Ltx2EngineTests
             Assert.Equal("Cpu", cpuDit.ActiveBackend);
             Assert.True(gpuDit.IsGpuAccelerated, $"Expected CUDA acceleration for {precision}");
             Assert.True(gpuDit.IsInVramSplitRopeActive, $"Expected in-VRAM rope_split_headband_in_vram kernel for {precision}");
+            Assert.True(gpuDit.IsFlashAttentionActive, $"Expected FlashAttention kernels (attention_bidirectional_flash_batch / attention_cross_flash_batch) for {precision}");
 
             var cpuV = new float[vLat.Length]; var cpuA = new float[aLat.Length];
             var gpuV = new float[vLat.Length]; var gpuA = new float[aLat.Length];
@@ -238,7 +239,7 @@ public sealed class Ltx2EngineTests
             double cosA = Cosine(cpuA, gpuA);
             float maxV = MaxAbsDiff(cpuV, gpuV);
             float maxA = MaxAbsDiff(cpuA, gpuA);
-            _output.WriteLine($"{precision}: gpu={gpuDit.GpuDeviceName}, inVramRope={gpuDit.IsInVramSplitRopeActive}, slab={gpuDit.BlockSlabBytes / 1024.0:F1}KB, cosV={cosV:F6}, cosA={cosA:F6}, maxV={maxV:E3}, maxA={maxA:E3}");
+            _output.WriteLine($"{precision}: gpu={gpuDit.GpuDeviceName}, inVramRope={gpuDit.IsInVramSplitRopeActive}, flashAttn={gpuDit.IsFlashAttentionActive}, slab={gpuDit.BlockSlabBytes / 1024.0:F1}KB, cosV={cosV:F6}, cosA={cosA:F6}, maxV={maxV:E3}, maxA={maxA:E3}");
 
             double minCos = precision switch
             {

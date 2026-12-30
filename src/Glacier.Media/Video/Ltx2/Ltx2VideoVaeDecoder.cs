@@ -39,7 +39,7 @@ public sealed unsafe class Ltx2RealVideoVaeDecoder : IDisposable
     public bool HasTrainedWeights => true;
     public bool IsGpuAccelerated => _gpu != null;
 
-    private sealed record Conv3dLayer(float[] W, float[] B, int OutC, int InC);
+    private sealed record Conv3dLayer(float[]? W, byte[]? WQ8, float[] B, int OutC, int InC);
     private sealed record ResBlock3d(Conv3dLayer Conv1, Conv3dLayer Conv2);
     private sealed record UpBlock3d(Conv3dLayer UpsamplerConv, ResBlock3d[] Resnets);
 
@@ -64,16 +64,28 @@ public sealed unsafe class Ltx2RealVideoVaeDecoder : IDisposable
             throw new DirectoryNotFoundException($"LTX-2 VAE directory not found: '{vaeDir}'.");
 
         var cfg = config ?? new Ltx2VideoVaeConfig();
+        MediaGpuRuntime? gpu = devicePreference == MediaDevicePreference.Cpu
+            ? null
+            : MediaGpuRuntime.TryAcquire(devicePreference);
+        bool useQ8Gpu = gpu != null && gpu.SupportsGpuMatMul(GgufType.Q8_0);
+
         using var store = ShardedSafetensorsStore.Open(vaeDir);
 
         Conv3dLayer LoadC3(string prefix)
         {
             var wi = store.GetTensorInfo(prefix + ".weight");
-            return new Conv3dLayer(
-                store.ReadAsFloat32Array(prefix + ".weight"),
-                store.ReadAsFloat32Array(prefix + ".bias"),
-                (int)wi.Shape[0],
-                (int)wi.Shape[1]);
+            int outC = (int)wi.Shape[0];
+            int inC = (int)wi.Shape[1];
+            int kCols = inC * 27;
+            float[] wF32 = store.ReadAsFloat32Array(prefix + ".weight");
+            float[] b = store.ReadAsFloat32Array(prefix + ".bias");
+            if (useQ8Gpu && (kCols % Ltx2WeightQuantizer.BlockSize) == 0)
+            {
+                var q8 = new byte[Ltx2WeightQuantizer.GetEncodedByteSize(outC, kCols, Ltx2WeightPrecision.Q8_0)];
+                Ltx2WeightQuantizer.QuantizeFloatToQ8_0(wF32, q8, outC, kCols);
+                return new Conv3dLayer(null, q8, b, outC, inC);
+            }
+            return new Conv3dLayer(wF32, null, b, outC, inC);
         }
 
         ResBlock3d LoadR3(string prefix) => new(LoadC3(prefix + ".conv1.conv"), LoadC3(prefix + ".conv2.conv"));
@@ -97,9 +109,6 @@ public sealed unsafe class Ltx2RealVideoVaeDecoder : IDisposable
         }
 
         var convOut = LoadC3("decoder.conv_out.conv");
-        MediaGpuRuntime? gpu = devicePreference == MediaDevicePreference.Cpu
-            ? null
-            : MediaGpuRuntime.TryAcquire(devicePreference);
 
         return new Ltx2RealVideoVaeDecoder(
             mean, std, cfg.ScalingFactor, cfg.PatchSize, cfg.PatchSizeT, causal: false,
@@ -272,23 +281,39 @@ public sealed unsafe class Ltx2RealVideoVaeDecoder : IDisposable
         int chunkT = Math.Clamp((int)(maxIm2ColFloats / Math.Max(1L, (long)hw * kCols)), 1, Math.Max(1, t));
 
         var y = new float[checked(outC * totalN)];
-        IntPtr dW = IntPtr.Zero, dB = IntPtr.Zero;
+        bool useQ8 = _gpu != null && conv.WQ8 != null;
+        IntPtr dW = IntPtr.Zero, dB = IntPtr.Zero, dX = IntPtr.Zero, dY = IntPtr.Zero;
+        int maxN = chunkT * hw;
+
         if (_gpu != null)
         {
-            nuint wBytes = (nuint)((long)outC * kCols * sizeof(float));
             nuint bBytes = (nuint)((long)outC * sizeof(float));
-            dW = _gpu.AllocateDevice(wBytes);
             dB = _gpu.AllocateDevice(bBytes);
-            fixed (float* pW = conv.W) fixed (float* pB = conv.B)
-            {
-                _gpu.CopyToDevice(dW, (IntPtr)pW, wBytes);
+            fixed (float* pB = conv.B)
                 _gpu.CopyToDevice(dB, (IntPtr)pB, bBytes);
+
+            if (useQ8)
+            {
+                nuint wBytes = (nuint)conv.WQ8!.Length;
+                dW = _gpu.AllocateDevice(wBytes);
+                fixed (byte* pW = conv.WQ8)
+                    _gpu.CopyToDevice(dW, (IntPtr)pW, wBytes);
             }
+            else
+            {
+                nuint wBytes = (nuint)((long)outC * kCols * sizeof(float));
+                dW = _gpu.AllocateDevice(wBytes);
+                fixed (float* pW = conv.W!)
+                    _gpu.CopyToDevice(dW, (IntPtr)pW, wBytes);
+            }
+
+            // Persistent reusable device buffers across all temporal chunks
+            dX = _gpu.AllocateDevice((nuint)((long)maxN * kCols * sizeof(float)));
+            dY = _gpu.AllocateDevice((nuint)((long)maxN * outC * sizeof(float)));
         }
 
         try
         {
-            int maxN = chunkT * hw;
             var col = new float[checked(maxN * kCols)];
             var yNT = new float[checked(maxN * outC)];
 
@@ -333,25 +358,20 @@ public sealed unsafe class Ltx2RealVideoVaeDecoder : IDisposable
                 {
                     nuint xBytes = (nuint)((long)n * kCols * sizeof(float));
                     nuint yBytes = (nuint)((long)n * outC * sizeof(float));
-                    IntPtr dX = _gpu.AllocateDevice(xBytes);
-                    IntPtr dY = _gpu.AllocateDevice(yBytes);
-                    try
+                    fixed (float* pX = col) fixed (float* pY = yNT)
                     {
-                        fixed (float* pX = col) fixed (float* pY = yNT)
-                        {
-                            _gpu.CopyToDevice(dX, (IntPtr)pX, xBytes);
+                        _gpu.CopyToDevice(dX, (IntPtr)pX, xBytes);
+                        if (useQ8)
+                            _gpu.LaunchMatMulBatch(GgufType.Q8_0, dW, dB, dX, dY, kCols, outC, n, allowMmaQ8: true, allowWmma: false);
+                        else
                             _gpu.LaunchMatMulBatch(GgufType.F32, dW, dB, dX, dY, kCols, outC, n, allowMmaQ8: false, allowWmma: false);
-                            _gpu.Driver.Synchronize();
-                            _gpu.CopyToHost((IntPtr)pY, dY, yBytes);
-                        }
-                    }
-                    finally
-                    {
-                        _gpu.FreeDevice(dX); _gpu.FreeDevice(dY);
+                        _gpu.Driver.Synchronize();
+                        _gpu.CopyToHost((IntPtr)pY, dY, yBytes);
                     }
                 }
                 else
                 {
+                    float[] wF32 = conv.W!;
                     Parallel.For(0, n, pos =>
                     {
                         int xBase = pos * kCols;
@@ -360,7 +380,7 @@ public sealed unsafe class Ltx2RealVideoVaeDecoder : IDisposable
                         {
                             int wBase = oc * kCols;
                             float sum = conv.B[oc];
-                            for (int k = 0; k < kCols; k++) sum += col[xBase + k] * conv.W[wBase + k];
+                            for (int k = 0; k < kCols; k++) sum += col[xBase + k] * wF32[wBase + k];
                             yNT[yBase + oc] = sum;
                         }
                     });
@@ -382,6 +402,8 @@ public sealed unsafe class Ltx2RealVideoVaeDecoder : IDisposable
             {
                 if (dW != IntPtr.Zero) _gpu.FreeDevice(dW);
                 if (dB != IntPtr.Zero) _gpu.FreeDevice(dB);
+                if (dX != IntPtr.Zero) _gpu.FreeDevice(dX);
+                if (dY != IntPtr.Zero) _gpu.FreeDevice(dY);
             }
         }
         return (y, outC);
