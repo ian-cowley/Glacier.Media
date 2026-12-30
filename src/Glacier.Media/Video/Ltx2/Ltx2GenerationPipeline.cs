@@ -22,8 +22,21 @@ public sealed record Ltx2GenerationOptions
     public bool UseDistilledSchedule { get; init; } = true;
     public int MaxFrames { get; init; } = 49;
     public int PromptTokenCount { get; init; } = 8;
-    public Ltx2WeightPrecision WeightPrecision { get; init; } = Ltx2WeightPrecision.Q4_0;
+    public Ltx2WeightPrecision WeightPrecision { get; init; } = Ltx2WeightPrecision.Q4_K;
     public MediaDevicePreference DevicePreference { get; init; } = MediaDevicePreference.Auto;
+
+    /// <summary>Optional 24-bit RGB first frame (<c>[FirstFrameHeight, FirstFrameWidth, 3]</c>) for I2V / FLF2V conditioning.</summary>
+    public byte[]? FirstFrameRgb { get; init; }
+    public int FirstFrameWidth { get; init; }
+    public int FirstFrameHeight { get; init; }
+
+    /// <summary>Optional 24-bit RGB last frame (<c>[LastFrameHeight, LastFrameWidth, 3]</c>) for FLF2V keyframe conditioning.</summary>
+    public byte[]? LastFrameRgb { get; init; }
+    public int LastFrameWidth { get; init; }
+    public int LastFrameHeight { get; init; }
+
+    /// <summary>Latent conditioning blend strength in <c>[0, 1]</c> applied to anchored I2V/FLF2V keyframe latents.</summary>
+    public float ConditioningStrength { get; init; } = 1.0f;
 
     public static Ltx2GenerationOptions Default { get; } = new();
 }
@@ -115,6 +128,7 @@ public sealed class Ltx2GenerationPipeline : IDisposable
     public Ltx2PromptEmbedCache PromptCache { get; }
 
     public long LoadElapsedMilliseconds => DiT.LoadMilliseconds;
+    public double LastImageEncodeMilliseconds { get; private set; }
     public double LastEncodeMilliseconds { get; private set; }
     public double LastDenoiseMilliseconds { get; private set; }
     public double LastDecodeMilliseconds { get; private set; }
@@ -125,11 +139,16 @@ public sealed class Ltx2GenerationPipeline : IDisposable
 
     public bool HasTrainedDecoders => _realVideoVae != null && _realAudioVocoder != null;
     public bool HasTrainedTextEncoder => _gemma3 != null && _connectors != null;
+    public bool HasTrainedImageEncoder => _realVideoVaeEncoder != null || (!string.IsNullOrWhiteSpace(_vaeDirForLazyEncoder) && Directory.Exists(_vaeDirForLazyEncoder));
+    public bool IsVideoVaeGpuIm2ColActive => _realVideoVae?.IsGpuIm2ColActive ?? false;
 
     private readonly Ltx2Gemma3TextEncoder? _gemma3;
     private readonly Ltx2TextConnectors? _connectors;
     private readonly Ltx2RealVideoVaeDecoder? _realVideoVae;
     private readonly Ltx2RealAudioVaeVocoder? _realAudioVocoder;
+    private Ltx2RealVideoVaeEncoder? _realVideoVaeEncoder;
+    private readonly string? _vaeDirForLazyEncoder;
+    private readonly MediaDevicePreference _encoderDevicePreference;
     private readonly bool _ownsDiT;
     private bool _disposed;
 
@@ -144,7 +163,10 @@ public sealed class Ltx2GenerationPipeline : IDisposable
         Ltx2Gemma3TextEncoder? gemma3 = null,
         Ltx2TextConnectors? connectors = null,
         Ltx2RealVideoVaeDecoder? realVideoVae = null,
-        Ltx2RealAudioVaeVocoder? realAudioVocoder = null)
+        Ltx2RealAudioVaeVocoder? realAudioVocoder = null,
+        Ltx2RealVideoVaeEncoder? realVideoVaeEncoder = null,
+        string? vaeDirForLazyEncoder = null,
+        MediaDevicePreference encoderDevicePreference = MediaDevicePreference.Auto)
     {
         ArgumentNullException.ThrowIfNull(config);
         ArgumentNullException.ThrowIfNull(dit);
@@ -159,6 +181,9 @@ public sealed class Ltx2GenerationPipeline : IDisposable
         _connectors = connectors;
         _realVideoVae = realVideoVae;
         _realAudioVocoder = realAudioVocoder;
+        _realVideoVaeEncoder = realVideoVaeEncoder;
+        _vaeDirForLazyEncoder = vaeDirForLazyEncoder;
+        _encoderDevicePreference = encoderDevicePreference;
     }
 
     /// <summary>
@@ -219,6 +244,7 @@ public sealed class Ltx2GenerationPipeline : IDisposable
         Ltx2TextConnectors? connectors = null;
         Ltx2RealVideoVaeDecoder? realVae = null;
         Ltx2RealAudioVaeVocoder? realAudio = null;
+        string? lazyVaeDir = null;
         if (loadRealTextAndDecoders)
         {
             string teDir = Path.Combine(modelDir, "text_encoder");
@@ -243,14 +269,18 @@ public sealed class Ltx2GenerationPipeline : IDisposable
             if (Directory.Exists(connDir))
                 connectors = Ltx2TextConnectors.LoadFromDirectory(connDir, cfg.Connectors);
             if (Directory.Exists(vaeDir))
+            {
                 realVae = Ltx2RealVideoVaeDecoder.LoadFromDirectory(vaeDir, cfg.VideoVae, devicePreference);
+                lazyVaeDir = vaeDir;
+            }
             if (Directory.Exists(aVaeDir) && Directory.Exists(vocDir))
                 realAudio = Ltx2RealAudioVaeVocoder.LoadFromDirectories(aVaeDir, vocDir, cfg.AudioVae, cfg.Vocoder);
         }
 
         return new Ltx2GenerationPipeline(
             cfg, dit, promptCacheSize: promptCacheSize, ownsDiT: true,
-            gemma3: gemma3, connectors: connectors, realVideoVae: realVae, realAudioVocoder: realAudio);
+            gemma3: gemma3, connectors: connectors, realVideoVae: realVae, realAudioVocoder: realAudio,
+            vaeDirForLazyEncoder: lazyVaeDir, encoderDevicePreference: devicePreference);
     }
 
     /// <summary>
@@ -320,12 +350,42 @@ public sealed class Ltx2GenerationPipeline : IDisposable
             LastEncodeMilliseconds = encSw.Elapsed.TotalMilliseconds;
         }
 
-        // 2. Initialize joint video + audio Gaussian latents
+        // 2. Initialize joint video + audio Gaussian latents (+ optional I2V / FLF2V keyframe encoding)
+        int frameLatFloats = checked(vH * vW * Config.Transformer.InChannels);
+        float condStrength = Math.Clamp(opts.ConditioningStrength, 0f, 1f);
+        float[]? firstCond = null;
+        float[]? lastCond = null;
+        LastImageEncodeMilliseconds = 0.0;
+
+        if ((opts.FirstFrameRgb != null || opts.LastFrameRgb != null) && condStrength > 0f)
+        {
+            var imgSw = Stopwatch.StartNew();
+            Ltx2RealVideoVaeEncoder? enc = EnsureImageEncoder();
+            if (opts.FirstFrameRgb != null)
+            {
+                byte[] rgb = ResizeRgb24Bilinear(opts.FirstFrameRgb, opts.FirstFrameWidth, opts.FirstFrameHeight, width, height);
+                firstCond = enc != null
+                    ? enc.EncodeImage(rgb, width, height).LatentTHWC
+                    : EncodeSyntheticKeyframe(rgb, width, height, vH, vW, Config.Transformer.InChannels);
+            }
+            if (opts.LastFrameRgb != null)
+            {
+                byte[] rgb = ResizeRgb24Bilinear(opts.LastFrameRgb, opts.LastFrameWidth, opts.LastFrameHeight, width, height);
+                lastCond = enc != null
+                    ? enc.EncodeImage(rgb, width, height).LatentTHWC
+                    : EncodeSyntheticKeyframe(rgb, width, height, vH, vW, Config.Transformer.InChannels);
+            }
+            LastImageEncodeMilliseconds = imgSw.Elapsed.TotalMilliseconds;
+        }
+
         var rng = new Random(opts.Seed);
-        var vLatents = SampleGaussian(rng, checked(vFrames * vH * vW * Config.Transformer.InChannels));
+        var vLatents = SampleGaussian(rng, checked(vFrames * frameLatFloats));
         var aLatents = SampleGaussian(rng, checked(aFrames * Config.Transformer.AudioInChannels));
         var vVel = new float[vLatents.Length];
         var aVel = new float[aLatents.Length];
+
+        if (firstCond != null) BlendFrame(vLatents, 0, firstCond, frameLatFloats, condStrength);
+        if (lastCond != null && vFrames > 1) BlendFrame(vLatents, vFrames - 1, lastCond, frameLatFloats, condStrength);
 
         // 3. Flow-matching Euler denoising loop
         var denoiseSw = Stopwatch.StartNew();
@@ -342,6 +402,9 @@ public sealed class Ltx2GenerationPipeline : IDisposable
 
             Ltx2Scheduler.EulerStep(vLatents, vVel, sigmas[s], sigmas[s + 1]);
             Ltx2Scheduler.EulerStep(aLatents, aVel, sigmas[s], sigmas[s + 1]);
+
+            if (firstCond != null) BlendFrame(vLatents, 0, firstCond, frameLatFloats, condStrength);
+            if (lastCond != null && vFrames > 1) BlendFrame(vLatents, vFrames - 1, lastCond, frameLatFloats, condStrength);
         }
         LastDenoiseMilliseconds = denoiseSw.Elapsed.TotalMilliseconds;
 
@@ -384,6 +447,80 @@ public sealed class Ltx2GenerationPipeline : IDisposable
             outChannels);
     }
 
+    private Ltx2RealVideoVaeEncoder? EnsureImageEncoder()
+    {
+        if (_realVideoVaeEncoder != null) return _realVideoVaeEncoder;
+        if (string.IsNullOrWhiteSpace(_vaeDirForLazyEncoder) || !Directory.Exists(_vaeDirForLazyEncoder)) return null;
+        _realVideoVaeEncoder = Ltx2RealVideoVaeEncoder.LoadFromDirectory(_vaeDirForLazyEncoder, Config.VideoVae, _encoderDevicePreference);
+        return _realVideoVaeEncoder;
+    }
+
+    private static void BlendFrame(float[] latents, int frameIndex, float[] condFrame, int frameFloats, float strength)
+    {
+        int off = frameIndex * frameFloats;
+        float inv = 1f - strength;
+        int len = Math.Min(frameFloats, condFrame.Length);
+        for (int i = 0; i < len; i++)
+            latents[off + i] = latents[off + i] * inv + condFrame[i] * strength;
+    }
+
+    private static byte[] ResizeRgb24Bilinear(byte[] src, int srcW, int srcH, int dstW, int dstH)
+    {
+        if (srcW == dstW && srcH == dstH && src.Length == dstW * dstH * 3)
+            return src;
+        if (srcW <= 0 || srcH <= 0)
+            throw new ArgumentException("Source frame dimensions must be positive.");
+
+        var dst = new byte[checked(dstW * dstH * 3)];
+        float sxScale = srcW / (float)dstW;
+        float syScale = srcH / (float)dstH;
+        for (int y = 0; y < dstH; y++)
+        {
+            float fy = (y + 0.5f) * syScale - 0.5f;
+            int y0 = Math.Clamp((int)MathF.Floor(fy), 0, srcH - 1);
+            int y1 = Math.Clamp(y0 + 1, 0, srcH - 1);
+            float wy = Math.Clamp(fy - y0, 0f, 1f);
+            for (int x = 0; x < dstW; x++)
+            {
+                float fx = (x + 0.5f) * sxScale - 0.5f;
+                int x0 = Math.Clamp((int)MathF.Floor(fx), 0, srcW - 1);
+                int x1 = Math.Clamp(x0 + 1, 0, srcW - 1);
+                float wx = Math.Clamp(fx - x0, 0f, 1f);
+                int o = (y * dstW + x) * 3;
+                int i00 = (y0 * srcW + x0) * 3, i01 = (y0 * srcW + x1) * 3;
+                int i10 = (y1 * srcW + x0) * 3, i11 = (y1 * srcW + x1) * 3;
+                for (int c = 0; c < 3; c++)
+                {
+                    float top = src[i00 + c] * (1f - wx) + src[i01 + c] * wx;
+                    float bot = src[i10 + c] * (1f - wx) + src[i11 + c] * wx;
+                    dst[o + c] = (byte)Math.Clamp((int)MathF.Round(top * (1f - wy) + bot * wy), 0, 255);
+                }
+            }
+        }
+        return dst;
+    }
+
+    private static float[] EncodeSyntheticKeyframe(byte[] rgb, int width, int height, int vH, int vW, int channels)
+    {
+        var outLat = new float[checked(vH * vW * channels)];
+        for (int yi = 0; yi < vH; yi++)
+        {
+            int sy = Math.Clamp((yi * height) / Math.Max(1, vH), 0, height - 1);
+            for (int xi = 0; xi < vW; xi++)
+            {
+                int sx = Math.Clamp((xi * width) / Math.Max(1, vW), 0, width - 1);
+                int p = (sy * width + sx) * 3;
+                float r = (rgb[p] / 255f) * 2f - 1f;
+                float g = (rgb[p + 1] / 255f) * 2f - 1f;
+                float b = (rgb[p + 2] / 255f) * 2f - 1f;
+                int o = (yi * vW + xi) * channels;
+                for (int c = 0; c < channels; c++)
+                    outLat[o + c] = (c % 3) switch { 0 => r, 1 => g, _ => b };
+            }
+        }
+        return outLat;
+    }
+
     private static float[] SampleGaussian(Random rng, int count)
     {
         var arr = new float[count];
@@ -424,6 +561,7 @@ public sealed class Ltx2GenerationPipeline : IDisposable
         _gemma3?.Dispose();
         _connectors?.Dispose();
         _realVideoVae?.Dispose();
+        _realVideoVaeEncoder?.Dispose();
         _realAudioVocoder?.Dispose();
         if (_ownsDiT)
             DiT.Dispose();

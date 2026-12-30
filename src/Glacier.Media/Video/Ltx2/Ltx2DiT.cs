@@ -358,12 +358,12 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
     private GpuWorkspace? _gpuWs;
     private bool _disposed;
 
-    public bool IsGpuAccelerated => _gpu != null && _streamer != null;
-    public bool IsInVramSplitRopeActive => IsGpuAccelerated && _fnRopeSplit != IntPtr.Zero;
+    public bool IsGpuAccelerated => (_gpu != null && _streamer != null) || IsMetalAccelerated;
+    public bool IsInVramSplitRopeActive => (_gpu != null && _streamer != null && _fnRopeSplit != IntPtr.Zero) || IsMetalAccelerated;
     public bool IsMmapBacked => _slabCache != null;
-    public string ActiveBackend => IsGpuAccelerated ? _gpu!.ActiveBackend : "Cpu";
-    public string? GpuDeviceName => _gpu?.DeviceName;
-    public ulong PeakStreamVramBytes => _streamer?.PeakResidentVramBytes ?? 0UL;
+    public string ActiveBackend => _gpu != null && _streamer != null ? _gpu.ActiveBackend : (IsMetalAccelerated ? "Metal" : "Cpu");
+    public string? GpuDeviceName => _gpu?.DeviceName ?? _metalCtx?.DeviceName;
+    public ulong PeakStreamVramBytes => _streamer?.PeakResidentVramBytes ?? (IsMetalAccelerated ? (ulong)BlockLayout.TotalBytes : 0UL);
 
     private Ltx2DiT(
         Ltx2TransformerConfig config,
@@ -869,7 +869,11 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
             for (int i = 0; i < aDim; i++) { aTemb[aDim + i] = fallbackBias; aTemb[4 * aDim + i] = fallbackBias; }
         }
 
-        if (IsGpuAccelerated)
+        if (IsMetalAccelerated)
+        {
+            ExecuteBlocksMetal(vX, vTokens, aX, aFrames, vTxt, numVideoTxtTokens, aTxt, numAudioTxtTokens, vTemb, aTemb, vCaSs, vCaGate, aCaSs, aCaGate);
+        }
+        else if (IsGpuAccelerated)
         {
             ExecuteBlocksGpu(vX, vTokens, aX, aFrames, vTxt, numVideoTxtTokens, aTxt, numAudioTxtTokens, vTemb, aTemb, vCaSs, vCaGate, aCaSs, aCaGate);
         }
@@ -1205,6 +1209,7 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
         if (_disposed) return;
         _disposed = true;
         DisposeGpu();
+        DisposeMetal();
         if (_ownsSlabCache)
         {
             _slabCache?.Dispose();

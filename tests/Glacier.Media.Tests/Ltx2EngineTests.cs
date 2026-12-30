@@ -636,9 +636,212 @@ public sealed class Ltx2EngineTests
             aSumSq += a * a;
         }
         double aRms = pcm.Length > 0 ? Math.Sqrt(aSumSq / pcm.Length) : 0.0;
-        _output.WriteLine($"[E2E LTX-2] LoadMs={loadMs} | EncodeMs={pipe.LastEncodeMilliseconds:F1} | DenoiseMs={pipe.LastDenoiseMilliseconds:F1} | DecodeMs={pipe.LastDecodeMilliseconds:F1} | TotalGenMs={genMs} | PeakVRAM={pipe.PeakStreamVramBytes / 1048576.0:F1} MB");
+        _output.WriteLine($"[E2E LTX-2] VaeGpuIm2Col={pipe.IsVideoVaeGpuIm2ColActive} | LoadMs={loadMs} | EncodeMs={pipe.LastEncodeMilliseconds:F1} | DenoiseMs={pipe.LastDenoiseMilliseconds:F1} | DecodeMs={pipe.LastDecodeMilliseconds:F1} | TotalGenMs={genMs} | PeakVRAM={pipe.PeakStreamVramBytes / 1048576.0:F1} MB");
         _output.WriteLine($"[E2E LTX-2] Audio: samples={pcm.Length} sr={res.AudioSampleRate} ch={res.AudioChannels} rms={aRms:F4} peak={aPeak:F4} | mp4={new FileInfo(mp4Path).Length} B | wav={new FileInfo(wavPath).Length} B");
         Assert.True(res.HasAudio && pcm.Length > 0 && aPeak > 1e-4);
+    }
+
+    [Fact]
+    public void TinyLtx2DiTCpuVsHipParity()
+    {
+        if (!MediaGpuRuntime.IsHipAvailable)
+        {
+            _output.WriteLine("AMD HIP runtime not detected; skipping HIP DiT parity test.");
+            return;
+        }
+
+        var cfg = Ltx2ModelConfig.CreateTinyForTest(
+            numLayers: 2, videoHeads: 8, videoHeadDim: 32, audioHeads: 4, audioHeadDim: 64, captionDim: 256, latentChannels: 16).Transformer;
+        var vLat = MakeRamp(2 * 2 * 4 * cfg.InChannels, 0.1f);
+        var aLat = MakeRamp(16 * cfg.AudioInChannels, -0.15f);
+        var vCtx = MakeRamp(4 * cfg.CaptionChannels, 0.05f);
+        var aCtx = MakeRamp(4 * cfg.CaptionChannels, 0.08f);
+
+        foreach (var precision in new[] { Ltx2WeightPrecision.Bf16, Ltx2WeightPrecision.Q8_0, Ltx2WeightPrecision.Q4_K })
+        {
+            using var cpuDit = Ltx2DiT.CreateSyntheticForTest(cfg, seed: 41, precision, MediaDevicePreference.Cpu);
+            using var hipDit = Ltx2DiT.CreateSyntheticForTest(cfg, seed: 41, precision, MediaDevicePreference.Hip);
+
+            Assert.Equal("Hip", hipDit.ActiveBackend);
+            Assert.True(hipDit.IsGpuAccelerated, $"Expected HIP acceleration for {precision}");
+            Assert.True(hipDit.IsInVramSplitRopeActive, $"Expected HIP in-VRAM split RoPE for {precision}");
+            Assert.True(hipDit.IsFlashAttentionActive, $"Expected HIP FlashAttention for {precision}");
+
+            var cpuV = new float[vLat.Length]; var cpuA = new float[aLat.Length];
+            var hipV = new float[vLat.Length]; var hipA = new float[aLat.Length];
+            cpuDit.PredictVelocity(vLat, 2, 2, 4, aLat, 16, 0.725f, vCtx, 4, aCtx, 4, cpuV, cpuA);
+            hipDit.PredictVelocity(vLat, 2, 2, 4, aLat, 16, 0.725f, vCtx, 4, aCtx, 4, hipV, hipA);
+
+            double cosV = Cosine(cpuV, hipV);
+            double cosA = Cosine(cpuA, hipA);
+            _output.WriteLine($"[HIP] {precision}: dev={hipDit.GpuDeviceName}, flash={hipDit.IsFlashAttentionActive}, cosV={cosV:F6}, cosA={cosA:F6}");
+            double minCos = precision == Ltx2WeightPrecision.Q4_K ? 0.995 : (precision == Ltx2WeightPrecision.Q8_0 ? 0.9995 : 0.9999);
+            Assert.True(cosV > minCos, $"HIP Video cosine parity failed for {precision}: {cosV}");
+            Assert.True(cosA > minCos, $"HIP Audio cosine parity failed for {precision}: {cosA}");
+        }
+    }
+
+    [Fact]
+    public void TinyLtx2DiTCpuVsMetalParity()
+    {
+        if (!OperatingSystem.IsMacOS())
+        {
+            _output.WriteLine("Not macOS; skipping Apple Metal DiT parity test.");
+            return;
+        }
+
+        var cfg = Ltx2ModelConfig.CreateTinyForTest(
+            numLayers: 2, videoHeads: 8, videoHeadDim: 32, audioHeads: 4, audioHeadDim: 64, captionDim: 256, latentChannels: 16).Transformer;
+        var vLat = MakeRamp(2 * 2 * 4 * cfg.InChannels, 0.1f);
+        var aLat = MakeRamp(16 * cfg.AudioInChannels, -0.15f);
+        var vCtx = MakeRamp(4 * cfg.CaptionChannels, 0.05f);
+        var aCtx = MakeRamp(4 * cfg.CaptionChannels, 0.08f);
+
+        foreach (var precision in new[] { Ltx2WeightPrecision.Bf16, Ltx2WeightPrecision.Q8_0, Ltx2WeightPrecision.Q4_K })
+        {
+            using var cpuDit = Ltx2DiT.CreateSyntheticForTest(cfg, seed: 53, precision, MediaDevicePreference.Cpu);
+            using var metalDit = Ltx2DiT.CreateSyntheticForTest(cfg, seed: 53, precision, MediaDevicePreference.Metal);
+
+            Assert.Equal("Metal", metalDit.ActiveBackend);
+            Assert.True(metalDit.IsGpuAccelerated, $"Expected Metal acceleration for {precision}");
+            Assert.True(metalDit.IsInVramSplitRopeActive, $"Expected Metal split RoPE for {precision}");
+            Assert.True(metalDit.IsFlashAttentionActive, $"Expected Metal FlashAttention for {precision}");
+
+            var cpuV = new float[vLat.Length]; var cpuA = new float[aLat.Length];
+            var mtlV = new float[vLat.Length]; var mtlA = new float[aLat.Length];
+            cpuDit.PredictVelocity(vLat, 2, 2, 4, aLat, 16, 0.725f, vCtx, 4, aCtx, 4, cpuV, cpuA);
+            metalDit.PredictVelocity(vLat, 2, 2, 4, aLat, 16, 0.725f, vCtx, 4, aCtx, 4, mtlV, mtlA);
+
+            double cosV = Cosine(cpuV, mtlV);
+            double cosA = Cosine(cpuA, mtlA);
+            _output.WriteLine($"[METAL] {precision}: dev={metalDit.GpuDeviceName}, flash={metalDit.IsFlashAttentionActive}, cosV={cosV:F6}, cosA={cosA:F6}");
+            Assert.True(cosV > 0.995, $"Metal Video cosine parity failed for {precision}: {cosV}");
+            Assert.True(cosA > 0.995, $"Metal Audio cosine parity failed for {precision}: {cosA}");
+        }
+    }
+
+    [Fact]
+    public void Ltx2VideoVaeEncoderDecoder_RoundTripAndI2VConditioningTest()
+    {
+        const int w = 64, h = 64;
+        var img = new byte[w * h * 3];
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++)
+            {
+                int o = (y * w + x) * 3;
+                img[o] = (byte)(x * 4);
+                img[o + 1] = (byte)(y * 4);
+                img[o + 2] = (byte)((x + y) * 2);
+            }
+
+        using var cpuEnc = Ltx2RealVideoVaeEncoder.CreateSyntheticForTest(latentChannels: 16, devicePreference: MediaDevicePreference.Cpu, seed: 101);
+        var (cpuLat, latT, latH, latW) = cpuEnc.EncodeImage(img, w, h);
+        Assert.Equal(1, latT);
+        Assert.Equal(2, latH);
+        Assert.Equal(2, latW);
+        Assert.All(cpuLat, f => Assert.True(float.IsFinite(f)));
+
+        if (MediaGpuRuntime.IsCudaAvailable)
+        {
+            using var cudaEnc = Ltx2RealVideoVaeEncoder.CreateSyntheticForTest(latentChannels: 16, devicePreference: MediaDevicePreference.Cuda, seed: 101);
+            Assert.True(cudaEnc.IsGpuIm2ColActive);
+            var (gpuLat, _, _, _) = cudaEnc.EncodeImage(img, w, h);
+            double cos = Cosine(cpuLat, gpuLat);
+            _output.WriteLine($"[VAE Enc] CUDA vs CPU cos={cos:F6}");
+            Assert.True(cos > 0.999, $"Expected CUDA VAE encoder cosine > 0.999, got {cos}");
+        }
+
+        // Verify I2V + FLF2V conditioning alters output cleanly vs unconditioned T2V
+        var tinyCfg = Ltx2ModelConfig.CreateTinyForTest(numLayers: 1);
+        using var pipe = Ltx2GenerationPipeline.CreateSyntheticForTest(tinyCfg, Ltx2WeightPrecision.Q8_0, MediaDevicePreference.Cpu);
+        var baseOpts = new Ltx2GenerationOptions
+        {
+            Width = 64,
+            Height = 64,
+            DurationSec = 0.5f,
+            Fps = 24,
+            NumSteps = 2,
+            Seed = 99,
+            Upscale2x = false,
+            UseDistilledSchedule = false,
+            PromptTokenCount = 4
+        };
+        var t2v = pipe.Generate("glowing server rack", baseOpts);
+        var flf = pipe.Generate("glowing server rack", baseOpts with
+        {
+            FirstFrameRgb = img,
+            FirstFrameWidth = w,
+            FirstFrameHeight = h,
+            LastFrameRgb = img,
+            LastFrameWidth = w,
+            LastFrameHeight = h,
+            ConditioningStrength = 1.0f
+        });
+        Assert.True(flf.HasAudio && flf.Frames.Count == t2v.Frames.Count);
+        int diffBytes = 0;
+        for (int i = 0; i < t2v.Frames[0].Length; i++)
+            if (t2v.Frames[0][i] != flf.Frames[0][i]) diffBytes++;
+        Assert.True(diffBytes > 100, "Expected I2V/FLF2V conditioning to change generated frame 0.");
+    }
+
+    [Fact]
+    public void RealLtx2ImageToVideoEndToEnd()
+    {
+        string? ltx2Dir = Environment.GetEnvironmentVariable("GLACIER_LTX2_DIR");
+        string? inputPng = Environment.GetEnvironmentVariable("GLACIER_LTX2_I2V_INPUT_PNG");
+        string? outDir = Environment.GetEnvironmentVariable("GLACIER_LTX2_I2V_OUT_DIR");
+        if (string.IsNullOrWhiteSpace(ltx2Dir) || string.IsNullOrWhiteSpace(inputPng) || string.IsNullOrWhiteSpace(outDir) || !File.Exists(inputPng))
+            return;
+
+        Directory.CreateDirectory(outDir);
+        string cachePath = Environment.GetEnvironmentVariable("GLACIER_LTX2_CACHE_PATH")
+            ?? Path.Combine(ltx2Dir, "ltx2_19b_distilled.ltx2q4k");
+
+        var (rgb, inW, inH) = ImageDecoder.Load(inputPng);
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        using var pipe = Ltx2GenerationPipeline.LoadFromDirectory(
+            ltx2Dir,
+            Ltx2WeightPrecision.Q4_K,
+            devicePreference: MediaDevicePreference.Cuda,
+            slabCachePath: cachePath,
+            loadRealTextAndDecoders: true);
+        long loadMs = sw.ElapsedMilliseconds;
+
+        const string prompt = "Slow cinematic camera zoom into the glowing cyan server rack as LEDs pulse subtly and soft rain streaks down the dark glass window, crisp fan hum and gentle rain audio";
+        var opts = new Ltx2GenerationOptions
+        {
+            Width = 512,
+            Height = 320,
+            DurationSec = 2.0f,
+            Fps = 24,
+            NumSteps = 8,
+            Seed = 77,
+            Upscale2x = false,
+            UseDistilledSchedule = true,
+            PromptTokenCount = 128,
+            WeightPrecision = Ltx2WeightPrecision.Q4_K,
+            DevicePreference = MediaDevicePreference.Cuda,
+            FirstFrameRgb = rgb,
+            FirstFrameWidth = inW,
+            FirstFrameHeight = inH,
+            ConditioningStrength = 1.0f
+        };
+
+        sw.Restart();
+        VideoGenerationResult res = pipe.Generate(prompt, opts);
+        long genMs = sw.ElapsedMilliseconds;
+
+        string mp4Path = Path.Combine(outDir, "i2v_native.mp4");
+        string wavPath = Path.Combine(outDir, "i2v_native.wav");
+        res.SaveMp4(mp4Path);
+        res.SaveWav(wavPath);
+
+        int[] keyIdx = [0, res.Frames.Count / 2, res.Frames.Count - 1];
+        foreach (int fi in keyIdx)
+            PngWriter.SavePng24(Path.Combine(outDir, $"i2v_frame_{fi:D2}.png"), res.Frames[fi], res.Width, res.Height);
+
+        _output.WriteLine($"[I2V LTX-2] VaeGpuIm2Col={pipe.IsVideoVaeGpuIm2ColActive} | LoadMs={loadMs} | ImgEncMs={pipe.LastImageEncodeMilliseconds:F1} | TxtEncMs={pipe.LastEncodeMilliseconds:F1} | DenoiseMs={pipe.LastDenoiseMilliseconds:F1} | DecodeMs={pipe.LastDecodeMilliseconds:F1} | TotalGenMs={genMs} | mp4={new FileInfo(mp4Path).Length} B | wav={new FileInfo(wavPath).Length} B");
+        Assert.True(res.HasAudio && res.Frames.Count > 10 && new FileInfo(mp4Path).Length > 50_000);
     }
 
     private static void WriteMinimalSafetensors(string path, string tensorName, float[] values)

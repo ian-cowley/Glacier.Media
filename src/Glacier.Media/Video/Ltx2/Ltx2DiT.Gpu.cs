@@ -112,16 +112,26 @@ public sealed unsafe partial class Ltx2DiT
     private IntPtr _fnAttnBiFlash;
     private IntPtr _fnAttnCrossFlash;
 
-    public bool IsFlashAttentionActive => IsGpuAccelerated && _fnAttnBiFlash != IntPtr.Zero && _fnAttnCrossFlash != IntPtr.Zero;
+    public bool IsFlashAttentionActive => (_gpu != null && _streamer != null && _fnAttnBiFlash != IntPtr.Zero && _fnAttnCrossFlash != IntPtr.Zero) || IsMetalAccelerated;
 
     private void TryInitGpu(MediaDevicePreference preference)
     {
         if (preference == MediaDevicePreference.Cpu) return;
+        if (preference == MediaDevicePreference.Metal)
+        {
+            TryInitMetal(preference);
+            return;
+        }
         MediaGpuRuntime? gpu = null; AsyncBlockStreamer? streamer = null;
         try
         {
             gpu = MediaGpuRuntime.TryAcquire(preference);
-            if (gpu == null) return;
+            if (gpu == null)
+            {
+                if (preference == MediaDevicePreference.Auto && OperatingSystem.IsMacOS())
+                    TryInitMetal(preference);
+                return;
+            }
             if (!gpu.SupportsGpuMatMul(Ltx2WeightQuantizer.ToGgufType(WeightPrecision))) { gpu.Dispose(); return; }
 
             _fnAttnBidirectional = gpu.GetFunction("attention_bidirectional_batch");
@@ -135,7 +145,7 @@ public sealed unsafe partial class Ltx2DiT
             _fnVecAdd = gpu.GetFunction("vec_add_kernel");
             _fnRopeSplit = gpu.TryGetFunction("rope_split_headband_in_vram");
 
-            streamer = new AsyncBlockStreamer(gpu, (nuint)BlockLayout.TotalBytes, usePinnedStaging: false);
+            streamer = new AsyncBlockStreamer(gpu, (nuint)BlockLayout.TotalBytes, usePinnedStaging: true);
             _gpu = gpu; _streamer = streamer; _gpuWs = new GpuWorkspace(gpu);
         }
         catch (Exception ex)

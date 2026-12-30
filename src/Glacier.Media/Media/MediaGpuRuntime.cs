@@ -21,7 +21,9 @@ public enum MediaDevicePreference
     /// <summary>Force AMD ROCm/HIP (<c>amdhip64*.dll</c> / <c>libamdhip64.so</c>).</summary>
     Hip = 2,
     /// <summary>Disable GPU acceleration and execute on CPU SIMD.</summary>
-    Cpu = 3
+    Cpu = 3,
+    /// <summary>Force Apple Silicon Metal 3/4 zero-copy UMA (macOS <c>osx-arm64</c>).</summary>
+    Metal = 4
 }
 
 /// <summary>
