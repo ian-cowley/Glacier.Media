@@ -2,6 +2,7 @@ namespace Glacier.Media.Video.Ltx2;
 
 using System;
 using System.Buffers.Binary;
+using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
 using System.Threading.Tasks;
@@ -428,24 +429,56 @@ public static unsafe class Ltx2WeightQuantizer
             throw new ArgumentException($"loraB length {loraB.Length} != rows*rank ({rows * rank}).", nameof(loraB));
 
         float scale = alpha / rank;
-        for (int r = 0; r < rows; r++)
+        fixed (float* pW = baseWeight)
+        fixed (float* pA = loraA)
+        fixed (float* pB = loraB)
         {
-            int wRow = r * cols;
-            int bRow = r * rank;
-            for (int k = 0; k < rank; k++)
+            float* wPtr = pW;
+            float* aPtr = pA;
+            float* bPtr = pB;
+            int localRows = rows;
+            int localCols = cols;
+            int localRank = rank;
+            float localScale = scale;
+
+            Action<int> computeRow = r =>
             {
-                float bVal = loraB[bRow + k] * scale;
-                if (bVal == 0f) continue;
-                int aRow = k * cols;
-                for (int c = 0; c < cols; c++)
-                    baseWeight[wRow + c] += bVal * loraA[aRow + c];
-            }
+                float* wRow = wPtr + (long)r * localCols;
+                float* bRow = bPtr + (long)r * localRank;
+                int vecWidth = Vector<float>.Count;
+                for (int k = 0; k < localRank; k++)
+                {
+                    float bVal = bRow[k] * localScale;
+                    if (bVal == 0f) continue;
+                    float* aRow = aPtr + (long)k * localCols;
+                    int c = 0;
+                    if (Vector.IsHardwareAccelerated && localCols >= vecWidth)
+                    {
+                        var vB = new Vector<float>(bVal);
+                        int limit = localCols - vecWidth;
+                        for (; c <= limit; c += vecWidth)
+                        {
+                            var vW = Vector.Load(wRow + c);
+                            var vA = Vector.Load(aRow + c);
+                            Vector.Store(vW + vA * vB, wRow + c);
+                        }
+                    }
+                    for (; c < localCols; c++)
+                        wRow[c] += bVal * aRow[c];
+                }
+            };
+
+            if (localRows * (long)localRank * localCols >= 1_000_000)
+                Parallel.For(0, localRows, computeRow);
+            else
+                for (int r = 0; r < localRows; r++) computeRow(r);
         }
     }
 
     /// <summary>
     /// Attempts to locate and fuse matching distilled LoRA tensors from <paramref name="loraStore"/>
     /// into <paramref name="baseWeight"/> for a diffusers weight tensor key (e.g. <c>transformer_blocks.0.attn1.to_q.weight</c>).
+    /// Maps Lightricks <c>diffusion_model.adaln_single.*</c> / <c>diffusion_model.audio_adaln_single.*</c> aliases cleanly.
     /// Returns <see langword="true"/> if a LoRA pair was found and fused.
     /// </summary>
     public static bool TryFuseFromStore(
@@ -462,8 +495,29 @@ public static unsafe class Ltx2WeightQuantizer
             ? baseWeightKey[..^".weight".Length]
             : baseWeightKey;
 
-        string? aKey = FindKey(loraStore, $"{stem}.lora_A.weight", $"{stem}.lora_A.default.weight", $"transformer.{stem}.lora_A.weight", $"diffusion_model.{stem}.lora_A.weight");
-        string? bKey = FindKey(loraStore, $"{stem}.lora_B.weight", $"{stem}.lora_B.default.weight", $"transformer.{stem}.lora_B.weight", $"diffusion_model.{stem}.lora_B.weight");
+        // Map diffusers key aliases to Lightricks distilled LoRA checkpoint keys
+        string altStem = stem;
+        if (stem.StartsWith("time_embed.", StringComparison.Ordinal))
+            altStem = "adaln_single." + stem["time_embed.".Length..];
+        else if (stem.StartsWith("audio_time_embed.", StringComparison.Ordinal))
+            altStem = "audio_adaln_single." + stem["audio_time_embed.".Length..];
+
+        string? aKey = FindKey(
+            loraStore,
+            $"{stem}.lora_A.weight",
+            $"{stem}.lora_A.default.weight",
+            $"transformer.{stem}.lora_A.weight",
+            $"diffusion_model.{stem}.lora_A.weight",
+            $"diffusion_model.{altStem}.lora_A.weight",
+            $"{altStem}.lora_A.weight");
+        string? bKey = FindKey(
+            loraStore,
+            $"{stem}.lora_B.weight",
+            $"{stem}.lora_B.default.weight",
+            $"transformer.{stem}.lora_B.weight",
+            $"diffusion_model.{stem}.lora_B.weight",
+            $"diffusion_model.{altStem}.lora_B.weight",
+            $"{altStem}.lora_B.weight");
         if (aKey == null || bKey == null)
             return false;
 
@@ -477,7 +531,13 @@ public static unsafe class Ltx2WeightQuantizer
             return false;
 
         float alpha = rank;
-        string? alphaKey = FindKey(loraStore, $"{stem}.alpha", $"transformer.{stem}.alpha", $"diffusion_model.{stem}.alpha");
+        string? alphaKey = FindKey(
+            loraStore,
+            $"{stem}.alpha",
+            $"transformer.{stem}.alpha",
+            $"diffusion_model.{stem}.alpha",
+            $"diffusion_model.{altStem}.alpha",
+            $"{altStem}.alpha");
         if (alphaKey != null && loraStore.GetTensorInfo(alphaKey).ElementCount == 1)
         {
             Span<float> aBuf = stackalloc float[1];
