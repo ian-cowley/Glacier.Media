@@ -4,15 +4,25 @@ using System;
 using System.Runtime.InteropServices;
 using Glacier.Inference.Diagnostics;
 using Glacier.Inference.Gguf;
+using Glacier.Inference.Memory;
 
 public sealed unsafe partial class Ltx2DiT
 {
+    private const ulong MiB = 1024UL * 1024UL;
+    private const ulong DefaultDiscreteWindowsVramReserveBytes = 2816UL * MiB; // 2.75 GiB for WDDM + lazy FP16 Video VAE weights (~1.06 GB) + decode activations (~0.7 GB)
+    private const ulong DefaultDiscreteLinuxVramReserveBytes = 2048UL * MiB;   // 2.0 GiB for Video VAE decode + transient scratch
+    private const ulong MaxAutoHostRegisterTailBytes = 4096UL * MiB;             // 4.0 GiB cap to avoid locking entire 12 GB file on constrained RAM
+
     private sealed class GpuWorkspace : IDisposable
     {
         private readonly MediaGpuRuntime _gpu;
         public int VideoCap, AudioCap, VTxtCap, ATxtCap;
         public int ModTotalBytes;
         public int NumLayers;
+
+        public float[]? UploadedVTxtRef, UploadedATxtRef;
+        public int UploadedVTxtTok, UploadedATxtTok;
+        public bool VTxtPreQuantized, ATxtPreQuantized;
 
         public IntPtr DVX, DVY, DVQ, DVK, DVV, DVAttn, DVFfn, DVTxt;
         public IntPtr DAX, DAY, DAQ, DAK, DAV, DAAttn, DAFfn, DATxt;
@@ -22,9 +32,14 @@ public sealed unsafe partial class Ltx2DiT
         public IntPtr PinnedMods;
         public IntPtr DVRopeCos, DVRopeSin, DVCaRopeCos, DVCaRopeSin, DARopeCos, DARopeSin;
 
-        // Per-slot CUDA Graphs (slot 0 and slot 1 ping-pong addresses)
-        public readonly IntPtr[] BlockGraphs = new IntPtr[2];
-        public int GraphVTokens, GraphAFrames, GraphVTxt, GraphATxt;
+        // Cached CPU copies of base AdaLN modulation tables for resident blocks (avoids cold mmap reads)
+        public float[]?[]? ResidentModTables;
+
+        // Captured CUDA/HIP Graphs for both permanently resident blocks (unique dSlab per block)
+        // and the 2 ping-pong streamed ring slots.
+        public IntPtr[] ResidentBlockGraphs = [];
+        public readonly IntPtr[] StreamSlotGraphs = new IntPtr[2];
+        public int GraphVTokens, GraphAFrames, GraphVTxt, GraphATxt, GraphResidentCount;
         public IntPtr GraphSlot0, GraphSlot1;
         public bool GraphsDisabled;
 
@@ -34,6 +49,11 @@ public sealed unsafe partial class Ltx2DiT
         {
             int vDim = cfg.VideoDim, aDim = cfg.AudioDim;
             NumLayers = cfg.NumLayers;
+            if (ResidentBlockGraphs.Length != NumLayers)
+            {
+                DestroyGraphs();
+                ResidentBlockGraphs = new IntPtr[NumLayers];
+            }
 
             if (DOnesV == IntPtr.Zero)
             {
@@ -87,6 +107,7 @@ public sealed unsafe partial class Ltx2DiT
             {
                 FreePtr(ref DVTxt); FreePtr(ref DVTxtQ); FreePtr(ref DVTxtDS);
                 VTxtCap = vTxtTokens;
+                UploadedVTxtRef = null; UploadedVTxtTok = 0; VTxtPreQuantized = false;
                 int nTok = Math.Max(1, vTxtTokens);
                 DVTxt = AllocF32(nTok * cfg.CrossAttentionDim);
                 DVTxtQ = _gpu.AllocateDevice((nuint)((long)nTok * cfg.CrossAttentionDim));
@@ -97,6 +118,7 @@ public sealed unsafe partial class Ltx2DiT
             {
                 FreePtr(ref DATxt); FreePtr(ref DATxtQ); FreePtr(ref DATxtDS);
                 ATxtCap = aTxtTokens;
+                UploadedATxtRef = null; UploadedATxtTok = 0; ATxtPreQuantized = false;
                 int nTok = Math.Max(1, aTxtTokens);
                 DATxt = AllocF32(nTok * cfg.AudioCrossAttentionDim);
                 DATxtQ = _gpu.AllocateDevice((nuint)((long)nTok * cfg.AudioCrossAttentionDim));
@@ -104,27 +126,39 @@ public sealed unsafe partial class Ltx2DiT
             }
         }
 
-        public void EnsureGraphsFor(int vTokens, int aFrames, int vTxtTokens, int aTxtTokens, IntPtr slot0, IntPtr slot1)
+        public void EnsureGraphsFor(
+            int vTokens, int aFrames, int vTxtTokens, int aTxtTokens,
+            int residentCount, IntPtr slot0, IntPtr slot1)
         {
             if (GraphVTokens != vTokens || GraphAFrames != aFrames ||
                 GraphVTxt != vTxtTokens || GraphATxt != aTxtTokens ||
+                GraphResidentCount != residentCount ||
                 GraphSlot0 != slot0 || GraphSlot1 != slot1)
             {
                 DestroyGraphs();
                 GraphVTokens = vTokens; GraphAFrames = aFrames;
                 GraphVTxt = vTxtTokens; GraphATxt = aTxtTokens;
+                GraphResidentCount = residentCount;
                 GraphSlot0 = slot0; GraphSlot1 = slot1;
             }
         }
 
         public void DestroyGraphs()
         {
-            for (int i = 0; i < BlockGraphs.Length; i++)
+            for (int i = 0; i < StreamSlotGraphs.Length; i++)
             {
-                if (BlockGraphs[i] != IntPtr.Zero)
+                if (StreamSlotGraphs[i] != IntPtr.Zero)
                 {
-                    _gpu.Driver.GraphExecDestroy(BlockGraphs[i]);
-                    BlockGraphs[i] = IntPtr.Zero;
+                    _gpu.Driver.GraphExecDestroy(StreamSlotGraphs[i]);
+                    StreamSlotGraphs[i] = IntPtr.Zero;
+                }
+            }
+            for (int i = 0; i < ResidentBlockGraphs.Length; i++)
+            {
+                if (ResidentBlockGraphs[i] != IntPtr.Zero)
+                {
+                    _gpu.Driver.GraphExecDestroy(ResidentBlockGraphs[i]);
+                    ResidentBlockGraphs[i] = IntPtr.Zero;
                 }
             }
         }
@@ -166,6 +200,7 @@ public sealed unsafe partial class Ltx2DiT
             FreePtr(ref DOnesV); FreePtr(ref DOnesA);
             FreePtr(ref DModPacked);
             DVModShifted = DAModShifted = DVCaMod = DACaMod = IntPtr.Zero;
+            ResidentModTables = null;
             if (PinnedMods != IntPtr.Zero) { _gpu.Driver.MemFreeHost(PinnedMods); PinnedMods = IntPtr.Zero; }
         }
     }
@@ -173,10 +208,14 @@ public sealed unsafe partial class Ltx2DiT
     private IntPtr _fnAttnBiFlash;
     private IntPtr _fnAttnCrossFlash;
     private IntPtr _fnRmsNormRopeSplit;
+    private bool _residencyAttempted;
+    private long _lastResidencyPinMs;
 
     public bool IsFlashAttentionActive => (_gpu != null && _streamer != null && _fnAttnBiFlash != IntPtr.Zero && _fnAttnCrossFlash != IntPtr.Zero) || IsMetalAccelerated;
     public bool IsFusedRmsNormRopeActive => (_gpu != null && _fnRmsNormRopeSplit != IntPtr.Zero) || IsMetalAccelerated;
     public bool IsCudaGraphEnabled => _gpu != null && !_gpu.IsHip && !string.Equals(Environment.GetEnvironmentVariable("GLACIER_LTX2_NO_CUDA_GRAPH"), "1", StringComparison.Ordinal) && !(_gpuWs?.GraphsDisabled ?? false);
+    public bool IsHipGraphEnabled => _gpu != null && _gpu.IsHip && string.Equals(Environment.GetEnvironmentVariable("GLACIER_LTX2_HIP_GRAPH"), "1", StringComparison.Ordinal) && !(_gpuWs?.GraphsDisabled ?? false);
+    public long LastResidencyPinMilliseconds => _lastResidencyPinMs;
 
     private void TryInitGpu(MediaDevicePreference preference)
     {
@@ -210,14 +249,143 @@ public sealed unsafe partial class Ltx2DiT
             _fnRopeSplit = gpu.TryGetFunction("rope_split_headband_in_vram");
             _fnRmsNormRopeSplit = gpu.TryGetFunction("rmsnorm_rope_split_headband_f32");
 
-            streamer = new AsyncBlockStreamer(gpu, (nuint)BlockLayout.TotalBytes, usePinnedStaging: true);
+            // Defer ping-pong ring allocation until first ExecuteBlocksGpu so VRAM residency budgeting
+            // sees live free VRAM after Gemma3/VAE load and can skip ring allocation if all blocks fit!
+            streamer = new AsyncBlockStreamer(gpu, (nuint)BlockLayout.TotalBytes, usePinnedStaging: true, allocateStreamSlots: false);
             _gpu = gpu; _streamer = streamer; _gpuWs = new GpuWorkspace(gpu);
+            _residencyAttempted = false;
         }
         catch (Exception ex)
         {
             GlacierDiagnostics.LogWarning($"[Ltx2DiT] GPU init skipped ({ex.Message}); running on CPU SIMD.", ex);
             streamer?.Dispose(); gpu?.Dispose();
         }
+    }
+
+    private void EnsureResidentBlocksPinned()
+    {
+        if (_residencyAttempted || _gpu == null || _streamer == null || _gpuWs == null)
+            return;
+        _residencyAttempted = true;
+
+        MediaGpuRuntime gpu = _gpu;
+        AsyncBlockStreamer streamer = _streamer;
+        GpuWorkspace ws = _gpuWs;
+
+        bool noResidency = string.Equals(Environment.GetEnvironmentVariable("GLACIER_LTX2_NO_VRAM_RESIDENCY"), "1", StringComparison.Ordinal);
+        bool forceApuResidency = string.Equals(Environment.GetEnvironmentVariable("GLACIER_LTX2_FORCE_APU_RESIDENCY"), "1", StringComparison.Ordinal);
+
+        int maxToPin = 0;
+        if (!noResidency && (!gpu.IsIntegratedApu || forceApuResidency))
+        {
+            ulong? reserveOverride = null;
+            string? reserveEnv = Environment.GetEnvironmentVariable("GLACIER_LTX2_VRAM_RESERVE_MB");
+            if (int.TryParse(reserveEnv, out int reserveMb) && reserveMb >= 0)
+                reserveOverride = WddmVramGuard.ResolveExplicitReserveBytes(reserveMb);
+
+            ulong defaultReserve = gpu.IsIntegratedApu
+                ? WddmVramGuard.CalculateSafetyReserveBytes(gpu.TotalVramBytes, OperatingSystem.IsWindows(), isUnifiedMemory: true)
+                : Math.Max(
+                    WddmVramGuard.CalculateSafetyReserveBytes(gpu.TotalVramBytes, OperatingSystem.IsWindows(), isUnifiedMemory: false),
+                    OperatingSystem.IsWindows() ? DefaultDiscreteWindowsVramReserveBytes : DefaultDiscreteLinuxVramReserveBytes);
+
+            VramHeadroomSnapshot headroom = gpu.QueryVramHeadroom(reserveOverride ?? defaultReserve);
+            maxToPin = AsyncBlockStreamer.ComputeMaxResidentBlockCount(
+                Config.NumLayers,
+                (nuint)BlockLayout.TotalBytes,
+                headroom.SafeAvailableBytes,
+                allowZeroRingWhenFull: true);
+
+            string? maxBlocksEnv = Environment.GetEnvironmentVariable("GLACIER_LTX2_MAX_RESIDENT_BLOCKS");
+            if (int.TryParse(maxBlocksEnv, out int cap) && cap >= 0)
+                maxToPin = Math.Min(maxToPin, cap);
+
+            GlacierDiagnostics.LogInformation(
+                $"[Ltx2DiT] VRAM residency budget on {gpu.DeviceName}: safeAvail={headroom.SafeAvailableBytes / (double)MiB:F0} MiB (reserve={headroom.SafetyReserveBytes / (double)MiB:F0} MiB) -> pinning up to {maxToPin}/{Config.NumLayers} blocks ({BlockLayout.TotalBytes / (double)MiB:F1} MiB/block).");
+        }
+
+        var pinSw = System.Diagnostics.Stopwatch.StartNew();
+        int pinned;
+        if (_slabCache != null)
+        {
+            pinned = streamer.PinResidentBlocks(
+                maxToPin,
+                b => _slabCache.GetBlockPointer(b),
+                totalBlockCount: Config.NumLayers,
+                releaseStreamSlotsIfAllResident: true);
+
+            // Optionally page-lock ONLY the non-resident tail (capped at 4 GiB unless forced) for direct zero-copy H2D DMA.
+            if (pinned < Config.NumLayers)
+            {
+                var (tailPtr, slabSize) = _slabCache.GetBlockPointer(pinned);
+                nuint tailBytes = checked((nuint)((long)(Config.NumLayers - pinned) * (long)slabSize));
+                bool forceHostReg = string.Equals(Environment.GetEnvironmentVariable("GLACIER_LTX2_FORCE_HOST_REGISTER"), "1", StringComparison.Ordinal);
+                if (tailBytes <= MaxAutoHostRegisterTailBytes || forceHostReg)
+                    streamer.TryRegisterHostRange(tailPtr, tailBytes);
+            }
+        }
+        else
+        {
+            var slabs = _blockSlabs!;
+            var handles = new GCHandle[Math.Min(maxToPin, slabs.Length)];
+            try
+            {
+                for (int i = 0; i < handles.Length; i++)
+                    handles[i] = GCHandle.Alloc(slabs[i], GCHandleType.Pinned);
+
+                pinned = streamer.PinResidentBlocks(
+                    maxToPin,
+                    b => (handles[b].AddrOfPinnedObject(), (nuint)slabs[b].Length),
+                    totalBlockCount: Config.NumLayers,
+                    releaseStreamSlotsIfAllResident: true);
+            }
+            finally
+            {
+                for (int i = 0; i < handles.Length; i++)
+                {
+                    if (handles[i].IsAllocated) handles[i].Free();
+                }
+            }
+        }
+
+        // Cache tiny AdaLN modulation tables (~270 KB/block) for resident blocks so steps 1..N never touch cold mmap pages.
+        if (pinned > 0)
+        {
+            int vDim = Config.VideoDim, aDim = Config.AudioDim;
+            int modFloats = 6 * vDim + 6 * aDim + 5 * vDim + 5 * aDim;
+            var cache = new float[]?[pinned];
+            for (int b = 0; b < pinned; b++)
+            {
+                ReadOnlySpan<byte> slab = GetPackedBlockSpan(b);
+                var table = new float[modFloats];
+                int vOff = 0, aOff = 6 * vDim, vcOff = aOff + 6 * aDim, acOff = vcOff + 5 * vDim;
+                SliceF32(slab, BlockLayout.VScaleShift).CopyTo(table.AsSpan(vOff, 6 * vDim));
+                SliceF32(slab, BlockLayout.AScaleShift).CopyTo(table.AsSpan(aOff, 6 * aDim));
+                SliceF32(slab, BlockLayout.VA2VScaleShift).CopyTo(table.AsSpan(vcOff, 5 * vDim));
+                SliceF32(slab, BlockLayout.AA2VScaleShift).CopyTo(table.AsSpan(acOff, 5 * aDim));
+                cache[b] = table;
+            }
+            ws.ResidentModTables = cache;
+        }
+        else
+        {
+            ws.ResidentModTables = null;
+        }
+
+        _lastResidencyPinMs = pinSw.ElapsedMilliseconds;
+        GlacierDiagnostics.LogInformation(
+            $"[Ltx2DiT] Residency active: {pinned}/{Config.NumLayers} blocks pinned in VRAM ({streamer.ResidentWeightVramBytes / (double)MiB:F1} MiB), streamRing={streamer.StreamRingVramBytes / (double)MiB:F1} MiB, hostRegRanges={streamer.RegisteredHostRangeCount}, pinMs={_lastResidencyPinMs}.");
+    }
+
+    public void ReleaseResidentVram()
+    {
+        if (_gpuWs != null)
+        {
+            _gpuWs.DestroyGraphs();
+            _gpuWs.ResidentModTables = null;
+        }
+        _streamer?.ReleaseResidentBlocks();
+        _residencyAttempted = true;
     }
 
     private void ExecuteBlocksGpu(
@@ -257,26 +425,67 @@ public sealed unsafe partial class Ltx2DiT
             _ropeUploadedToGpu = true;
         }
 
-        // Pre-size mma_q8 scratch BEFORE stream capture so graphs never trigger lazy realloc/sync.
+        // Pre-size mma_q8 scratch BEFORE residency budgeting and stream capture so graphs never realloc/sync.
         int maxCols = Math.Max(Math.Max(vDim, Config.VideoFfnDim), Math.Max(Config.CrossAttentionDim, Config.AudioFfnDim));
         int maxBatch = Math.Max(Math.Max(vTokens, aFrames), Math.Max(numVTxt, numATxt));
         gpu.EnsureMmaQ8ScratchCapacity(streamer.ComputeStream, maxCols, maxBatch);
 
-        fixed (float* pVX = vX) fixed (float* pAX = aX) fixed (float* pVTxt = vTxt) fixed (float* pATxt = aTxt)
+        // Lazily pin as many blocks as safely fit in live remaining VRAM (after VAE/Gemma/activations).
+        EnsureResidentBlocksPinned();
+
+        fixed (float* pVX = vX) fixed (float* pAX = aX)
         {
             gpu.CopyToDevice(ws.DVX, (IntPtr)pVX, (nuint)(vTokens * vDim * sizeof(float)));
             gpu.CopyToDevice(ws.DAX, (IntPtr)pAX, (nuint)(aFrames * aDim * sizeof(float)));
-            if (numVTxt > 0) gpu.CopyToDevice(ws.DVTxt, (IntPtr)pVTxt, (nuint)(vTxt.Length * sizeof(float)));
-            if (numATxt > 0) gpu.CopyToDevice(ws.DATxt, (IntPtr)pATxt, (nuint)(aTxt.Length * sizeof(float)));
         }
 
-        // Quantize text context ONCE per denoising step (saves 96 redundant kernel launches per step)
-        bool vTxtPreQ = numVTxt > 0 && gpu.TryQuantizeInputQ8_1(ws.DVTxt, ws.DVTxtQ, ws.DVTxtDS, Config.CrossAttentionDim, numVTxt, streamer.ComputeStream);
-        bool aTxtPreQ = numATxt > 0 && gpu.TryQuantizeInputQ8_1(ws.DATxt, ws.DATxtQ, ws.DATxtDS, Config.AudioCrossAttentionDim, numATxt, streamer.ComputeStream);
+        // Upload & Q8_1-quantize projected text context ONCE per cached prompt (zero H2D/quantize on steps 1..7!)
+        bool vTxtPreQ;
+        if (numVTxt > 0)
+        {
+            if (!ReferenceEquals(vTxt, ws.UploadedVTxtRef) || numVTxt != ws.UploadedVTxtTok)
+            {
+                fixed (float* pVTxt = vTxt)
+                    gpu.CopyToDevice(ws.DVTxt, (IntPtr)pVTxt, (nuint)(vTxt.Length * sizeof(float)));
+                ws.VTxtPreQuantized = gpu.TryQuantizeInputQ8_1(ws.DVTxt, ws.DVTxtQ, ws.DVTxtDS, Config.CrossAttentionDim, numVTxt, streamer.ComputeStream);
+                ws.UploadedVTxtRef = vTxt;
+                ws.UploadedVTxtTok = numVTxt;
+            }
+            vTxtPreQ = ws.VTxtPreQuantized;
+        }
+        else
+        {
+            ws.UploadedVTxtRef = null; ws.UploadedVTxtTok = 0; ws.VTxtPreQuantized = false;
+            vTxtPreQ = false;
+        }
 
-        bool useCudaGraphs = IsCudaGraphEnabled;
-        if (useCudaGraphs)
-            ws.EnsureGraphsFor(vTokens, aFrames, numVTxt, numATxt, streamer.GetDeviceSlotPointer(0), streamer.GetDeviceSlotPointer(1));
+        bool aTxtPreQ;
+        if (numATxt > 0)
+        {
+            if (!ReferenceEquals(aTxt, ws.UploadedATxtRef) || numATxt != ws.UploadedATxtTok)
+            {
+                fixed (float* pATxt = aTxt)
+                    gpu.CopyToDevice(ws.DATxt, (IntPtr)pATxt, (nuint)(aTxt.Length * sizeof(float)));
+                ws.ATxtPreQuantized = gpu.TryQuantizeInputQ8_1(ws.DATxt, ws.DATxtQ, ws.DATxtDS, Config.AudioCrossAttentionDim, numATxt, streamer.ComputeStream);
+                ws.UploadedATxtRef = aTxt;
+                ws.UploadedATxtTok = numATxt;
+            }
+            aTxtPreQ = ws.ATxtPreQuantized;
+        }
+        else
+        {
+            ws.UploadedATxtRef = null; ws.UploadedATxtTok = 0; ws.ATxtPreQuantized = false;
+            aTxtPreQ = false;
+        }
+
+        int residentCount = Math.Min(streamer.ResidentBlockCount, Config.NumLayers);
+        bool useGraphs = IsCudaGraphEnabled || IsHipGraphEnabled;
+        if (useGraphs)
+        {
+            IntPtr slot0 = residentCount < Config.NumLayers ? streamer.GetDeviceSlotPointer(0) : IntPtr.Zero;
+            IntPtr slot1 = residentCount < Config.NumLayers ? streamer.GetDeviceSlotPointer(1) : IntPtr.Zero;
+            ws.EnsureGraphsFor(vTokens, aFrames, numVTxt, numATxt, residentCount, slot0, slot1);
+        }
 
         float[]? modHostFallback = ws.PinnedMods == IntPtr.Zero ? new float[ws.ModTotalBytes / sizeof(float)] : null;
         float[]? vQkHost = (_fnRmsNormRopeSplit == IntPtr.Zero && _fnRopeSplit == IntPtr.Zero) ? new float[vTokens * vDim] : null;
@@ -432,14 +641,28 @@ public sealed unsafe partial class Ltx2DiT
 
         Action<int, IntPtr, IntPtr> execBlock = (blockIndex, dSlab, stream) =>
         {
-            ReadOnlySpan<byte> slab = GetPackedBlockSpan(blockIndex);
-            ReadOnlySpan<float> vTbl = SliceF32(slab, BlockLayout.VScaleShift);
-            ReadOnlySpan<float> aTbl = SliceF32(slab, BlockLayout.AScaleShift);
-            ReadOnlySpan<float> vCaTbl = SliceF32(slab, BlockLayout.VA2VScaleShift);
-            ReadOnlySpan<float> aCaTbl = SliceF32(slab, BlockLayout.AA2VScaleShift);
+            int vOff = 0, aOff = 6 * vDim, vcOff = aOff + 6 * aDim, acOff = vcOff + 5 * vDim;
+            ReadOnlySpan<float> vTbl, aTbl, vCaTbl, aCaTbl;
+            float[]? cachedMod = ws.ResidentModTables != null && (uint)blockIndex < (uint)ws.ResidentModTables.Length
+                ? ws.ResidentModTables[blockIndex]
+                : null;
+            if (cachedMod != null)
+            {
+                vTbl = cachedMod.AsSpan(vOff, 6 * vDim);
+                aTbl = cachedMod.AsSpan(aOff, 6 * aDim);
+                vCaTbl = cachedMod.AsSpan(vcOff, 5 * vDim);
+                aCaTbl = cachedMod.AsSpan(acOff, 5 * aDim);
+            }
+            else
+            {
+                ReadOnlySpan<byte> slab = GetPackedBlockSpan(blockIndex);
+                vTbl = SliceF32(slab, BlockLayout.VScaleShift);
+                aTbl = SliceF32(slab, BlockLayout.AScaleShift);
+                vCaTbl = SliceF32(slab, BlockLayout.VA2VScaleShift);
+                aCaTbl = SliceF32(slab, BlockLayout.AA2VScaleShift);
+            }
 
             // Pack all 4 modulation vectors into ONE race-free per-block pinned slot & issue 1 async H2D
-            int vOff = 0, aOff = 6 * vDim, vcOff = aOff + 6 * aDim, acOff = vcOff + 5 * vDim;
             if (ws.PinnedMods != IntPtr.Zero)
             {
                 IntPtr pSlot = ws.PinnedMods + (nint)((long)blockIndex * ws.ModTotalBytes);
@@ -465,46 +688,65 @@ public sealed unsafe partial class Ltx2DiT
                     gpu.Driver.Check(gpu.Driver.MemcpyHtoDAsync(ws.DModPacked, (IntPtr)pM, (nuint)ws.ModTotalBytes, stream), "HtoD(modPacked)");
             }
 
-            if (useCudaGraphs && !ws.GraphsDisabled)
+            if (useGraphs && !ws.GraphsDisabled)
             {
-                int slot = blockIndex & 1;
-                if (ws.BlockGraphs[slot] != IntPtr.Zero)
+                bool isResident = blockIndex < residentCount;
+                IntPtr cachedGraph;
+                int streamSlot = -1;
+                if (isResident)
                 {
-                    gpu.Driver.Check(gpu.Driver.GraphLaunch(ws.BlockGraphs[slot], stream), "GraphLaunch(ltx2Block)");
-                    return;
+                    cachedGraph = ws.ResidentBlockGraphs[blockIndex];
+                }
+                else
+                {
+                    streamSlot = dSlab == ws.GraphSlot0 ? 0 : (dSlab == ws.GraphSlot1 ? 1 : -1);
+                    cachedGraph = streamSlot >= 0 ? ws.StreamSlotGraphs[streamSlot] : IntPtr.Zero;
                 }
 
-                int capRes = gpu.Driver.StreamBeginCapture(stream, 0);
-                if (capRes == 0)
+                if (isResident || streamSlot >= 0)
                 {
-                    try
+                    if (cachedGraph != IntPtr.Zero)
                     {
-                        EnqueueBlockKernels(dSlab, stream);
-                    }
-                    catch
-                    {
-                        gpu.Driver.StreamEndCapture(stream, out IntPtr dead);
-                        if (dead != IntPtr.Zero) gpu.Driver.GraphDestroy(dead);
-                        throw;
+                        gpu.Driver.Check(gpu.Driver.GraphLaunch(cachedGraph, stream), "GraphLaunch(ltx2Block)");
+                        return;
                     }
 
-                    int endRes = gpu.Driver.StreamEndCapture(stream, out IntPtr graph);
-                    if (endRes == 0 && graph != IntPtr.Zero)
+                    // Prefer ThreadLocal (1) capture mode so concurrent GPU threads aren't blocked; fall back to Relaxed (2) / Global (0).
+                    int capRes = gpu.Driver.StreamBeginCapture(stream, 1u);
+                    if (capRes != 0) capRes = gpu.Driver.StreamBeginCapture(stream, 2u);
+                    if (capRes != 0) capRes = gpu.Driver.StreamBeginCapture(stream, 0u);
+                    if (capRes == 0)
                     {
-                        int instRes = gpu.Driver.GraphInstantiateWithFlags(out IntPtr exec, graph, 0);
-                        gpu.Driver.GraphDestroy(graph);
-                        if (instRes == 0 && exec != IntPtr.Zero)
+                        try
                         {
-                            ws.BlockGraphs[slot] = exec;
-                            gpu.Driver.Check(gpu.Driver.GraphLaunch(exec, stream), "GraphLaunch(ltx2Block)");
-                            return;
+                            EnqueueBlockKernels(dSlab, stream);
+                        }
+                        catch
+                        {
+                            gpu.Driver.StreamEndCapture(stream, out IntPtr dead);
+                            if (dead != IntPtr.Zero) gpu.Driver.GraphDestroy(dead);
+                            throw;
+                        }
+
+                        int endRes = gpu.Driver.StreamEndCapture(stream, out IntPtr graph);
+                        if (endRes == 0 && graph != IntPtr.Zero)
+                        {
+                            int instRes = gpu.Driver.GraphInstantiateWithFlags(out IntPtr exec, graph, 0);
+                            gpu.Driver.GraphDestroy(graph);
+                            if (instRes == 0 && exec != IntPtr.Zero)
+                            {
+                                if (isResident) ws.ResidentBlockGraphs[blockIndex] = exec;
+                                else ws.StreamSlotGraphs[streamSlot] = exec;
+                                gpu.Driver.Check(gpu.Driver.GraphLaunch(exec, stream), "GraphLaunch(ltx2Block)");
+                                return;
+                            }
                         }
                     }
-                }
 
-                // Graceful fallback if driver rejects graph capture
-                ws.GraphsDisabled = true;
-                ws.DestroyGraphs();
+                    // Graceful fallback if driver rejects graph capture
+                    ws.GraphsDisabled = true;
+                    ws.DestroyGraphs();
+                }
             }
 
             EnqueueBlockKernels(dSlab, stream);
@@ -512,7 +754,7 @@ public sealed unsafe partial class Ltx2DiT
 
         if (_slabCache != null)
         {
-            // Zero-copy mmap DMA streaming directly from disk-backed GLTX2SLB into 2-slot VRAM ring
+            // Resident blocks run directly from VRAM; only non-resident tail streams from mmap GLTX2SLB.
             streamer.StreamBlocks(Config.NumLayers, b => _slabCache.GetBlockPointer(b), execBlock);
         }
         else
