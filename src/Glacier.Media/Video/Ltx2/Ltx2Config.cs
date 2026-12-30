@@ -409,3 +409,19 @@ public sealed record Ltx2ModelConfig
         return JsonSerializer.Deserialize(utf8, typeInfo);
     }
 }
+
+/// <summary>
+/// Configuration for Dual-Stream First-Block Cache (FBCache) on <see cref="Ltx2DiT"/>.
+/// Strictly disabled by default on 8-step distilled schedules (<c>NumSteps &lt; 16</c>).
+/// </summary>
+public sealed record Ltx2FirstBlockCacheConfig
+{
+    public bool Enabled { get; init; } = false;
+    public float ResidualDiffThreshold { get; init; } = 0.05f;
+    public int MaxConsecutiveSkips { get; init; } = 2;
+    public int ProtectedInitialSteps { get; init; } = 1;
+    public int ProtectedFinalSteps { get; init; } = 2;
+    public int MinStepsForDefault { get; init; } = 16;
+
+    public static Ltx2FirstBlockCacheConfig Disabled { get; } = new();
+}

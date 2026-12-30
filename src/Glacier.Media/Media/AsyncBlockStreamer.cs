@@ -329,19 +329,39 @@ public sealed unsafe class AsyncBlockStreamer : IDisposable
         int blockCount,
         Func<int, (IntPtr HostPtr, nuint ByteSize)> getBlockSource,
         Action<int, IntPtr, IntPtr> executeBlockOnComputeStream)
+        => StreamBlockRange(0, blockCount, getBlockSource, executeBlockOnComputeStream);
+
+    /// <summary>
+    /// Executes blocks <c>[startBlock, endBlockExclusive)</c> using permanently resident VRAM slabs
+    /// for indices <c>&lt; ResidentBlockCount</c> and the 2-slot ping-pong ring for any remaining tail.
+    /// Supports Dual-Stream First-Block Cache (FBCache) running block <c>0</c> first and conditionally
+    /// skipping or executing <c>[1, N)</c>.
+    /// </summary>
+    public void StreamBlockRange(
+        int startBlock,
+        int endBlockExclusive,
+        Func<int, (IntPtr HostPtr, nuint ByteSize)> getBlockSource,
+        Action<int, IntPtr, IntPtr> executeBlockOnComputeStream)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(getBlockSource);
         ArgumentNullException.ThrowIfNull(executeBlockOnComputeStream);
-        if (blockCount <= 0) return;
+        if (startBlock < 0)
+            throw new ArgumentOutOfRangeException(nameof(startBlock));
+        if (endBlockExclusive <= startBlock) return;
 
         _driver.MakeCurrent();
-        int residentCount = Math.Min(_residentDeviceSlots.Count, blockCount);
+        int residentEnd = Math.Min(_residentDeviceSlots.Count, endBlockExclusive);
+        int residentStart = Math.Min(startBlock, residentEnd);
+        int residentCount = residentEnd - residentStart;
 
-        // Fast path: 100% resident in VRAM — zero H2D DMA, zero CPU copy, zero stream wait events.
-        if (residentCount >= blockCount)
+        int tailStart = Math.Max(startBlock, residentEnd);
+        int tailCount = endBlockExclusive - tailStart;
+
+        // Fast path: entire requested range is resident in VRAM — zero H2D DMA, zero CPU copy, zero events.
+        if (tailCount <= 0)
         {
-            for (int b = 0; b < blockCount; b++)
+            for (int b = residentStart; b < residentEnd; b++)
             {
                 executeBlockOnComputeStream(b, _residentDeviceSlots[b], _computeStream);
                 _blocksServedFromVram++;
@@ -355,7 +375,11 @@ public sealed unsafe class AsyncBlockStreamer : IDisposable
         {
             EnsureStreamSlotsWithEviction();
             // Eviction may shed trailing resident blocks; recompute so tailStart and indexing stay consistent.
-            residentCount = Math.Min(_residentDeviceSlots.Count, blockCount);
+            residentEnd = Math.Min(_residentDeviceSlots.Count, endBlockExclusive);
+            residentStart = Math.Min(startBlock, residentEnd);
+            residentCount = residentEnd - residentStart;
+            tailStart = Math.Max(startBlock, residentEnd);
+            tailCount = endBlockExclusive - tailStart;
         }
 
         _slotHasPendingCompute[0] = false;
@@ -363,11 +387,8 @@ public sealed unsafe class AsyncBlockStreamer : IDisposable
         _slotHasPendingTransfer[0] = false;
         _slotHasPendingTransfer[1] = false;
 
-        int tailStart = residentCount;
-        int tailCount = blockCount - tailStart;
-
         // Pre-enqueue the first 1-2 streamed tail blocks into ring slots before resident compute begins
-        // so resident execution (0..R-1) completely hides PCIe transfer latency of R (and R+1).
+        // so resident execution completely hides PCIe transfer latency of tailStart (and tailStart+1).
         int preEnqueued = 0;
         EnqueueBlockUpload(slot: 0, blockIndex: tailStart, getBlockSource);
         preEnqueued = 1;
@@ -377,8 +398,8 @@ public sealed unsafe class AsyncBlockStreamer : IDisposable
             preEnqueued = 2;
         }
 
-        // Execute all permanently resident blocks with zero PCIe wait.
-        for (int b = 0; b < residentCount; b++)
+        // Execute permanently resident blocks in the range with zero PCIe wait.
+        for (int b = residentStart; b < residentEnd; b++)
         {
             executeBlockOnComputeStream(b, _residentDeviceSlots[b], _computeStream);
             _blocksServedFromVram++;
@@ -419,6 +440,52 @@ public sealed unsafe class AsyncBlockStreamer : IDisposable
 
         _driver.Check(_driver.StreamSynchronize(_computeStream), "StreamSynchronize(compute)");
         _driver.Check(_driver.StreamSynchronize(_transferStream), "StreamSynchronize(transfer)");
+    }
+
+    /// <summary>
+    /// Managed convenience overload that executes blocks <c>[startBlock, endBlockExclusive)</c>
+    /// from a list of host byte arrays.
+    /// </summary>
+    public void StreamBlockRange(
+        int startBlock,
+        int endBlockExclusive,
+        IReadOnlyList<byte[]> hostBlocks,
+        Action<int, IntPtr, IntPtr> executeBlockOnComputeStream)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(hostBlocks);
+        if (startBlock < 0)
+            throw new ArgumentOutOfRangeException(nameof(startBlock));
+        if (endBlockExclusive > hostBlocks.Count)
+            endBlockExclusive = hostBlocks.Count;
+        if (endBlockExclusive <= startBlock) return;
+
+        // If every block in the range is already resident in VRAM, avoid pinning managed byte[] arrays altogether.
+        if (_residentDeviceSlots.Count >= endBlockExclusive)
+        {
+            StreamBlockRange(startBlock, endBlockExclusive, static _ => (IntPtr.Zero, 0), executeBlockOnComputeStream);
+            return;
+        }
+
+        GCHandle[] handles = new GCHandle[endBlockExclusive - startBlock];
+        try
+        {
+            for (int i = startBlock; i < endBlockExclusive; i++)
+                handles[i - startBlock] = GCHandle.Alloc(hostBlocks[i], GCHandleType.Pinned);
+
+            StreamBlockRange(
+                startBlock,
+                endBlockExclusive,
+                b => (handles[b - startBlock].AddrOfPinnedObject(), (nuint)hostBlocks[b].Length),
+                executeBlockOnComputeStream);
+        }
+        finally
+        {
+            for (int i = 0; i < handles.Length; i++)
+            {
+                if (handles[i].IsAllocated) handles[i].Free();
+            }
+        }
     }
 
     /// <summary>

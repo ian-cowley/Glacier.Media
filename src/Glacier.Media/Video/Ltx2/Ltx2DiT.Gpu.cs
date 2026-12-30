@@ -32,6 +32,10 @@ public sealed unsafe partial class Ltx2DiT
         public IntPtr PinnedMods;
         public IntPtr DVRopeCos, DVRopeSin, DVCaRopeCos, DVCaRopeSin, DARopeCos, DARopeSin;
 
+        // Pre-allocated, CUDA-Graph-capturable SageAttention2++ scratch buffers (only allocated when active)
+        public int SageCapTokens, SageHeads, SageHeadDim;
+        public IntPtr DSageQPacked, DSageQScales, DSageKPacked, DSageKScales, DSageVCentered, DSageMuK, DSageMuV;
+
         // Cached CPU copies of base AdaLN modulation tables for resident blocks (avoids cold mmap reads)
         public float[]?[]? ResidentModTables;
 
@@ -173,9 +177,36 @@ public sealed unsafe partial class Ltx2DiT
         }
         private void FreePtr(ref IntPtr ptr) { if (ptr != IntPtr.Zero) { _gpu.FreeDevice(ptr); ptr = IntPtr.Zero; } }
 
+        public void EnsureSage(int tokens, int heads, int headDim)
+        {
+            if (tokens <= SageCapTokens && heads == SageHeads && headDim == SageHeadDim && DSageQPacked != IntPtr.Zero)
+                return;
+            FreeSage();
+            int dim = heads * headDim;
+            SageCapTokens = tokens;
+            SageHeads = heads;
+            SageHeadDim = headDim;
+            DSageQPacked = _gpu.AllocateDevice((nuint)((long)tokens * dim));
+            DSageQScales = AllocF32(tokens * heads);
+            DSageKPacked = _gpu.AllocateDevice((nuint)((long)tokens * dim));
+            DSageKScales = AllocF32(tokens * heads);
+            DSageVCentered = AllocF32(tokens * dim);
+            DSageMuK = AllocF32(dim);
+            DSageMuV = AllocF32(dim);
+        }
+
+        private void FreeSage()
+        {
+            FreePtr(ref DSageQPacked); FreePtr(ref DSageQScales);
+            FreePtr(ref DSageKPacked); FreePtr(ref DSageKScales);
+            FreePtr(ref DSageVCentered); FreePtr(ref DSageMuK); FreePtr(ref DSageMuV);
+            SageCapTokens = 0; SageHeads = 0; SageHeadDim = 0;
+        }
+
         private void FreeVideo()
         {
             DestroyGraphs();
+            FreeSage();
             FreePtr(ref DVX); FreePtr(ref DVY); FreePtr(ref DVQ); FreePtr(ref DVK); FreePtr(ref DVV);
             FreePtr(ref DVAttn); FreePtr(ref DVFfn);
             FreePtr(ref DVYQ); FreePtr(ref DVYDS);
@@ -208,11 +239,27 @@ public sealed unsafe partial class Ltx2DiT
     private IntPtr _fnAttnBiFlash;
     private IntPtr _fnAttnCrossFlash;
     private IntPtr _fnRmsNormRopeSplit;
+    private IntPtr _fnSageSmoothKvMeans;
+    private IntPtr _fnSageQuantQ;
+    private IntPtr _fnSageSmoothQuantK;
+    private IntPtr _fnSagePrefillDp4a;
     private bool _residencyAttempted;
     private long _lastResidencyPinMs;
 
     public bool IsFlashAttentionActive => (_gpu != null && _streamer != null && _fnAttnBiFlash != IntPtr.Zero && _fnAttnCrossFlash != IntPtr.Zero) || IsMetalAccelerated;
     public bool IsFusedRmsNormRopeActive => (_gpu != null && _fnRmsNormRopeSplit != IntPtr.Zero) || IsMetalAccelerated;
+    public bool IsSageAttention2Available =>
+        _gpu != null && _gpu.WarpSize == 32 &&
+        _fnSageSmoothKvMeans != IntPtr.Zero && _fnSageQuantQ != IntPtr.Zero &&
+        _fnSageSmoothQuantK != IntPtr.Zero && _fnSagePrefillDp4a != IntPtr.Zero;
+    public bool IsSageAttention2EnabledFor(int tokens, int headDim)
+    {
+        if (!IsSageAttention2Available || headDim <= 0 || headDim > 512 || (headDim & 3) != 0)
+            return false;
+        // Opt-in only: live RTX 4060 / Radeon 890M benchmarks at vTokens=2048 showed the current
+        // 1-query/CTA dp4a kernel is 18-28% slower than tiled FlashAttention (BR=32).
+        return string.Equals(Environment.GetEnvironmentVariable("GLACIER_LTX2_SAGE_ATTN"), "1", StringComparison.Ordinal);
+    }
     public bool IsCudaGraphEnabled => _gpu != null && !_gpu.IsHip && !string.Equals(Environment.GetEnvironmentVariable("GLACIER_LTX2_NO_CUDA_GRAPH"), "1", StringComparison.Ordinal) && !(_gpuWs?.GraphsDisabled ?? false);
     public bool IsHipGraphEnabled => _gpu != null && _gpu.IsHip && string.Equals(Environment.GetEnvironmentVariable("GLACIER_LTX2_HIP_GRAPH"), "1", StringComparison.Ordinal) && !(_gpuWs?.GraphsDisabled ?? false);
     public long LastResidencyPinMilliseconds => _lastResidencyPinMs;
@@ -248,6 +295,10 @@ public sealed unsafe partial class Ltx2DiT
             _fnVecAdd = gpu.GetFunction("vec_add_kernel");
             _fnRopeSplit = gpu.TryGetFunction("rope_split_headband_in_vram");
             _fnRmsNormRopeSplit = gpu.TryGetFunction("rmsnorm_rope_split_headband_f32");
+            _fnSageSmoothKvMeans = gpu.TryGetFunction("sage_attn2_smooth_kv_means_kernel");
+            _fnSageQuantQ = gpu.TryGetFunction("sage_attn2_quant_q_int8_kernel");
+            _fnSageSmoothQuantK = gpu.TryGetFunction("sage_attn2_smooth_quant_k_int8_kernel");
+            _fnSagePrefillDp4a = gpu.TryGetFunction("sage_attn2_prefill_int8_dp4a_kernel");
 
             // Defer ping-pong ring allocation until first ExecuteBlocksGpu so VRAM residency budgeting
             // sees live free VRAM after Gemma3/VAE load and can skip ring allocation if all blocks fit!
@@ -425,10 +476,13 @@ public sealed unsafe partial class Ltx2DiT
             _ropeUploadedToGpu = true;
         }
 
-        // Pre-size mma_q8 scratch BEFORE residency budgeting and stream capture so graphs never realloc/sync.
+        // Pre-size mma_q8 scratch + optional SageAttention2 scratch BEFORE residency budgeting and stream capture.
         int maxCols = Math.Max(Math.Max(vDim, Config.VideoFfnDim), Math.Max(Config.CrossAttentionDim, Config.AudioFfnDim));
         int maxBatch = Math.Max(Math.Max(vTokens, aFrames), Math.Max(numVTxt, numATxt));
         gpu.EnsureMmaQ8ScratchCapacity(streamer.ComputeStream, maxCols, maxBatch);
+        bool useSageVideo = IsSageAttention2EnabledFor(vTokens, vHeadDim);
+        if (useSageVideo)
+            ws.EnsureSage(vTokens, vHeads, vHeadDim);
 
         // Lazily pin as many blocks as safely fit in live remaining VRAM (after VAE/Gemma/activations).
         EnsureResidentBlocksPinned();
@@ -513,7 +567,7 @@ public sealed unsafe partial class Ltx2DiT
             }
             LaunchRmsNormRopeSplit(gpu, stream, ws.DVQ, Ptr(BlockLayout.VAttn1NormQ), ws.DVRopeCos, ws.DVRopeSin, vQkHost, _vRopeCos, _vRopeSin, vTokens, vHeads, vHeadDim, Config.NormEps);
             LaunchRmsNormRopeSplit(gpu, stream, ws.DVK, Ptr(BlockLayout.VAttn1NormK), ws.DVRopeCos, ws.DVRopeSin, vQkHost, _vRopeCos, _vRopeSin, vTokens, vHeads, vHeadDim, Config.NormEps);
-            LaunchAttnBi(gpu, stream, ws.DVQ, ws.DVK, ws.DVV, ws.DVAttn, vHeads, vHeadDim, vTokens, vScale);
+            LaunchAttnBi(gpu, stream, ws, ws.DVQ, ws.DVK, ws.DVV, ws.DVAttn, vHeads, vHeadDim, vTokens, vScale, allowSage: useSageVideo);
             gpu.LaunchMatMulBatch(wType, Ptr(BlockLayout.VAttn1O_W), Ptr(BlockLayout.VAttn1O_B), ws.DVAttn, ws.DVY, BlockLayout.VAttn1O_W.Cols, BlockLayout.VAttn1O_W.Rows, vTokens, stream: stream);
             LaunchResidualGated(gpu, stream, ws.DVX, ws.DVY, ws.DVModShifted + 2 * vSB, vTokens * vDim, vDim);
 
@@ -534,7 +588,7 @@ public sealed unsafe partial class Ltx2DiT
             }
             LaunchRmsNormRopeSplit(gpu, stream, ws.DAQ, Ptr(BlockLayout.AAttn1NormQ), ws.DARopeCos, ws.DARopeSin, aQkHost, _aRopeCos, _aRopeSin, aFrames, aHeads, aHeadDim, Config.NormEps);
             LaunchRmsNormRopeSplit(gpu, stream, ws.DAK, Ptr(BlockLayout.AAttn1NormK), ws.DARopeCos, ws.DARopeSin, aQkHost, _aRopeCos, _aRopeSin, aFrames, aHeads, aHeadDim, Config.NormEps);
-            LaunchAttnBi(gpu, stream, ws.DAQ, ws.DAK, ws.DAV, ws.DAAttn, aHeads, aHeadDim, aFrames, aScale);
+            LaunchAttnBi(gpu, stream, ws, ws.DAQ, ws.DAK, ws.DAV, ws.DAAttn, aHeads, aHeadDim, aFrames, aScale, allowSage: false);
             gpu.LaunchMatMulBatch(wType, Ptr(BlockLayout.AAttn1O_W), Ptr(BlockLayout.AAttn1O_B), ws.DAAttn, ws.DAY, BlockLayout.AAttn1O_W.Cols, BlockLayout.AAttn1O_W.Rows, aFrames, stream: stream);
             LaunchResidualGated(gpu, stream, ws.DAX, ws.DAY, ws.DAModShifted + 2 * aSB, aFrames * aDim, aDim);
 
@@ -752,6 +806,54 @@ public sealed unsafe partial class Ltx2DiT
             EnqueueBlockKernels(dSlab, stream);
         };
 
+        if (_fbEnabled && Config.NumLayers >= 2)
+        {
+            PrepareFirstBlockCacheForStep(vTokens, aFrames, vTxt, numVTxt, aTxt, numATxt);
+            nuint vBytes = (nuint)(vTokens * vDim * sizeof(float));
+            nuint aBytes = (nuint)(aFrames * aDim * sizeof(float));
+            EnsureLen(ref _fbScratchVB0, vTokens * vDim);
+            EnsureLen(ref _fbScratchAB0, aFrames * aDim);
+
+            // Run Block 0 only, evaluate Dual-Stream First-Block L1 drift against cached reference step.
+            if (_slabCache != null)
+                streamer.StreamBlockRange(0, 1, b => _slabCache.GetBlockPointer(b), execBlock);
+            else
+                streamer.StreamBlockRange(0, 1, _blockSlabs!, execBlock);
+
+            fixed (float* pVB0 = _fbScratchVB0!) fixed (float* pAB0 = _fbScratchAB0!)
+            {
+                gpu.CopyToHost((IntPtr)pVB0, ws.DVX, vBytes);
+                gpu.CopyToHost((IntPtr)pAB0, ws.DAX, aBytes);
+            }
+
+            if (TryEvaluateFirstBlockCache(vX.AsSpan(0, vTokens * vDim), _fbScratchVB0!, aX.AsSpan(0, aFrames * aDim), _fbScratchAB0!))
+            {
+                _fbScratchVB0!.AsSpan(0, vTokens * vDim).CopyTo(vX);
+                _fbScratchAB0!.AsSpan(0, aFrames * aDim).CopyTo(aX);
+                ApplyCachedTailResidual(vX.AsSpan(0, vTokens * vDim), aX.AsSpan(0, aFrames * aDim));
+                return;
+            }
+
+            // Cache miss or protected/refresh step: run blocks 1..N-1 and refresh cached tail residuals.
+            if (_slabCache != null)
+                streamer.StreamBlockRange(1, Config.NumLayers, b => _slabCache.GetBlockPointer(b), execBlock);
+            else
+                streamer.StreamBlockRange(1, Config.NumLayers, _blockSlabs!, execBlock);
+
+            var vOut = new float[vTokens * vDim];
+            var aOut = new float[aFrames * aDim];
+            fixed (float* pVO = vOut) fixed (float* pAO = aOut)
+            {
+                gpu.CopyToHost((IntPtr)pVO, ws.DVX, vBytes);
+                gpu.CopyToHost((IntPtr)pAO, ws.DAX, aBytes);
+            }
+
+            UpdateFirstBlockCache(vX.AsSpan(0, vTokens * vDim), _fbScratchVB0!, vOut, aX.AsSpan(0, aFrames * aDim), _fbScratchAB0!, aOut);
+            vOut.AsSpan().CopyTo(vX);
+            aOut.AsSpan().CopyTo(aX);
+            return;
+        }
+
         if (_slabCache != null)
         {
             // Resident blocks run directly from VRAM; only non-resident tail streams from mmap GLTX2SLB.
@@ -834,11 +936,47 @@ public sealed unsafe partial class Ltx2DiT
         gpu.LaunchKernel(_fnRmsNorm, (uint)tokens, 1, 1, 256, 1, 1, 0, stream, (IntPtr)a, "rms_norm_batch");
     }
 
-    private void LaunchAttnBi(MediaGpuRuntime gpu, IntPtr stream, IntPtr dQ, IntPtr dK, IntPtr dV, IntPtr dOut, int heads, int headDim, int tokens, float scale)
+    private void LaunchAttnBi(MediaGpuRuntime gpu, IntPtr stream, GpuWorkspace ws, IntPtr dQ, IntPtr dK, IntPtr dV, IntPtr dOut, int heads, int headDim, int tokens, float scale, bool allowSage)
     {
-        int h = heads, hd = headDim, t = tokens; float sc = scale;
+        if (allowSage &&
+            IsSageAttention2Available &&
+            ws.DSageQPacked != IntPtr.Zero &&
+            tokens <= ws.SageCapTokens &&
+            heads == ws.SageHeads &&
+            headDim == ws.SageHeadDim)
+        {
+            IntPtr dQPacked = ws.DSageQPacked, dQScales = ws.DSageQScales;
+            IntPtr dKPacked = ws.DSageKPacked, dKScales = ws.DSageKScales;
+            IntPtr dVCentered = ws.DSageVCentered, dMuK = ws.DSageMuK, dMuV = ws.DSageMuV;
+            int seqQ = tokens, seqK = tokens, nHQ = heads, nHKV = heads, hd = headDim, causal = 0, qOff = 0;
+            float sc = scale;
+
+            uint meanThreads = (uint)Math.Clamp(headDim, 32, 256);
+            void** mArgs = stackalloc void*[8];
+            mArgs[0] = &dK; mArgs[1] = &dV; mArgs[2] = &dMuK; mArgs[3] = &dMuV;
+            mArgs[4] = &dVCentered; mArgs[5] = &seqK; mArgs[6] = &nHKV; mArgs[7] = &hd;
+            gpu.LaunchKernel(_fnSageSmoothKvMeans, (uint)nHKV, 1, 1, meanThreads, 1, 1, 0, stream, (IntPtr)mArgs, "sage_attn2_smooth_kv_means_kernel");
+
+            void** qArgs = stackalloc void*[6];
+            qArgs[0] = &dQ; qArgs[1] = &dQPacked; qArgs[2] = &dQScales; qArgs[3] = &seqQ; qArgs[4] = &nHQ; qArgs[5] = &hd;
+            gpu.LaunchKernel(_fnSageQuantQ, (uint)seqQ, (uint)nHQ, 1, 32u, 1, 1, 0, stream, (IntPtr)qArgs, "sage_attn2_quant_q_int8_kernel");
+
+            void** kArgs = stackalloc void*[7];
+            kArgs[0] = &dK; kArgs[1] = &dMuK; kArgs[2] = &dKPacked; kArgs[3] = &dKScales; kArgs[4] = &seqK; kArgs[5] = &nHKV; kArgs[6] = &hd;
+            gpu.LaunchKernel(_fnSageSmoothQuantK, (uint)seqK, (uint)nHKV, 1, 32u, 1, 1, 0, stream, (IntPtr)kArgs, "sage_attn2_smooth_quant_k_int8_kernel");
+
+            void** sArgs = stackalloc void*[15];
+            sArgs[0] = &dQPacked; sArgs[1] = &dQScales; sArgs[2] = &dKPacked; sArgs[3] = &dKScales;
+            sArgs[4] = &dVCentered; sArgs[5] = &dMuV; sArgs[6] = &dOut;
+            sArgs[7] = &seqQ; sArgs[8] = &seqK; sArgs[9] = &nHQ; sArgs[10] = &nHKV; sArgs[11] = &hd;
+            sArgs[12] = &causal; sArgs[13] = &qOff; sArgs[14] = &sc;
+            gpu.LaunchKernel(_fnSagePrefillDp4a, (uint)seqQ, (uint)nHQ, 1, 128u, 1, 1, 0, stream, (IntPtr)sArgs, "sage_attn2_prefill_int8_dp4a_kernel");
+            return;
+        }
+
+        int h = heads, hdF = headDim, t = tokens; float scF = scale;
         void** a = stackalloc void*[8];
-        a[0] = &dQ; a[1] = &dK; a[2] = &dV; a[3] = &dOut; a[4] = &h; a[5] = &hd; a[6] = &t; a[7] = &sc;
+        a[0] = &dQ; a[1] = &dK; a[2] = &dV; a[3] = &dOut; a[4] = &h; a[5] = &hdF; a[6] = &t; a[7] = &scF;
         if (_fnAttnBiFlash != IntPtr.Zero && headDim <= 128)
         {
             gpu.LaunchKernel(_fnAttnBiFlash, (uint)heads, (uint)((tokens + 31) / 32), 1, 128, 1, 1, 0, stream, (IntPtr)a, "attention_bidirectional_flash_batch");

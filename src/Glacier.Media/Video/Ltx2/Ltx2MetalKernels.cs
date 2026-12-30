@@ -52,8 +52,10 @@ internal sealed unsafe class Ltx2MetalKernels : IDisposable
         {
             if (gid < p.count) {
                 float v = x[gid];
-                // Exact tanh approximation (Metal lacks erff() in all MSL versions)
-                float t = tanh(0.7978845608f * (v + 0.044715f * v * v * v));
+                // Exact tanh approximation clamped to [-10, 10] (tanh(10) == 1.0f in FP32)
+                // to prevent Metal fast-math exp(2x) Inf/Inf -> NaN on real-model outliers.
+                float arg = clamp(0.7978845608f * (v + 0.044715f * v * v * v), -10.0f, 10.0f);
+                float t = tanh(arg);
                 x[gid] = 0.5f * v * (1.0f + t);
             }
         }
@@ -1107,7 +1109,10 @@ internal sealed unsafe class Ltx2MetalKernels : IDisposable
         {
             if (gid >= p.count) return;
             float g = gate[gid];
-            float gelu = 0.5f * g * (1.0f + tanh(0.7978845608f * (g + 0.044715f * g * g * g)));
+            // Clamp tanh argument to [-10, 10] (exact 1.0f in FP32) so Gemma 3 outliers
+            // never hit Metal fast-math tanh(x) -> Inf/Inf -> NaN!
+            float arg = clamp(0.7978845608f * (g + 0.044715f * g * g * g), -10.0f, 10.0f);
+            float gelu = 0.5f * g * (1.0f + tanh(arg));
             gate[gid] = gelu * up[gid];
         }
 

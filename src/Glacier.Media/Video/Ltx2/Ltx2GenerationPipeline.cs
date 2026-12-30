@@ -38,6 +38,12 @@ public sealed record Ltx2GenerationOptions
     /// <summary>Latent conditioning blend strength in <c>[0, 1]</c> applied to anchored I2V/FLF2V keyframe latents.</summary>
     public float ConditioningStrength { get; init; } = 1.0f;
 
+    /// <summary>Opt-in Dual-Stream First-Block Cache (strictly OFF by default on 8-step distilled schedules).</summary>
+    public bool EnableFirstBlockCache { get; init; } = false;
+
+    /// <summary>Relative L1 residual drift threshold for Dual-Stream First-Block Cache.</summary>
+    public float FirstBlockCacheThreshold { get; init; } = 0.05f;
+
     public static Ltx2GenerationOptions Default { get; } = new();
 }
 
@@ -144,16 +150,23 @@ public sealed class Ltx2GenerationPipeline : IDisposable
     public bool HasTrainedDecoders => _realVideoVae != null && _realAudioVocoder != null;
     public bool HasTrainedTextEncoder => _gemma3 != null && _connectors != null;
     public bool HasTrainedImageEncoder => _realVideoVaeEncoder != null || (!string.IsNullOrWhiteSpace(_vaeDirForLazyEncoder) && Directory.Exists(_vaeDirForLazyEncoder));
+    public bool HasTrainedUpscaler => _realUpscaler != null;
     public bool IsVideoVaeGpuIm2ColActive => _realVideoVae?.IsGpuIm2ColActive ?? false;
     public bool IsConnectorsGpuAccelerated => _connectors?.IsGpuAccelerated ?? false;
     public string ConnectorsBackend => _connectors?.ActiveBackend ?? "None";
     public bool IsAudioVocoderGpuAccelerated => _realAudioVocoder?.IsGpuAccelerated ?? false;
     public string AudioVocoderBackend => _realAudioVocoder?.ActiveBackend ?? "None";
+    public bool IsUpscalerGpuAccelerated => _realUpscaler?.IsGpuAccelerated ?? false;
+    public string UpscalerBackend => _realUpscaler?.ActiveBackend ?? "None";
+    public double LastUpscaleMilliseconds { get; private set; }
 
     private readonly Ltx2Gemma3TextEncoder? _gemma3;
     private readonly Ltx2TextConnectors? _connectors;
     private readonly Ltx2RealVideoVaeDecoder? _realVideoVae;
     private readonly Ltx2RealAudioVaeVocoder? _realAudioVocoder;
+    private readonly Ltx2SpatialLatentUpscaler? _realUpscaler;
+    private readonly float[]? _vaeLatentsMean;
+    private readonly float[]? _vaeLatentsStd;
     private Ltx2RealVideoVaeEncoder? _realVideoVaeEncoder;
     private readonly string? _vaeDirForLazyEncoder;
     private readonly MediaDevicePreference _encoderDevicePreference;
@@ -174,14 +187,17 @@ public sealed class Ltx2GenerationPipeline : IDisposable
         Ltx2RealAudioVaeVocoder? realAudioVocoder = null,
         Ltx2RealVideoVaeEncoder? realVideoVaeEncoder = null,
         string? vaeDirForLazyEncoder = null,
-        MediaDevicePreference encoderDevicePreference = MediaDevicePreference.Auto)
+        MediaDevicePreference encoderDevicePreference = MediaDevicePreference.Auto,
+        Ltx2SpatialLatentUpscaler? realUpscaler = null,
+        float[]? vaeLatentsMean = null,
+        float[]? vaeLatentsStd = null)
     {
         ArgumentNullException.ThrowIfNull(config);
         ArgumentNullException.ThrowIfNull(dit);
         Config = config;
         DiT = dit;
         VideoDecoder = videoDecoder ?? new Ltx2VideoVaeDecoder(config.VideoVae);
-        Upsampler = upsampler ?? new Ltx2LatentUpsampler();
+        Upsampler = upsampler ?? new Ltx2LatentUpsampler(hasTrainedWeights: realUpscaler != null);
         AudioVocoder = audioVocoder ?? new Ltx2AudioVaeVocoder(config.Vocoder);
         PromptCache = new Ltx2PromptEmbedCache(promptCacheSize);
         _ownsDiT = ownsDiT;
@@ -192,6 +208,9 @@ public sealed class Ltx2GenerationPipeline : IDisposable
         _realVideoVaeEncoder = realVideoVaeEncoder;
         _vaeDirForLazyEncoder = vaeDirForLazyEncoder;
         _encoderDevicePreference = encoderDevicePreference;
+        _realUpscaler = realUpscaler;
+        _vaeLatentsMean = vaeLatentsMean;
+        _vaeLatentsStd = vaeLatentsStd;
     }
 
     /// <summary>
@@ -252,6 +271,9 @@ public sealed class Ltx2GenerationPipeline : IDisposable
         Ltx2TextConnectors? connectors = null;
         Ltx2RealVideoVaeDecoder? realVae = null;
         Ltx2RealAudioVaeVocoder? realAudio = null;
+        Ltx2SpatialLatentUpscaler? realUpscaler = null;
+        float[]? vaeLatentsMean = null;
+        float[]? vaeLatentsStd = null;
         string? lazyVaeDir = null;
         if (loadRealTextAndDecoders)
         {
@@ -260,6 +282,7 @@ public sealed class Ltx2GenerationPipeline : IDisposable
             string vaeDir = Path.Combine(modelDir, "vae");
             string aVaeDir = Path.Combine(modelDir, "audio_vae");
             string vocDir = Path.Combine(modelDir, "vocoder");
+            string upDir = Path.Combine(modelDir, "latent_upsampler");
 
             if (Directory.Exists(teDir) && File.Exists(Path.Combine(modelDir, "tokenizer", "tokenizer.json")))
             {
@@ -281,6 +304,16 @@ public sealed class Ltx2GenerationPipeline : IDisposable
                 realVae = Ltx2RealVideoVaeDecoder.LoadFromDirectory(vaeDir, cfg.VideoVae, devicePreference);
                 lazyVaeDir = vaeDir;
             }
+            if (Directory.Exists(upDir) && File.Exists(Path.Combine(upDir, "diffusion_pytorch_model.safetensors")))
+            {
+                realUpscaler = Ltx2SpatialLatentUpscaler.LoadFromDirectory(upDir, devicePreference);
+                if (Directory.Exists(vaeDir))
+                {
+                    using var vaeStatsStore = ShardedSafetensorsStore.Open(vaeDir);
+                    vaeLatentsMean = vaeStatsStore.ReadAsFloat32Array("latents_mean");
+                    vaeLatentsStd = vaeStatsStore.ReadAsFloat32Array("latents_std");
+                }
+            }
             if (Directory.Exists(aVaeDir) && Directory.Exists(vocDir))
                 realAudio = Ltx2RealAudioVaeVocoder.LoadFromDirectories(aVaeDir, vocDir, cfg.AudioVae, cfg.Vocoder, devicePreference);
         }
@@ -288,7 +321,8 @@ public sealed class Ltx2GenerationPipeline : IDisposable
         return new Ltx2GenerationPipeline(
             cfg, dit, promptCacheSize: promptCacheSize, ownsDiT: true,
             gemma3: gemma3, connectors: connectors, realVideoVae: realVae, realAudioVocoder: realAudio,
-            vaeDirForLazyEncoder: lazyVaeDir, encoderDevicePreference: devicePreference);
+            vaeDirForLazyEncoder: lazyVaeDir, encoderDevicePreference: devicePreference,
+            realUpscaler: realUpscaler, vaeLatentsMean: vaeLatentsMean, vaeLatentsStd: vaeLatentsStd);
     }
 
     /// <summary>
@@ -406,6 +440,10 @@ public sealed class Ltx2GenerationPipeline : IDisposable
         // 3. Flow-matching Euler denoising loop
         var denoiseSw = Stopwatch.StartNew();
         float[] sigmas = Ltx2Scheduler.BuildSigmas(opts.NumSteps, vFrames * vH * vW, Config.Scheduler, opts.UseDistilledSchedule);
+        DiT.BeginDenoisingSchedule(
+            sigmas.Length - 1,
+            enableFirstBlockCache: opts.EnableFirstBlockCache ? true : null,
+            threshold: opts.FirstBlockCacheThreshold);
         for (int s = 0; s < sigmas.Length - 1; s++)
         {
             DiT.PredictVelocity(
@@ -431,9 +469,45 @@ public sealed class Ltx2GenerationPipeline : IDisposable
         float[] finalVLatents = vLatents;
         int decVH = vH;
         int decVW = vW;
+        LastUpscaleMilliseconds = 0.0;
         if (opts.Upscale2x)
         {
-            finalVLatents = Upsampler.Upsample2x(vLatents, vFrames, vH, vW, Config.Transformer.InChannels);
+            var upSw = Stopwatch.StartNew();
+            int latCh = Config.Transformer.InChannels;
+            if (_realUpscaler != null)
+            {
+                if (_vaeLatentsMean != null && _vaeLatentsStd != null && _vaeLatentsMean.Length >= latCh && _vaeLatentsStd.Length >= latCh)
+                {
+                    float scale = MathF.Max(1e-6f, Config.VideoVae.ScalingFactor);
+                    float invScale = 1f / scale;
+                    var denorm = new float[vLatents.Length];
+                    int totalPos = vFrames * vH * vW;
+                    for (int p = 0; p < totalPos; p++)
+                    {
+                        int off = p * latCh;
+                        for (int ch = 0; ch < latCh; ch++)
+                            denorm[off + ch] = vLatents[off + ch] * _vaeLatentsStd[ch] * invScale + _vaeLatentsMean[ch];
+                    }
+                    float[] upDenorm = _realUpscaler.Upsample2x(denorm, vFrames, vH, vW, latCh);
+                    int upPos = vFrames * (vH * 2) * (vW * 2);
+                    finalVLatents = new float[upDenorm.Length];
+                    for (int p = 0; p < upPos; p++)
+                    {
+                        int off = p * latCh;
+                        for (int ch = 0; ch < latCh; ch++)
+                            finalVLatents[off + ch] = (upDenorm[off + ch] - _vaeLatentsMean[ch]) * scale / MathF.Max(1e-6f, _vaeLatentsStd[ch]);
+                    }
+                }
+                else
+                {
+                    finalVLatents = _realUpscaler.Upsample2x(vLatents, vFrames, vH, vW, latCh);
+                }
+            }
+            else
+            {
+                finalVLatents = Upsampler.Upsample2x(vLatents, vFrames, vH, vW, latCh);
+            }
+            LastUpscaleMilliseconds = upSw.Elapsed.TotalMilliseconds;
             decVH = vH * 2;
             decVW = vW * 2;
             outW = width * 2;
@@ -584,6 +658,7 @@ public sealed class Ltx2GenerationPipeline : IDisposable
         _realVideoVae?.Dispose();
         _realVideoVaeEncoder?.Dispose();
         _realAudioVocoder?.Dispose();
+        _realUpscaler?.Dispose();
         if (_ownsDiT)
             DiT.Dispose();
     }

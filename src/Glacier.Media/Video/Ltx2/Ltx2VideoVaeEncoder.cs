@@ -1148,7 +1148,22 @@ public sealed unsafe class Ltx2RealVideoVaeEncoder : IDisposable
     {
         MetalContext ctx = _metalCtx!;
         Ltx2MetalKernels ltx = _metalLtx!;
-        var deferredFree = new List<MetalBufferSlice>(128);
+        var deferredFree = new List<MetalBufferSlice>(32);
+
+        void FlushAndFree(MetalBufferSlice keep)
+        {
+            if (ctx.IsBatchActive)
+                ctx.EndBatchAndWait();
+            for (int i = deferredFree.Count - 1; i >= 0; i--)
+            {
+                var s = deferredFree[i];
+                if (s.ContentsPtr != keep.ContentsPtr)
+                    ctx.FreeDevice(s.ContentsPtr);
+            }
+            deferredFree.Clear();
+            if (!keep.IsEmpty)
+                deferredFree.Add(keep);
+        }
 
         MetalBufferSlice Track(MetalBufferSlice s)
         {
@@ -1184,31 +1199,34 @@ public sealed unsafe class Ltx2RealVideoVaeEncoder : IDisposable
             return sOut;
         }
 
-        // Single MTLCommandBuffer encoding the entire VAE encode pipeline:
-        // ZERO im2col, ZERO scatter, ZERO ResBlock CPU clones, ZERO intermediate sync barriers.
+        // Flush & release dead buffers per ResBlock/stage to keep peak UMA low on 32 GiB M6.
         var sFeat = AllocCopy(initFeat);
         int curC = c, curT = t, curH = h, curW = w;
 
         try
         {
-            ctx.BeginBatch();
             try
             {
+                ctx.BeginBatch();
                 sFeat = EncodeConv(sFeat, curC, curT, curH, curW, _convIn, ctx.DummySlice, addResidual: false);
                 curC = _convIn.OutC;
+                FlushAndFree(sFeat);
 
                 foreach (var db in _downBlocks)
                 {
                     foreach (var rb in db.Resnets)
                     {
+                        ctx.BeginBatch();
                         int n = curT * curH * curW;
                         var sTmp = Track(ctx.AllocateSlice((nuint)((long)curC * n * sizeof(float))));
                         ltx.PerChannelRmsNormSiluOut(sFeat, sTmp, curC, n, _normEps, applySilu: true);
                         var sY = EncodeConv(sTmp, curC, curT, curH, curW, rb.Conv1, ctx.DummySlice, addResidual: false);
                         ltx.PerChannelRmsNormSilu(sY, rb.Conv1.OutC, n, _normEps, applySilu: true);
                         sFeat = EncodeConv(sY, rb.Conv1.OutC, curT, curH, curW, rb.Conv2, sFeat, addResidual: true);
+                        FlushAndFree(sFeat);
                     }
 
+                    ctx.BeginBatch();
                     int padT = db.St - 1, pt = curT + padT, hw = curH * curW;
                     var sXp = sFeat;
                     if (padT > 0)
@@ -1222,23 +1240,26 @@ public sealed unsafe class Ltx2RealVideoVaeEncoder : IDisposable
                     var sDown = Track(ctx.AllocateSlice((nuint)((long)db.TargetOutC * outT * outH * outW * sizeof(float))));
                     ltx.Downsample3dResidual(sCx, sFeat, sDown, db.DownsamplerConv.OutC, curC, db.TargetOutC, curT, curH, curW, db.St, db.Sy, db.Sx);
                     sFeat = sDown; curC = db.TargetOutC; curT = outT; curH = outH; curW = outW;
+                    FlushAndFree(sFeat);
                 }
 
                 foreach (var rb in _midBlocks)
                 {
+                    ctx.BeginBatch();
                     int n = curT * curH * curW;
                     var sTmp = Track(ctx.AllocateSlice((nuint)((long)curC * n * sizeof(float))));
                     ltx.PerChannelRmsNormSiluOut(sFeat, sTmp, curC, n, _normEps, applySilu: true);
                     var sY = EncodeConv(sTmp, curC, curT, curH, curW, rb.Conv1, ctx.DummySlice, addResidual: false);
                     ltx.PerChannelRmsNormSilu(sY, rb.Conv1.OutC, n, _normEps, applySilu: true);
                     sFeat = EncodeConv(sY, rb.Conv1.OutC, curT, curH, curW, rb.Conv2, sFeat, addResidual: true);
+                    FlushAndFree(sFeat);
                 }
 
+                ctx.BeginBatch();
                 ltx.PerChannelRmsNormSilu(sFeat, curC, curT * curH * curW, _normEps, applySilu: true);
                 sFeat = EncodeConv(sFeat, curC, curT, curH, curW, _convOut, ctx.DummySlice, addResidual: false);
                 curC = _convOut.OutC;
-
-                ctx.EndBatchAndWait();
+                FlushAndFree(sFeat);
             }
             catch
             {
