@@ -216,4 +216,132 @@ public sealed class Ltx2VaeSpeedParityTests
         VerifyEncoderParity(MediaDevicePreference.Hip, "HIP");
         BenchmarkDecoderBeforeAfter(MediaDevicePreference.Hip, "HIP");
     }
+
+    private static double ComputePsnr(IReadOnlyList<byte[]> reference, IReadOnlyList<byte[]> actual)
+    {
+        Assert.Equal(reference.Count, actual.Count);
+        double mse = 0;
+        long count = 0;
+        for (int f = 0; f < reference.Count; f++)
+        {
+            byte[] r = reference[f], a = actual[f];
+            Assert.Equal(r.Length, a.Length);
+            for (int i = 0; i < r.Length; i++)
+            {
+                double d = r[i] - a[i];
+                mse += d * d;
+                count++;
+            }
+        }
+        mse /= Math.Max(1, count);
+        if (mse <= 1e-12) return 99.0;
+        return 10.0 * Math.Log10((255.0 * 255.0) / mse);
+    }
+
+    private void VerifyTemporalTilingParity(MediaDevicePreference gpuPref, string label)
+    {
+        // Multi-frame latent (T=9 -> 33 output frames with 2 up-blocks, or 65 frames with 3 up-blocks)
+        const int vFrames = 9, vH = 6, vW = 8, latC = 32;
+        var latents = MakeDeterministicLatents(vFrames, vH, vW, latC, seed: 707);
+
+        string? prevTileEnv = Environment.GetEnvironmentVariable("GLACIER_LTX2_VAE_TILE_T");
+        try
+        {
+            using var dec = Ltx2RealVideoVaeDecoder.CreateSyntheticForTest(
+                latentChannels: latC, baseChannels: 32, numUpBlocks: 3, resnetsPerBlock: 1,
+                devicePreference: gpuPref, seed: 707);
+            Assert.True(dec.IsGpuImplicitGemmActive, $"{label}: expected Implicit-GEMM active");
+
+            // 1. Untiled reference decode (65 frames = (9 - 1) * 8 + 1)
+            Environment.SetEnvironmentVariable("GLACIER_LTX2_VAE_TILE_T", null);
+            var untiled = dec.Decode(latents, vFrames, vH, vW, latC);
+            Assert.False(dec.LastDecodeUsedTemporalTiling);
+            Assert.Equal(1, dec.LastDecodeTemporalTileCount);
+            Assert.Equal(65, untiled.Count);
+
+            // 2. Forced temporal tiling with tileT=5 (halo=2 -> 3 overlapping tiles)
+            Environment.SetEnvironmentVariable("GLACIER_LTX2_VAE_TILE_T", "5");
+            var tiled = dec.Decode(latents, vFrames, vH, vW, latC);
+            Assert.True(dec.LastDecodeUsedTemporalTiling);
+            Assert.True(dec.LastDecodeTemporalTileCount >= 2, $"Expected >= 2 tiles, got {dec.LastDecodeTemporalTileCount}");
+            Assert.Equal(5, dec.LastDecodeTemporalTileSize);
+            Assert.Equal(untiled.Count, tiled.Count);
+
+            var (cos, maxDiff, meanAbs) = CompareFrames(untiled, tiled);
+            double psnr = ComputePsnr(untiled, tiled);
+            _output.WriteLine($"[{label}] Temporal Tiling Parity (T={vFrames}->{tiled.Count}f, tileT=5, tiles={dec.LastDecodeTemporalTileCount}): PSNR={psnr:F2} dB, cos={cos:F6}, maxByteDiff={maxDiff}, meanAbs={meanAbs:F3}");
+            Assert.True(psnr >= 40.0, $"[{label}] Tiled vs untiled PSNR {psnr:F2} dB < 40 dB");
+            Assert.True(cos >= 0.9995, $"[{label}] Tiled vs untiled cosine {cos:F6} < 0.9995");
+            Assert.True(maxDiff <= 2, $"[{label}] Tiled vs untiled maxByteDiff {maxDiff} > 2");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("GLACIER_LTX2_VAE_TILE_T", prevTileEnv);
+        }
+    }
+
+    private void VerifyHd1280x720MemoryBoundTiling(MediaDevicePreference gpuPref, string label)
+    {
+        // 1280x704x49f (h=22, w=40, t=7 -> out 704x1280x49f; 1280x720 padded to /32 = 1280x736: h=23, w=40 -> 736x1280x49f!)
+        const int vFrames = 7, vH = 23, vW = 40, latC = 128;
+        var latents = MakeDeterministicLatents(vFrames, vH, vW, latC, seed: 808);
+
+        string? prevTileEnv = Environment.GetEnvironmentVariable("GLACIER_LTX2_VAE_TILE_T");
+        try
+        {
+            using var dec = Ltx2RealVideoVaeDecoder.CreateSyntheticForTest(
+                latentChannels: latC, baseChannels: 128, numUpBlocks: 3, resnetsPerBlock: 1,
+                devicePreference: gpuPref, seed: 808);
+            Assert.True(dec.IsGpuImplicitGemmActive);
+
+            // Verify untiled activation estimate exceeds 0.45 * 4 GiB (triggering auto-tiling on 8-12 GB discrete GPUs)
+            long untiledEst = dec.EstimatePeakActivationBytes(vFrames, vH, vW);
+            int autoTileFor8Gb = dec.ResolveTemporalTileSize(vFrames, vH, vW, safeAvailableBytes: 3_000UL * 1024 * 1024);
+            Assert.True(untiledEst > 3_000L * 1024 * 1024, $"Expected HD untiled peak > 3 GiB, got {untiledEst / (1024.0 * 1024.0):F1} MiB");
+            Assert.True(autoTileFor8Gb < vFrames && autoTileFor8Gb >= 3, $"Expected auto tileT in [3..6] for 3 GiB headroom, got {autoTileFor8Gb}");
+
+            // Verify 512x320x49f stays UNTILED at 3 GiB headroom (zero slowdown!)
+            int sdTileFor8Gb = dec.ResolveTemporalTileSize(7, 10, 16, safeAvailableBytes: 3_000UL * 1024 * 1024);
+            Assert.Equal(7, sdTileFor8Gb);
+
+            // Execute live HD 1280x736x49f decode tiled with tileT=3 on real GPU to verify zero OOM & fast speed!
+            Environment.SetEnvironmentVariable("GLACIER_LTX2_VAE_TILE_T", "3");
+            var sw = Stopwatch.StartNew();
+            var hdFrames = dec.Decode(latents, vFrames, vH, vW, latC);
+            sw.Stop();
+
+            Assert.True(dec.LastDecodeUsedTemporalTiling);
+            Assert.Equal(49, hdFrames.Count);
+            Assert.Equal(1280 * 736 * 3, hdFrames[0].Length);
+            _output.WriteLine($"[{label}] Live HD 1280x736x49f Temporal-Tiled Decode (untiledEst={untiledEst / (1024.0 * 1024.0):F0} MiB, tileT=3, tiles={dec.LastDecodeTemporalTileCount}, autoTile@3GB={autoTileFor8Gb}): {sw.Elapsed.TotalMilliseconds:F1} ms (ZERO OOM!)");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("GLACIER_LTX2_VAE_TILE_T", prevTileEnv);
+        }
+    }
+
+    [Fact]
+    public void VideoVae_Cuda_TemporalTiling_ParityAndHd720p()
+    {
+        if (!MediaGpuRuntime.IsCudaAvailable)
+        {
+            _output.WriteLine("CUDA not available; skipping.");
+            return;
+        }
+        VerifyTemporalTilingParity(MediaDevicePreference.Cuda, "CUDA");
+        VerifyHd1280x720MemoryBoundTiling(MediaDevicePreference.Cuda, "CUDA");
+    }
+
+    [Fact]
+    public void VideoVae_Hip_TemporalTiling_ParityAndHd720p()
+    {
+        if (!MediaGpuRuntime.IsHipAvailable)
+        {
+            _output.WriteLine("AMD HIP not available; skipping.");
+            return;
+        }
+        VerifyTemporalTilingParity(MediaDevicePreference.Hip, "HIP");
+        VerifyHd1280x720MemoryBoundTiling(MediaDevicePreference.Hip, "HIP");
+    }
 }

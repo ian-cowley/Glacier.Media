@@ -6,6 +6,8 @@ using System.IO;
 using System.Runtime.InteropServices;
 using Glacier.Inference.Gguf;
 using Glacier.Inference.Gpu;
+using Glacier.Media.Image;
+using Glacier.Media.Video;
 using Glacier.Media.Video.Ltx2;
 using Xunit;
 using Xunit.Abstractions;
@@ -385,6 +387,140 @@ public sealed unsafe class Ltx2Metal4OptimizationTests
                 ctx.FreeDevice(sYNT.ContentsPtr);
             }
         }
+    }
+
+    [Fact]
+    public void RealLtx2_MetalM6_T2V_And_I2V_EndToEnd()
+    {
+        if (!OperatingSystem.IsMacOS())
+            return;
+        string? ltx2Dir = Environment.GetEnvironmentVariable("GLACIER_LTX2_DIR");
+        string? outDir = Environment.GetEnvironmentVariable("GLACIER_LTX2_M6_OUT_DIR");
+        if (string.IsNullOrWhiteSpace(ltx2Dir) || string.IsNullOrWhiteSpace(outDir) || !Directory.Exists(ltx2Dir))
+            return;
+
+        Directory.CreateDirectory(outDir);
+        string cachePath = Environment.GetEnvironmentVariable("GLACIER_LTX2_CACHE_PATH")
+            ?? Path.Combine(ltx2Dir, "ltx2_19b_distilled.ltx2q4k");
+        string gemmaCache = Environment.GetEnvironmentVariable("GLACIER_LTX2_GEMMA_CACHE_PATH")
+            ?? Path.Combine(ltx2Dir, "gemma3_12b_text.gemma3q4k");
+        string? inputPng = Environment.GetEnvironmentVariable("GLACIER_LTX2_I2V_INPUT_PNG");
+
+        var sw = Stopwatch.StartNew();
+        using var pipe = Ltx2GenerationPipeline.LoadFromDirectory(
+            ltx2Dir,
+            Ltx2WeightPrecision.Q4_K,
+            devicePreference: MediaDevicePreference.Metal,
+            slabCachePath: cachePath,
+            loadRealTextAndDecoders: true,
+            gemmaCachePath: gemmaCache);
+        long loadMs = sw.ElapsedMilliseconds;
+
+        Assert.Equal("Metal", pipe.ActiveBackend);
+        Assert.True(pipe.DiT.IsMetalZeroCopyMmapActive, "Expected zero-copy newBufferWithBytesNoCopy mmap active for 19B LTX-2 DiT on M6.");
+        Assert.True(pipe.HasTrainedTextEncoder, "Expected real Gemma 3 12B + Connectors loaded.");
+        Assert.True(pipe.HasTrainedDecoders, "Expected real Video VAE + Audio VAE + Vocoder loaded.");
+        _output.WriteLine($"[M6 Real] Loaded in {loadMs} ms | DiT={pipe.ActiveBackend} ({pipe.DiT.GpuDeviceName}) ZeroCopyMmap={pipe.DiT.IsMetalZeroCopyMmapActive} | Conn={pipe.ConnectorsBackend} | Audio={pipe.AudioVocoderBackend} | VaeGpu={pipe.IsVideoVaeGpuIm2ColActive}");
+
+        // 1. T2V (512x320, 2.0 s, 24 fps, 49 frames, 8-step distilled)
+        const string t2vPrompt = "A cinematic close-up of a glowing cyan server rack in a dark modern data center with soft rain tapping against a glass window, gentle camera dolly in, realistic lighting, crisp mechanical fan hum and rain audio";
+        var t2vOpts = new Ltx2GenerationOptions
+        {
+            Width = 512,
+            Height = 320,
+            DurationSec = 2.0f,
+            Fps = 24,
+            NumSteps = 8,
+            Seed = 42,
+            Upscale2x = false,
+            UseDistilledSchedule = true,
+            PromptTokenCount = 128,
+            WeightPrecision = Ltx2WeightPrecision.Q4_K,
+            DevicePreference = MediaDevicePreference.Metal
+        };
+
+        sw.Restart();
+        VideoGenerationResult t2vRes = pipe.Generate(t2vPrompt, t2vOpts);
+        long t2vTotalMs = sw.ElapsedMilliseconds;
+        t2vRes.SaveMp4(Path.Combine(outDir, "m6_t2v.mp4"));
+        t2vRes.SaveWav(Path.Combine(outDir, "m6_t2v.wav"));
+        SaveAndLogFrames("T2V", "m6_t2v", t2vRes, outDir);
+        LogAudio("T2V", t2vRes);
+        _output.WriteLine($"[M6 T2V] LoadMs={loadMs} | GemmaMs={pipe.LastGemmaEncodeMilliseconds:F1} | ConnMs={pipe.LastConnectorsMilliseconds:F1} | EncodeMs={pipe.LastEncodeMilliseconds:F1} | DenoiseMs={pipe.LastDenoiseMilliseconds:F1} | VidDecMs={pipe.LastVideoDecodeMilliseconds:F1} | AudDecMs={pipe.LastAudioDecodeMilliseconds:F1} | DecodeMs={pipe.LastDecodeMilliseconds:F1} | TotalGenMs={t2vTotalMs} | WorkingSet={Environment.WorkingSet / 1048576.0:F1} MB");
+
+        // 2. I2V (when input PNG provided)
+        if (!string.IsNullOrWhiteSpace(inputPng) && File.Exists(inputPng))
+        {
+            var (rgb, inW, inH) = ImageDecoder.Load(inputPng);
+            const string i2vPrompt = "Slow cinematic camera zoom into the glowing cyan server rack as LEDs pulse subtly and soft rain streaks down the dark glass window, crisp fan hum and gentle rain audio";
+            var i2vOpts = new Ltx2GenerationOptions
+            {
+                Width = 512,
+                Height = 320,
+                DurationSec = 2.0f,
+                Fps = 24,
+                NumSteps = 8,
+                Seed = 77,
+                Upscale2x = false,
+                UseDistilledSchedule = true,
+                PromptTokenCount = 128,
+                WeightPrecision = Ltx2WeightPrecision.Q4_K,
+                DevicePreference = MediaDevicePreference.Metal,
+                FirstFrameRgb = rgb,
+                FirstFrameWidth = inW,
+                FirstFrameHeight = inH,
+                ConditioningStrength = 1.0f
+            };
+
+            sw.Restart();
+            VideoGenerationResult i2vRes = pipe.Generate(i2vPrompt, i2vOpts);
+            long i2vTotalMs = sw.ElapsedMilliseconds;
+            i2vRes.SaveMp4(Path.Combine(outDir, "m6_i2v.mp4"));
+            i2vRes.SaveWav(Path.Combine(outDir, "m6_i2v.wav"));
+            SaveAndLogFrames("I2V", "m6_i2v", i2vRes, outDir);
+            LogAudio("I2V", i2vRes);
+            _output.WriteLine($"[M6 I2V] ImgEncMs={pipe.LastImageEncodeMilliseconds:F1} | GemmaMs={pipe.LastGemmaEncodeMilliseconds:F1} | ConnMs={pipe.LastConnectorsMilliseconds:F1} | EncodeMs={pipe.LastEncodeMilliseconds:F1} | DenoiseMs={pipe.LastDenoiseMilliseconds:F1} | VidDecMs={pipe.LastVideoDecodeMilliseconds:F1} | AudDecMs={pipe.LastAudioDecodeMilliseconds:F1} | DecodeMs={pipe.LastDecodeMilliseconds:F1} | TotalGenMs={i2vTotalMs} | WorkingSet={Environment.WorkingSet / 1048576.0:F1} MB");
+        }
+    }
+
+    private void SaveAndLogFrames(string tag, string prefix, VideoGenerationResult res, string outDir)
+    {
+        int[] keyIdx = [0, res.Frames.Count / 2, res.Frames.Count - 1];
+        foreach (int fi in keyIdx)
+        {
+            byte[] rgb = res.Frames[fi];
+            string path = Path.Combine(outDir, $"{prefix}_frame_{fi:D2}.png");
+            PngWriter.SavePng24(path, rgb, res.Width, res.Height);
+            byte mn = 255, mx = 0;
+            double sum = 0, sumSq = 0;
+            for (int i = 0; i < rgb.Length; i++)
+            {
+                byte v = rgb[i];
+                if (v < mn) mn = v;
+                if (v > mx) mx = v;
+                sum += v;
+                sumSq += (double)v * v;
+            }
+            double mean = sum / rgb.Length;
+            double std = Math.Sqrt(Math.Max(0.0, sumSq / rgb.Length - mean * mean));
+            _output.WriteLine($"[M6 {tag}] {prefix}_frame_{fi:D2}.png: min={mn} max={mx} mean={mean:F2} std={std:F2}");
+            Assert.True(std > 2.0, $"[{tag}] Frame {fi} looks flat/degenerate (std={std:F2})");
+        }
+    }
+
+    private void LogAudio(string tag, VideoGenerationResult res)
+    {
+        float[] pcm = res.AudioSamples ?? [];
+        double sumSq = 0, peak = 0;
+        for (int i = 0; i < pcm.Length; i++)
+        {
+            double a = Math.Abs(pcm[i]);
+            if (a > peak) peak = a;
+            sumSq += a * a;
+        }
+        double rms = pcm.Length > 0 ? Math.Sqrt(sumSq / pcm.Length) : 0;
+        _output.WriteLine($"[M6 {tag}] Audio: samples={pcm.Length} sr={res.AudioSampleRate} ch={res.AudioChannels} rms={rms:F4} peak={peak:F4}");
+        Assert.True(res.HasAudio && pcm.Length > 0 && peak > 1e-4);
     }
 
     private static MetalBufferSlice AllocCopy(MetalContext ctx, float[] data)

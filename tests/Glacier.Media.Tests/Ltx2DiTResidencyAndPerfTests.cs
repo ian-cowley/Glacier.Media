@@ -464,6 +464,13 @@ public sealed class Ltx2DiTResidencyAndPerfTests
         return max;
     }
 
+    private static double Norm(float[] a)
+    {
+        double s = 0;
+        for (int i = 0; i < a.Length; i++) s += (double)a[i] * a[i];
+        return Math.Sqrt(s);
+    }
+
     [CudaFact(requireModel: false)]
     public void Ltx2DiT_CaptionProjectionCache_ReusesAcrossStepsAndInvalidatesOnMutation_Cuda()
     {
@@ -489,5 +496,201 @@ public sealed class Ltx2DiTResidencyAndPerfTests
         vCtx[0] += 5.0f;
         dit.PredictVelocity(vLat, 2, 4, 4, aLat, 32, 0.5f, vCtx, 32, aCtx, 32, outV3, outA3);
         Assert.True(MaxAbsDiff(outV1, outV3) > 1e-4f, "Expected in-place prompt mutation to invalidate caption cache.");
+    }
+
+    [Fact]
+    public void FirstBlockCache_DefaultOffOn8StepDistilled_AndResetsCleanly_Cpu()
+    {
+        var cfg = Ltx2ModelConfig.CreateTinyForTest(
+            numLayers: 4, videoHeads: 4, videoHeadDim: 32, audioHeads: 4, audioHeadDim: 16, captionDim: 64, latentChannels: 16).Transformer;
+        var vLat = MakeRamp(2 * 2 * 2 * cfg.InChannels, 0.1f);
+        var aLat = MakeRamp(8 * cfg.AudioInChannels, -0.1f);
+        var vCtx = MakeRamp(8 * cfg.CaptionChannels, 0.05f);
+        var aCtx = MakeRamp(8 * cfg.CaptionChannels, 0.05f);
+
+        using var baseDit = Ltx2DiT.CreateSyntheticForTest(cfg, seed: 33, Ltx2WeightPrecision.Q8_0, MediaDevicePreference.Cpu);
+        using var fbDit = Ltx2DiT.CreateSyntheticForTest(cfg, seed: 33, Ltx2WeightPrecision.Q8_0, MediaDevicePreference.Cpu);
+
+        // Default OFF on 8-step distilled schedule
+        fbDit.BeginDenoisingSchedule(totalSteps: 8);
+        Assert.False(fbDit.IsFirstBlockCacheEnabled);
+
+        var baseV = new float[vLat.Length]; var baseA = new float[aLat.Length];
+        var fbV = new float[vLat.Length]; var fbA = new float[aLat.Length];
+        float[] sigmas = [1.0f, 0.99375f, 0.9875f, 0.98125f, 0.975f, 0.909375f, 0.725f, 0.421875f];
+        for (int s = 0; s < 8; s++)
+        {
+            baseDit.PredictVelocity(vLat, 2, 2, 2, aLat, 8, sigmas[s], vCtx, 8, aCtx, 8, baseV, baseA);
+            fbDit.PredictVelocity(vLat, 2, 2, 2, aLat, 8, sigmas[s], vCtx, 8, aCtx, 8, fbV, fbA);
+            Assert.Equal(0.0f, MaxAbsDiff(baseV, fbV));
+            Assert.Equal(0.0f, MaxAbsDiff(baseA, fbA));
+        }
+        Assert.Equal(0, fbDit.FirstBlockCacheHits);
+
+        // Explicit enable on 20-step smooth schedule: verify hits, protected end steps, and prompt-change reset
+        fbDit.BeginDenoisingSchedule(totalSteps: 20, enableFirstBlockCache: true, threshold: 0.05f, maxConsecutiveSkips: 2);
+        Assert.True(fbDit.IsFirstBlockCacheEnabled);
+
+        int hits = 0;
+        for (int s = 0; s < 20; s++)
+        {
+            float t = 1.0f - s * 0.002f; // Very smooth trajectory
+            fbDit.PredictVelocity(vLat, 2, 2, 2, aLat, 8, t, vCtx, 8, aCtx, 8, fbV, fbA);
+            if (s == 0 || s >= 18)
+                Assert.False(fbDit.LastFirstBlockCacheHit, $"Protected step {s} must never be skipped.");
+            if (fbDit.LastFirstBlockCacheHit) hits++;
+        }
+        Assert.True(hits >= 10, $"Expected >= 10 FBCache hits on smooth 20-step CPU trajectory, got {hits}.");
+
+        // Mutating prompt must auto-invalidate cache so next step runs full compute
+        vCtx[0] += 3.0f;
+        fbDit.PredictVelocity(vLat, 2, 2, 2, aLat, 8, 0.96f, vCtx, 8, aCtx, 8, fbV, fbA);
+        Assert.False(fbDit.LastFirstBlockCacheHit, "Prompt mutation must invalidate FBCache.");
+
+        // Explicit reset clears counters & cache
+        fbDit.ResetFirstBlockCache();
+        Assert.Equal(0, fbDit.FirstBlockCacheHits);
+        Assert.Equal(0, fbDit.FirstBlockCacheEvaluations);
+    }
+
+    [CudaFact(requireModel: false)]
+    public void FirstBlockCache_20StepSmoothTrajectory_SavesComputeAndPreservesParity_Cuda()
+        => VerifyFirstBlockCache20Step(MediaDevicePreference.Cuda, "Cuda");
+
+    [HipFact]
+    public void FirstBlockCache_20StepSmoothTrajectory_SavesComputeAndPreservesParity_Hip()
+        => VerifyFirstBlockCache20Step(MediaDevicePreference.Hip, "Hip");
+
+    private void VerifyFirstBlockCache20Step(MediaDevicePreference pref, string label)
+    {
+        var cfg = Ltx2ModelConfig.CreateTinyForTest(
+            numLayers: 6, videoHeads: 8, videoHeadDim: 128, audioHeads: 8, audioHeadDim: 64, captionDim: 512, latentChannels: 16).Transformer;
+
+        var vInit = MakeRamp(2 * 4 * 4 * cfg.InChannels, 0.1f);
+        var aInit = MakeRamp(32 * cfg.AudioInChannels, -0.15f);
+        var vCtx = MakeRamp(32 * cfg.CaptionChannels, 0.05f);
+        var aCtx = MakeRamp(32 * cfg.CaptionChannels, 0.08f);
+
+        const int steps = 20;
+        using var baseDit = Ltx2DiT.CreateSyntheticForTest(cfg, seed: 123, Ltx2WeightPrecision.Q4_K, pref);
+        using var fbDit = Ltx2DiT.CreateSyntheticForTest(cfg, seed: 123, Ltx2WeightPrecision.Q4_K, pref);
+
+        baseDit.BeginDenoisingSchedule(steps, enableFirstBlockCache: false);
+        fbDit.BeginDenoisingSchedule(steps, enableFirstBlockCache: true, threshold: 0.05f, maxConsecutiveSkips: 2);
+
+        var bv = (float[])vInit.Clone(); var ba = (float[])aInit.Clone();
+        var fv = (float[])vInit.Clone(); var fa = (float[])aInit.Clone();
+        var bVelV = new float[bv.Length]; var bVelA = new float[ba.Length];
+        var fVelV = new float[fv.Length]; var fVelA = new float[fa.Length];
+
+        int maxRun = 0, curRun = 0;
+        for (int s = 0; s < steps; s++)
+        {
+            float t = 1.0f - (s / (float)steps) * 0.08f; // Smooth flow trajectory across 20 steps
+            baseDit.PredictVelocity(bv, 2, 4, 4, ba, 32, t, vCtx, 32, aCtx, 32, bVelV, bVelA);
+            fbDit.PredictVelocity(fv, 2, 4, 4, fa, 32, t, vCtx, 32, aCtx, 32, fVelV, fVelA);
+
+            if (s == 0 || s >= steps - 2)
+                Assert.False(fbDit.LastFirstBlockCacheHit, $"[{label}] Protected step {s} must not be skipped.");
+
+            if (fbDit.LastFirstBlockCacheHit)
+            {
+                curRun++;
+                if (curRun > maxRun) maxRun = curRun;
+            }
+            else
+            {
+                curRun = 0;
+            }
+
+            // Advance with realistic small relative step (0.5% of latent norm per step)
+            float dtV = 0.005f * (float)(Norm(bv) / Math.Max(1e-6, Norm(bVelV)));
+            float dtA = 0.005f * (float)(Norm(ba) / Math.Max(1e-6, Norm(bVelA)));
+            for (int i = 0; i < bv.Length; i++) { bv[i] += bVelV[i] * dtV; fv[i] += fVelV[i] * dtV; }
+            for (int i = 0; i < ba.Length; i++) { ba[i] += bVelA[i] * dtA; fa[i] += fVelA[i] * dtA; }
+        }
+
+        long baseBlocks = baseDit.BlocksServedFromVram + baseDit.BlocksStreamedOverPcie;
+        long fbBlocks = fbDit.BlocksServedFromVram + fbDit.BlocksStreamedOverPcie;
+        double savedPct = 100.0 * (baseBlocks - fbBlocks) / Math.Max(1, baseBlocks);
+        double cosV = Cosine(bv, fv);
+        double cosA = Cosine(ba, fa);
+
+        _output.WriteLine($"[{label} FBCache 20-step] hits={fbDit.FirstBlockCacheHits}/{fbDit.FirstBlockCacheEvaluations} maxRun={maxRun} blocks={fbBlocks}/{baseBlocks} (saved {savedPct:F1}%) cosV={cosV:F6} cosA={cosA:F6}");
+
+        Assert.True(maxRun <= 2, $"[{label}] maxConsecutiveSkips=2 violated: maxRun={maxRun}");
+        Assert.True(fbDit.FirstBlockCacheHits > 0, $"[{label}] Expected FBCache hits on smooth 20-step trajectory.");
+        Assert.True(savedPct >= 35.0, $"[{label}] Expected >=35% block savings, got {savedPct:F1}%");
+        Assert.True(cosV >= 0.99, $"[{label}] FBCache video cosine too low: {cosV:F6}");
+        Assert.True(cosA >= 0.99, $"[{label}] FBCache audio cosine too low: {cosA:F6}");
+
+        // Verify prompt change invalidates cache cleanly
+        vCtx[0] += 4.0f;
+        fbDit.PredictVelocity(fv, 2, 4, 4, fa, 32, 0.9f, vCtx, 32, aCtx, 32, fVelV, fVelA);
+        Assert.False(fbDit.LastFirstBlockCacheHit, $"[{label}] Expected prompt change to invalidate FBCache.");
+    }
+
+    [CudaFact(requireModel: false)]
+    public void SageAttention2_InVram2048Tokens_ParityAndPerf_Cuda()
+        => VerifySageAttention2(MediaDevicePreference.Cuda, "Cuda");
+
+    [HipFact]
+    public void SageAttention2_InVram2048Tokens_ParityAndPerf_Hip()
+        => VerifySageAttention2(MediaDevicePreference.Hip, "Hip");
+
+    private void VerifySageAttention2(MediaDevicePreference pref, string label)
+    {
+        var cfg = Ltx2ModelConfig.CreateTinyForTest(
+            numLayers: 2, videoHeads: 8, videoHeadDim: 128, audioHeads: 8, audioHeadDim: 64, captionDim: 512, latentChannels: 16).Transformer;
+
+        // 8 x 16 x 16 = 2,048 video tokens (exact auto-enable threshold for HD / 2x-upscaled clips)
+        const int vF = 8, vH = 16, vW = 16, aF = 32, txtTok = 16;
+        var vLat = MakeRamp(vF * vH * vW * cfg.InChannels, 0.1f);
+        var aLat = MakeRamp(aF * cfg.AudioInChannels, -0.15f);
+        var vCtx = MakeRamp(txtTok * cfg.CaptionChannels, 0.05f);
+        var aCtx = MakeRamp(txtTok * cfg.CaptionChannels, 0.08f);
+
+        string? prevSage = Environment.GetEnvironmentVariable("GLACIER_LTX2_SAGE_ATTN");
+        try
+        {
+            Environment.SetEnvironmentVariable("GLACIER_LTX2_SAGE_ATTN", null);
+            using var defaultDit = Ltx2DiT.CreateSyntheticForTest(cfg, seed: 141, Ltx2WeightPrecision.Q4_K, pref);
+            Assert.True(defaultDit.IsSageAttention2Available, $"[{label}] Expected SageAttention2 kernels in loaded module.");
+            // Default stays OFF (tiled FlashAttention BR=32 beats current 1-query/CTA dp4a kernel at vTokens=2048).
+            Assert.False(defaultDit.IsSageAttention2EnabledFor(1120, 128), $"[{label}] 512x320 (vTokens=1120) must keep FlashAttention.");
+            Assert.False(defaultDit.IsSageAttention2EnabledFor(2048, 128), $"[{label}] Default should keep FlashAttention until dp4a kernel uses multi-query tiling.");
+
+            // Measure FlashAttention baseline (default)
+            var flashV = new float[vLat.Length]; var flashA = new float[aLat.Length];
+            defaultDit.PredictVelocity(vLat, vF, vH, vW, aLat, aF, 0.5f, vCtx, txtTok, aCtx, txtTok, flashV, flashA);
+            var sw = Stopwatch.StartNew();
+            for (int i = 0; i < 3; i++)
+                defaultDit.PredictVelocity(vLat, vF, vH, vW, aLat, aF, 0.5f, vCtx, txtTok, aCtx, txtTok, flashV, flashA);
+            double flashMs = sw.Elapsed.TotalMilliseconds / 3.0;
+
+            // Measure opt-in in-VRAM SageAttention2 (GLACIER_LTX2_SAGE_ATTN=1, graph-capturable)
+            Environment.SetEnvironmentVariable("GLACIER_LTX2_SAGE_ATTN", "1");
+            Assert.True(defaultDit.IsSageAttention2EnabledFor(2048, 128));
+            using var sageDit = Ltx2DiT.CreateSyntheticForTest(cfg, seed: 141, Ltx2WeightPrecision.Q4_K, pref);
+            var sageV = new float[vLat.Length]; var sageA = new float[aLat.Length];
+            sageDit.PredictVelocity(vLat, vF, vH, vW, aLat, aF, 0.5f, vCtx, txtTok, aCtx, txtTok, sageV, sageA);
+            sw.Restart();
+            for (int i = 0; i < 3; i++)
+                sageDit.PredictVelocity(vLat, vF, vH, vW, aLat, aF, 0.5f, vCtx, txtTok, aCtx, txtTok, sageV, sageA);
+            double sageMs = sw.Elapsed.TotalMilliseconds / 3.0;
+
+            double cosV = Cosine(flashV, sageV);
+            double cosA = Cosine(flashA, sageA);
+            float maxV = MaxAbsDiff(flashV, sageV);
+            float maxA = MaxAbsDiff(flashA, sageA);
+            _output.WriteLine($"[{label} SageAttn2 vTokens=2048] flash={flashMs:F2} ms | sage={sageMs:F2} ms | cosV={cosV:F6} cosA={cosA:F6} maxV={maxV:E3} maxA={maxA:E3}");
+
+            Assert.True(cosV >= 0.998, $"[{label}] SageAttention2 video cosine too low: {cosV:F6}");
+            Assert.True(cosA >= 0.998, $"[{label}] SageAttention2 audio cosine too low: {cosA:F6}");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("GLACIER_LTX2_SAGE_ATTN", prevSage);
+        }
     }
 }

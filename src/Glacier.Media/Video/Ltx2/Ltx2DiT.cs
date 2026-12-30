@@ -384,6 +384,28 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
     private int _cachedATxtTok;
     private float[]? _cachedATxtOut;
 
+    // Dual-Stream First-Block Cache (FBCache) — strictly OFF by default on 8-step distilled schedules.
+    private bool _fbEnabled;
+    private float _fbThreshold = 0.05f;
+    private int _fbMaxConsecutiveSkips = 2;
+    private int _fbProtectedInitialSteps = 1;
+    private int _fbProtectedFinalSteps = 2;
+    private int _fbTotalSteps;
+    private int _fbStepIndex;
+    private int _fbConsecutiveSkips;
+    private bool _fbHasCache;
+    private float[]? _fbRefRv0, _fbRefRa0, _fbDeltaV, _fbDeltaA;
+    private float[]? _fbScratchVB0, _fbScratchAB0;
+    private float[]? _fbCachedVTxtRef, _fbCachedATxtRef;
+    private int _fbCachedVTokens, _fbCachedAFrames, _fbCachedNumVTxt, _fbCachedNumATxt;
+
+    public bool IsFirstBlockCacheEnabled => _fbEnabled;
+    public float FirstBlockCacheThreshold => _fbThreshold;
+    public int FirstBlockCacheHits { get; private set; }
+    public int FirstBlockCacheEvaluations { get; private set; }
+    public bool LastFirstBlockCacheHit { get; private set; }
+    public float LastFirstBlockDrift { get; private set; }
+
     // Dual-vendor GPU state (CUDA + ROCm/HIP)
     private MediaGpuRuntime? _gpu;
     private AsyncBlockStreamer? _streamer;
@@ -460,6 +482,241 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
         _audioCaGate = audioCaGate;
 
         TryInitGpu(devicePreference);
+
+        // Optional env opt-in for Dual-Stream First-Block Cache (never active by default).
+        if (string.Equals(Environment.GetEnvironmentVariable("GLACIER_LTX2_FBCACHE"), "1", StringComparison.Ordinal))
+        {
+            float envRdt = 0.05f;
+            if (float.TryParse(Environment.GetEnvironmentVariable("GLACIER_LTX2_FBCACHE_RDT"), System.Globalization.CultureInfo.InvariantCulture, out float parsed) && parsed >= 0f)
+                envRdt = parsed;
+            ConfigureFirstBlockCache(enabled: true, threshold: envRdt);
+        }
+    }
+
+    /// <summary>
+    /// Configures Dual-Stream First-Block Cache (FBCache) explicitly and resets cached step state.
+    /// Step 0 and the final <paramref name="protectedFinalSteps"/> steps are always protected when
+    /// <paramref name="totalSteps"/> is provided.
+    /// </summary>
+    public void ConfigureFirstBlockCache(
+        bool enabled,
+        float threshold = 0.05f,
+        int maxConsecutiveSkips = 2,
+        int totalSteps = 0,
+        int protectedInitialSteps = 1,
+        int protectedFinalSteps = 2)
+    {
+        if (threshold < 0f || !float.IsFinite(threshold))
+            throw new ArgumentOutOfRangeException(nameof(threshold), "Threshold must be finite and >= 0.");
+        if (maxConsecutiveSkips < 0)
+            throw new ArgumentOutOfRangeException(nameof(maxConsecutiveSkips));
+
+        ResetFirstBlockCache();
+        _fbEnabled = enabled;
+        _fbThreshold = threshold;
+        _fbMaxConsecutiveSkips = maxConsecutiveSkips;
+        _fbTotalSteps = Math.Max(0, totalSteps);
+        _fbProtectedInitialSteps = Math.Max(0, protectedInitialSteps);
+        _fbProtectedFinalSteps = Math.Max(0, protectedFinalSteps);
+    }
+
+    /// <summary>
+    /// Resets First-Block Cache for a new denoising schedule. When <paramref name="enableFirstBlockCache"/>
+    /// is <see langword="null"/>, FBCache stays strictly OFF for schedules with fewer than 16 steps.
+    /// </summary>
+    public void BeginDenoisingSchedule(
+        int totalSteps,
+        bool? enableFirstBlockCache = null,
+        float? threshold = null,
+        int maxConsecutiveSkips = 2)
+    {
+        bool shouldEnable = enableFirstBlockCache ?? (totalSteps >= 16 && _fbEnabled);
+        ConfigureFirstBlockCache(
+            enabled: shouldEnable,
+            threshold: threshold ?? _fbThreshold,
+            maxConsecutiveSkips: maxConsecutiveSkips,
+            totalSteps: totalSteps,
+            protectedInitialSteps: 1,
+            protectedFinalSteps: 2);
+    }
+
+    /// <summary>
+    /// Clears all First-Block Cache residual snapshots and counters.
+    /// </summary>
+    public void ResetFirstBlockCache()
+    {
+        _fbHasCache = false;
+        _fbStepIndex = 0;
+        _fbConsecutiveSkips = 0;
+        _fbCachedVTxtRef = null;
+        _fbCachedATxtRef = null;
+        _fbCachedVTokens = 0;
+        _fbCachedAFrames = 0;
+        _fbCachedNumVTxt = 0;
+        _fbCachedNumATxt = 0;
+        _fbRefRv0 = null;
+        _fbRefRa0 = null;
+        _fbDeltaV = null;
+        _fbDeltaA = null;
+        FirstBlockCacheHits = 0;
+        FirstBlockCacheEvaluations = 0;
+        LastFirstBlockCacheHit = false;
+        LastFirstBlockDrift = 0f;
+    }
+
+    private void PrepareFirstBlockCacheForStep(int vTokens, int aFrames, float[] vTxt, int numVTxt, float[] aTxt, int numATxt)
+    {
+        if (!_fbEnabled) return;
+        bool shapeOrPromptChanged =
+            _fbCachedVTokens != vTokens ||
+            _fbCachedAFrames != aFrames ||
+            _fbCachedNumVTxt != numVTxt ||
+            _fbCachedNumATxt != numATxt ||
+            !ReferenceEquals(_fbCachedVTxtRef, vTxt) ||
+            !ReferenceEquals(_fbCachedATxtRef, aTxt);
+
+        if (shapeOrPromptChanged)
+        {
+            _fbHasCache = false;
+            _fbConsecutiveSkips = 0;
+            _fbStepIndex = 0;
+            _fbCachedVTokens = vTokens;
+            _fbCachedAFrames = aFrames;
+            _fbCachedNumVTxt = numVTxt;
+            _fbCachedNumATxt = numATxt;
+            _fbCachedVTxtRef = vTxt;
+            _fbCachedATxtRef = aTxt;
+        }
+    }
+
+    private bool IsFirstBlockCacheStepProtected()
+    {
+        if (_fbStepIndex < _fbProtectedInitialSteps)
+            return true;
+        if (_fbTotalSteps > 0 && _fbStepIndex >= _fbTotalSteps - _fbProtectedFinalSteps)
+            return true;
+        return false;
+    }
+
+    private bool CanAttemptFirstBlockCacheSkip()
+        => _fbEnabled && Config.NumLayers >= 2 && _fbHasCache && _fbConsecutiveSkips < _fbMaxConsecutiveSkips && !IsFirstBlockCacheStepProtected();
+
+    private bool TryEvaluateFirstBlockCache(
+        ReadOnlySpan<float> vXIn, ReadOnlySpan<float> vXB0,
+        ReadOnlySpan<float> aXIn, ReadOnlySpan<float> aXB0)
+    {
+        if (!CanAttemptFirstBlockCacheSkip() || _fbRefRv0 == null || _fbRefRa0 == null)
+        {
+            LastFirstBlockCacheHit = false;
+            return false;
+        }
+
+        float dv = ComputeRelativeL1ResidualDrift(vXIn, vXB0, _fbRefRv0);
+        float da = ComputeRelativeL1ResidualDrift(aXIn, aXB0, _fbRefRa0);
+        float drift = MathF.Max(dv, da);
+        FirstBlockCacheEvaluations++;
+        LastFirstBlockDrift = drift;
+
+        if (drift <= _fbThreshold)
+        {
+            LastFirstBlockCacheHit = true;
+            FirstBlockCacheHits++;
+            _fbConsecutiveSkips++;
+            return true;
+        }
+
+        LastFirstBlockCacheHit = false;
+        return false;
+    }
+
+    private void ApplyCachedTailResidual(Span<float> vX, Span<float> aX)
+    {
+        AddInPlaceSimd(vX, _fbDeltaV!);
+        AddInPlaceSimd(aX, _fbDeltaA!);
+    }
+
+    private void UpdateFirstBlockCache(
+        ReadOnlySpan<float> vXIn, ReadOnlySpan<float> vXB0, ReadOnlySpan<float> vXOut,
+        ReadOnlySpan<float> aXIn, ReadOnlySpan<float> aXB0, ReadOnlySpan<float> aXOut)
+    {
+        EnsureLen(ref _fbRefRv0, vXIn.Length);
+        EnsureLen(ref _fbRefRa0, aXIn.Length);
+        EnsureLen(ref _fbDeltaV, vXOut.Length);
+        EnsureLen(ref _fbDeltaA, aXOut.Length);
+
+        ComputeDiffSimd(vXB0, vXIn, _fbRefRv0);
+        ComputeDiffSimd(aXB0, aXIn, _fbRefRa0);
+        ComputeDiffSimd(vXOut, vXB0, _fbDeltaV);
+        ComputeDiffSimd(aXOut, aXB0, _fbDeltaA);
+
+        _fbHasCache = true;
+        _fbConsecutiveSkips = 0;
+    }
+
+    private static void EnsureLen(ref float[]? buf, int len)
+    {
+        if (buf == null || buf.Length != len)
+            buf = new float[len];
+    }
+
+    private static float ComputeRelativeL1ResidualDrift(ReadOnlySpan<float> xIn, ReadOnlySpan<float> xB0, ReadOnlySpan<float> refRes)
+    {
+        int len = refRes.Length;
+        int vw = Vector<float>.Count;
+        int simdEnd = len - (len % vw);
+        var diffAcc = Vector<float>.Zero;
+        var refAcc = Vector<float>.Zero;
+        int i = 0;
+        for (; i < simdEnd; i += vw)
+        {
+            var r = Vector.LoadUnsafe(ref MemoryMarshal.GetReference(xB0), (nuint)i)
+                  - Vector.LoadUnsafe(ref MemoryMarshal.GetReference(xIn), (nuint)i);
+            var rr = Vector.LoadUnsafe(ref MemoryMarshal.GetReference(refRes), (nuint)i);
+            diffAcc += Vector.Abs(r - rr);
+            refAcc += Vector.Abs(rr);
+        }
+        double diffSum = Vector.Sum(diffAcc);
+        double refSum = Vector.Sum(refAcc);
+        for (; i < len; i++)
+        {
+            float r = xB0[i] - xIn[i];
+            float rr = refRes[i];
+            diffSum += Math.Abs(r - rr);
+            refSum += Math.Abs(rr);
+        }
+        return (float)(diffSum / (refSum + 1e-6));
+    }
+
+    private static void ComputeDiffSimd(ReadOnlySpan<float> a, ReadOnlySpan<float> b, Span<float> dst)
+    {
+        int len = dst.Length;
+        int vw = Vector<float>.Count;
+        int simdEnd = len - (len % vw);
+        int i = 0;
+        for (; i < simdEnd; i += vw)
+        {
+            var v = Vector.LoadUnsafe(ref MemoryMarshal.GetReference(a), (nuint)i)
+                  - Vector.LoadUnsafe(ref MemoryMarshal.GetReference(b), (nuint)i);
+            v.CopyTo(dst.Slice(i, vw));
+        }
+        for (; i < len; i++)
+            dst[i] = a[i] - b[i];
+    }
+
+    private static void AddInPlaceSimd(Span<float> dst, ReadOnlySpan<float> delta)
+    {
+        int len = dst.Length;
+        int vw = Vector<float>.Count;
+        int simdEnd = len - (len % vw);
+        int i = 0;
+        for (; i < simdEnd; i += vw)
+        {
+            var v = Vector.LoadUnsafe(ref MemoryMarshal.GetReference(dst), (nuint)i)
+                  + Vector.LoadUnsafe(ref MemoryMarshal.GetReference(delta), (nuint)i);
+            v.CopyTo(dst.Slice(i, vw));
+        }
+        for (; i < len; i++)
+            dst[i] += delta[i];
     }
 
     internal ReadOnlySpan<byte> GetPackedBlockSpan(int blockIndex)
@@ -958,6 +1215,9 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
             ExecuteBlocksCpu(vX, vTokens, aX, aFrames, vTxt, numVideoTxtTokens, aTxt, numAudioTxtTokens, vTemb, aTemb, vCaSs, vCaGate, aCaSs, aCaGate);
         }
 
+        if (_fbEnabled)
+            _fbStepIndex++;
+
         ApplyFinalNormInPlace(vX, vTokens, vDim, _videoFinalScaleShift, vEmbT);
         ApplyFinalNormInPlace(aX, aFrames, aDim, _audioFinalScaleShift, aEmbT);
 
@@ -1035,6 +1295,15 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
         var aCaMod = new float[5 * aDim];
         var onesV = new float[vDim]; Array.Fill(onesV, 1f);
         var onesA = new float[aDim]; Array.Fill(onesA, 1f);
+
+        bool useFbCache = _fbEnabled && Config.NumLayers >= 2;
+        float[]? fbVIn = null, fbAIn = null, fbVB0 = null, fbAB0 = null;
+        if (useFbCache)
+        {
+            PrepareFirstBlockCacheForStep(vTokens, aFrames, vTxt, numVTxt, aTxt, numATxt);
+            fbVIn = (float[])vX.Clone();
+            fbAIn = (float[])aX.Clone();
+        }
 
         for (int b = 0; b < Config.NumLayers; b++)
         {
@@ -1148,6 +1417,26 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
             GeluApproxInPlaceCpu(aFfn);
             Proj(slab, BlockLayout.AFf2_W, BlockLayout.AFf2_B, aFfn, aY, aFrames);
             ResidualGatedCpu(aX, aY, aMod.AsSpan(5 * aDim, aDim), aFrames, aDim);
+
+            if (useFbCache && b == 0)
+            {
+                EnsureLen(ref _fbScratchVB0, vX.Length);
+                EnsureLen(ref _fbScratchAB0, aX.Length);
+                vX.CopyTo(_fbScratchVB0!, 0);
+                aX.CopyTo(_fbScratchAB0!, 0);
+                fbVB0 = _fbScratchVB0;
+                fbAB0 = _fbScratchAB0;
+                if (TryEvaluateFirstBlockCache(fbVIn!, fbVB0!, fbAIn!, fbAB0!))
+                {
+                    ApplyCachedTailResidual(vX, aX);
+                    return;
+                }
+            }
+        }
+
+        if (useFbCache && fbVB0 != null && fbAB0 != null)
+        {
+            UpdateFirstBlockCache(fbVIn!, fbVB0, vX, fbAIn!, fbAB0, aX);
         }
     }
 

@@ -71,6 +71,15 @@ public sealed unsafe class Ltx2RealVideoVaeDecoder : IDisposable
     public bool IsGpuIm2ColActive => IsGpuImplicitGemmActive || (_gpu != null && _fnIm2Col != IntPtr.Zero && _fnScatter != IntPtr.Zero && _fnNormSilu != IntPtr.Zero) || IsMetalAccelerated;
     public bool IsFullGpuResidentActive => IsGpuImplicitGemmActive || (_gpu != null && _fnIm2Col != IntPtr.Zero && _fnScatter != IntPtr.Zero && _fnNormSilu != IntPtr.Zero && _fnUp3d != IntPtr.Zero && _fnUnpatch != IntPtr.Zero && _fnVecAdd != IntPtr.Zero) || IsMetalAccelerated;
 
+    /// <summary>Whether the most recent <see cref="Decode"/> call used overlapping temporal VAE tiling.</summary>
+    public bool LastDecodeUsedTemporalTiling { get; private set; }
+    /// <summary>Number of temporal tiles executed on the most recent <see cref="Decode"/> call (1 when untiled).</summary>
+    public int LastDecodeTemporalTileCount { get; private set; }
+    /// <summary>Latent temporal tile length used on the most recent <see cref="Decode"/> call.</summary>
+    public int LastDecodeTemporalTileSize { get; private set; }
+    /// <summary>Estimated peak activation VRAM bytes for the untiled latent volume on the most recent <see cref="Decode"/> call.</summary>
+    public long LastDecodeEstimatedPeakActivationBytes { get; private set; }
+
     private sealed record Conv3dLayer(float[]? W, byte[]? WQ8, float[] B, int OutC, int InC, ushort[]? WF16TapOutIn = null);
     private sealed record ResBlock3d(Conv3dLayer Conv1, Conv3dLayer Conv2);
     private sealed record UpBlock3d(Conv3dLayer UpsamplerConv, ResBlock3d[] Resnets);
@@ -327,7 +336,7 @@ public sealed unsafe class Ltx2RealVideoVaeDecoder : IDisposable
                 for (int ch = 0; ch < c; ch++)
                     featNhwc[rowBase + ch] = latentsTHWC[rowBase + ch] * _latentsStd[ch] * invScale + _latentsMean[ch];
             }
-            return DecodeGpuResidentImplicit(featNhwc, c, t, h, w);
+            return DecodeGpuResidentImplicitWithAutoTiling(featNhwc, c, t, h, w);
         }
 
         // 1. Denormalize & transpose [T, H, W, C] -> [C, T, H, W]
@@ -924,25 +933,108 @@ public sealed unsafe class Ltx2RealVideoVaeDecoder : IDisposable
         gpu.LaunchKernel(fn, (uint)((total + 255) / 256), 1, 1, 256, 1, 1, 0, IntPtr.Zero, (IntPtr)uArgs, "vae_upsample3d_residual_f32");
     }
 
-    private List<byte[]> DecodeGpuResidentImplicit(float[] initFeatNhwc, int c, int t, int h, int w)
+    internal long EstimatePeakActivationBytes(int t, int h, int w)
+    {
+        int curC = _convIn.OutC;
+        int curT = Math.Max(1, t), curH = Math.Max(1, h), curW = Math.Max(1, w);
+        long peak = (long)curT * curH * curW * curC * (sizeof(float) * 2 + sizeof(ushort));
+
+        for (int i = 0; i < _upBlocks.Length; i++)
+        {
+            var ub = _upBlocks[i];
+            int outC = ub.UpsamplerConv.OutC / 8;
+            int outT = Math.Max(1, 2 * curT - 1);
+            int outH = curH * 2;
+            int outW = curW * 2;
+
+            // Peak during upsample: dFeat(cur) + dTmp16(cur) + dAux(cy = upConv.OutC) + dUp(out)
+            long curElems = (long)curT * curH * curW;
+            long outElems = (long)outT * outH * outW;
+            long upStagePeak = curElems * curC * (sizeof(float) + sizeof(ushort))
+                + curElems * ub.UpsamplerConv.OutC * sizeof(float)
+                + outElems * outC * sizeof(float);
+            if (upStagePeak > peak) peak = upStagePeak;
+
+            // Peak during stage resnets: dFeat(out) + dAux(max(out, prevCy)) + dTmp16(out)
+            long resStagePeak = outElems * outC * (sizeof(float) * 2 + sizeof(ushort));
+            if (resStagePeak > peak) peak = resStagePeak;
+
+            curC = outC; curT = outT; curH = outH; curW = outW;
+        }
+
+        // Include final RGB24 staging buffer on device
+        long rgbBytes = (long)curT * _patchSizeT * (curH * _patchSize) * (curW * _patchSize) * 3L;
+        long finalStagePeak = (long)curT * curH * curW * (curC * (sizeof(float) + sizeof(ushort)) + _convOut.OutC * sizeof(float)) + rgbBytes;
+        if (finalStagePeak > peak) peak = finalStagePeak;
+        return peak;
+    }
+
+    internal int ResolveTemporalTileSize(int t, int h, int w, ulong safeAvailableBytes)
+    {
+        if (t <= 3) return t;
+
+        string? envTile = Environment.GetEnvironmentVariable("GLACIER_LTX2_VAE_TILE_T");
+        if (!string.IsNullOrWhiteSpace(envTile) && int.TryParse(envTile, out int forcedTileT) && forcedTileT > 0)
+            return forcedTileT >= t ? t : Math.Max(3, forcedTileT);
+
+        long untiledPeak = EstimatePeakActivationBytes(t, h, w);
+        long activationBudget = (long)(safeAvailableBytes * 0.45);
+        if (untiledPeak <= activationBudget)
+            return t;
+
+        // Binary-search / step down largest latent tile length in [3 .. t - 1] fitting within 0.45 * SafeAvailableBytes
+        int bestTileT = 3;
+        for (int candidate = t - 1; candidate >= 3; candidate--)
+        {
+            if (EstimatePeakActivationBytes(candidate, h, w) <= activationBudget)
+            {
+                bestTileT = candidate;
+                break;
+            }
+        }
+        return bestTileT;
+    }
+
+    private List<byte[]> DecodeGpuResidentImplicitWithAutoTiling(float[] initFeatNhwc, int c, int t, int h, int w)
+    {
+        MediaGpuRuntime gpu = _gpu!;
+        gpu.MakeCurrent();
+        var headroom = gpu.QueryVramHeadroom();
+
+        long untiledPeak = EstimatePeakActivationBytes(t, h, w);
+        LastDecodeEstimatedPeakActivationBytes = untiledPeak;
+
+        int tileT = ResolveTemporalTileSize(t, h, w, headroom.SafeAvailableBytes);
+        return DecodeGpuResidentImplicit(initFeatNhwc, c, t, h, w, tileT);
+    }
+
+    private List<byte[]> DecodeGpuResidentImplicit(float[] initFeatNhwc, int c, int t, int h, int w, int tileT)
     {
         MediaGpuRuntime gpu = _gpu!;
         IntPtr stream = _computeStream;
         gpu.MakeCurrent();
 
+        bool useTiling = tileT < t;
+        int effectiveTileT = useTiling ? tileT : t;
+
         // Evaluate VRAM headroom once to decide weight caching budget safely for 8 GB / 12 GB / 24 GB GPUs.
         if (_gpuWeightCacheBudgetBytes < 0)
         {
             var headroom = gpu.QueryVramHeadroom();
-            // Reserve >= 1.0 GiB for peak NHWC activations (~650 MB) + WDDM safety.
-            // If >= 2.2 GiB is available, cache all 45 FP16 layers (~1.06 GB); otherwise pin hot <=16 MB layers (~207 MB = 91% FLOPs!).
-            _gpuWeightCacheBudgetBytes = headroom.SafeAvailableBytes >= 2_200UL * 1024 * 1024
+            long tilePeakAct = EstimatePeakActivationBytes(effectiveTileT, h, w);
+            ulong reserveForAct = (ulong)Math.Max(0L, tilePeakAct) + 512UL * 1024 * 1024;
+            ulong availForWeights = headroom.SafeAvailableBytes > reserveForAct
+                ? headroom.SafeAvailableBytes - reserveForAct
+                : 0UL;
+            // If >= 1.2 GiB remains after tile activations + WDDM reserve, cache all FP16 layers (~1.06 GB);
+            // otherwise pin hot <=16 MB layers (~207 MB = 91% FLOPs!) so HD/tiled decode never OOMs.
+            _gpuWeightCacheBudgetBytes = availForWeights >= 1_200UL * 1024 * 1024
                 ? 1_200L * 1024 * 1024
-                : 256L * 1024 * 1024;
+                : (long)Math.Min(256UL * 1024 * 1024, availForWeights);
         }
         bool cacheLargeLayers = _gpuWeightCacheBudgetBytes >= 1_000L * 1024 * 1024;
 
-        IntPtr dFeat = IntPtr.Zero, dAux = IntPtr.Zero, dTmp16 = IntPtr.Zero, dWScratch = IntPtr.Zero, dBScratch = IntPtr.Zero;
+        IntPtr dFeat = IntPtr.Zero, dMidFeat = IntPtr.Zero, dAux = IntPtr.Zero, dTmp16 = IntPtr.Zero, dWScratch = IntPtr.Zero, dBScratch = IntPtr.Zero;
         nuint featCap = 0, auxCap = 0, tmp16Cap = 0, wScratchCap = 0, bScratchCap = 0;
 
         IntPtr EnsureBuf(ref IntPtr ptr, ref nuint cap, nuint need)
@@ -1068,38 +1160,20 @@ public sealed unsafe class Ltx2RealVideoVaeDecoder : IDisposable
             Conv3dImplicit(tmp16, featPtr, featPtr, rb.Conv1.OutC, tt, hh, ww, rb.Conv2);
         }
 
-        try
+        List<byte[]> DecodeUpsampleTail(int curC, int curT, int curH, int curW)
         {
-            nuint initBytes = (nuint)((long)initFeatNhwc.Length * sizeof(float));
-            IntPtr initPtr = EnsureBuf(ref dFeat, ref featCap, initBytes);
-            fixed (float* pInit = initFeatNhwc) CopyHtoDStream(initPtr, (IntPtr)pInit, initBytes);
-
-            // conv_in
-            IntPtr tmp16 = EnsureBuf(ref dTmp16, ref tmp16Cap, (nuint)((long)t * h * w * c * sizeof(ushort)));
-            F32ToF16(dFeat, tmp16, t * h * w * c);
-            IntPtr nextPtr = EnsureBuf(ref dAux, ref auxCap, (nuint)((long)t * h * w * _convIn.OutC * sizeof(float)));
-            Conv3dImplicit(tmp16, nextPtr, IntPtr.Zero, c, t, h, w, _convIn);
-            (dFeat, dAux) = (dAux, dFeat);
-            (featCap, auxCap) = (auxCap, featCap);
-            c = _convIn.OutC;
-
-            // mid_block
-            foreach (var rb in _midBlocks)
-                ApplyResInPlace(dFeat, c, t, h, w, rb);
-
-            // up_blocks
             void** uArgs = stackalloc void*[8];
             for (int ubIdx = 0; ubIdx < _upBlocks.Length; ubIdx++)
             {
                 var ub = _upBlocks[ubIdx];
                 int outC = ub.UpsamplerConv.OutC / 8;
-                int outT = 2 * t - 1, outH = h * 2, outW = w * 2;
+                int outT = 2 * curT - 1, outH = curH * 2, outW = curW * 2;
 
-                tmp16 = EnsureBuf(ref dTmp16, ref tmp16Cap, (nuint)((long)t * h * w * c * sizeof(ushort)));
-                F32ToF16(dFeat, tmp16, t * h * w * c);
+                IntPtr tmp16 = EnsureBuf(ref dTmp16, ref tmp16Cap, (nuint)((long)curT * curH * curW * curC * sizeof(ushort)));
+                F32ToF16(dFeat, tmp16, curT * curH * curW * curC);
 
-                IntPtr cyPtr = EnsureBuf(ref dAux, ref auxCap, (nuint)((long)t * h * w * ub.UpsamplerConv.OutC * sizeof(float)));
-                Conv3dImplicit(tmp16, cyPtr, IntPtr.Zero, c, t, h, w, ub.UpsamplerConv);
+                IntPtr cyPtr = EnsureBuf(ref dAux, ref auxCap, (nuint)((long)curT * curH * curW * ub.UpsamplerConv.OutC * sizeof(float)));
+                Conv3dImplicit(tmp16, cyPtr, IntPtr.Zero, curC, curT, curH, curW, ub.UpsamplerConv);
 
                 // Release large transient weight scratch before high-resolution activations allocate
                 if (dWScratch != IntPtr.Zero && ubIdx >= _upBlocks.Length - 2)
@@ -1115,9 +1189,10 @@ public sealed unsafe class Ltx2RealVideoVaeDecoder : IDisposable
                 IntPtr dUp = gpu.AllocateDevice(upBytes);
                 try
                 {
-                    int outCA = outC, inCA = c, tA = t, hA = h, wA = w;
+                    IntPtr featArg = dFeat;
+                    int outCA = outC, inCA = curC, tA = curT, hA = curH, wA = curW;
                     long totalUp = (long)outC * outT * outH * outW;
-                    uArgs[0] = &cyPtr; uArgs[1] = &dFeat; uArgs[2] = &dUp; uArgs[3] = &outCA;
+                    uArgs[0] = &cyPtr; uArgs[1] = &featArg; uArgs[2] = &dUp; uArgs[3] = &outCA;
                     uArgs[4] = &inCA; uArgs[5] = &tA; uArgs[6] = &hA; uArgs[7] = &wA;
                     gpu.LaunchKernel(_fnUp3dNhwc, (uint)((totalUp + 255) / 256), 1, 1, 256, 1, 1, 0, stream, (IntPtr)uArgs, "vae_upsample3d_residual_nhwc_f32");
                 }
@@ -1132,26 +1207,26 @@ public sealed unsafe class Ltx2RealVideoVaeDecoder : IDisposable
                 gpu.FreeDevice(dFeat);
                 dFeat = dUp;
                 featCap = upBytes;
-                c = outC; t = outT; h = outH; w = outW;
+                curC = outC; curT = outT; curH = outH; curW = outW;
 
                 foreach (var rb in ub.Resnets)
-                    ApplyResInPlace(dFeat, c, t, h, w, rb);
+                    ApplyResInPlace(dFeat, curC, curT, curH, curW, rb);
             }
 
             // Final Norm + SiLU -> conv_out
-            tmp16 = EnsureBuf(ref dTmp16, ref tmp16Cap, (nuint)((long)t * h * w * c * sizeof(ushort)));
-            NormSiluToF16(dFeat, tmp16, c, t, h, w, 1e-8f);
-            IntPtr convOutPtr = EnsureBuf(ref dAux, ref auxCap, (nuint)((long)t * h * w * _convOut.OutC * sizeof(float)));
-            Conv3dImplicit(tmp16, convOutPtr, IntPtr.Zero, c, t, h, w, _convOut);
+            IntPtr finalTmp16 = EnsureBuf(ref dTmp16, ref tmp16Cap, (nuint)((long)curT * curH * curW * curC * sizeof(ushort)));
+            NormSiluToF16(dFeat, finalTmp16, curC, curT, curH, curW, 1e-8f);
+            IntPtr convOutPtr = EnsureBuf(ref dAux, ref auxCap, (nuint)((long)curT * curH * curW * _convOut.OutC * sizeof(float)));
+            Conv3dImplicit(finalTmp16, convOutPtr, IntPtr.Zero, curC, curT, curH, curW, _convOut);
 
             int p = _patchSize, pt = _patchSizeT;
-            int outFrames = t * pt, outHpx = h * p, outWpx = w * p;
+            int outFrames = curT * pt, outHpx = curH * p, outWpx = curW * p;
             int frameBytes = checked(outHpx * outWpx * 3);
             var rgbAll = new byte[checked(outFrames * frameBytes)];
             IntPtr dRgb = gpu.AllocateDevice((nuint)rgbAll.Length);
             try
             {
-                int tA = t, hA = h, wA = w, pA = p, ptA = pt;
+                int tA = curT, hA = curH, wA = curW, pA = p, ptA = pt;
                 long totalPx = (long)outFrames * outHpx * outWpx;
                 void** pArgs = stackalloc void*[7] { &convOutPtr, &dRgb, &tA, &hA, &wA, &pA, &ptA };
                 gpu.LaunchKernel(_fnUnpatchNhwc, (uint)((totalPx + 255) / 256), 1, 1, 256, 1, 1, 0, stream, (IntPtr)pArgs, "vae_unpatchify_rgb24_nhwc_f32");
@@ -1170,6 +1245,154 @@ public sealed unsafe class Ltx2RealVideoVaeDecoder : IDisposable
             }
             return frames;
         }
+
+        try
+        {
+            // Step 1: Always run conv_in + mid_block ONCE untiled at low latent resolution (~4-60 MB even at 720p/121f).
+            // This eliminates mid_block's deep 11-frame receptive-field boundary artifacts and avoids repeating 566 MB mid_block work per tile!
+            nuint initBytes = (nuint)((long)initFeatNhwc.Length * sizeof(float));
+            IntPtr initPtr = EnsureBuf(ref dFeat, ref featCap, initBytes);
+            fixed (float* pInit = initFeatNhwc) CopyHtoDStream(initPtr, (IntPtr)pInit, initBytes);
+
+            IntPtr tmp16 = EnsureBuf(ref dTmp16, ref tmp16Cap, (nuint)((long)t * h * w * c * sizeof(ushort)));
+            F32ToF16(dFeat, tmp16, t * h * w * c);
+            IntPtr nextPtr = EnsureBuf(ref dAux, ref auxCap, (nuint)((long)t * h * w * _convIn.OutC * sizeof(float)));
+            Conv3dImplicit(tmp16, nextPtr, IntPtr.Zero, c, t, h, w, _convIn);
+            (dFeat, dAux) = (dAux, dFeat);
+            (featCap, auxCap) = (auxCap, featCap);
+            c = _convIn.OutC;
+
+            foreach (var rb in _midBlocks)
+                ApplyResInPlace(dFeat, c, t, h, w, rb);
+
+            if (!useTiling)
+            {
+                LastDecodeUsedTemporalTiling = false;
+                LastDecodeTemporalTileCount = 1;
+                LastDecodeTemporalTileSize = t;
+                return DecodeUpsampleTail(c, t, h, w);
+            }
+
+            // Step 2: Overlapping temporal tiling across up_blocks + conv_out + unpatchify with halo = 2 latent frames.
+            // Exact shift equivariance of LTX-2's 2*t - 1 upsampling:
+            //   local output frame k from slice [tStart .. tEnd) maps to global frame (tStart * S + k) * patchSizeT,
+            //   where S = 1 << _upBlocks.Length (8 for real 3-upblock LTX-2).
+            dMidFeat = dFeat;
+            dFeat = IntPtr.Zero;
+            featCap = 0;
+
+            // Free mid_block weight scratch before tiling high-resolution upsample stages
+            if (dWScratch != IntPtr.Zero)
+            {
+                if (stream != IntPtr.Zero) gpu.Driver.Check(gpu.Driver.StreamSynchronize(stream), "StreamSynchronize(midWScratch)");
+                else gpu.Synchronize();
+                gpu.FreeDevice(dWScratch);
+                dWScratch = IntPtr.Zero;
+                wScratchCap = 0;
+            }
+
+            int temporalScale = 1 << _upBlocks.Length;
+            int pt = _patchSizeT;
+            int totalOutFrames = checked(((t - 1) * temporalScale + 1) * pt);
+            int effectiveHalo = Math.Min(2, Math.Max(1, (tileT - 1) / 2));
+
+            var tiles = new List<(int TStart, int TEnd)>(8);
+            int coreStart = 0;
+            while (coreStart < t)
+            {
+                int tStart = Math.Max(0, coreStart - effectiveHalo);
+                int tEnd = Math.Min(t, tStart + tileT);
+                if (tEnd == t && t - tileT >= 0 && tiles.Count > 0)
+                {
+                    int shiftedStart = Math.Min(tStart, t - tileT);
+                    if (shiftedStart >= 0 && shiftedStart <= coreStart - effectiveHalo)
+                        tStart = shiftedStart;
+                }
+                tiles.Add((tStart, tEnd));
+                if (tEnd >= t) break;
+                int coreEnd = tEnd - effectiveHalo;
+                if (coreEnd <= coreStart) coreEnd = coreStart + 1;
+                coreStart = coreEnd;
+            }
+
+            LastDecodeUsedTemporalTiling = true;
+            LastDecodeTemporalTileCount = tiles.Count;
+            LastDecodeTemporalTileSize = tileT;
+
+            long midFrameBytes = (long)h * w * c * sizeof(float);
+            var outFrames = new byte[totalOutFrames][];
+            int prevEndFrame = -1;
+
+            for (int idx = 0; idx < tiles.Count; idx++)
+            {
+                var (tStart, tEnd) = tiles[idx];
+                int tLen = tEnd - tStart;
+                nuint sliceBytes = (nuint)(tLen * midFrameBytes);
+                IntPtr tileFeatPtr = EnsureBuf(ref dFeat, ref featCap, sliceBytes);
+                IntPtr srcSlicePtr = (IntPtr)((long)dMidFeat + tStart * midFrameBytes);
+                if (stream != IntPtr.Zero)
+                    gpu.Driver.Check(gpu.Driver.MemcpyDtoDAsync(tileFeatPtr, srcSlicePtr, sliceBytes, stream), "MemcpyDtoDAsync(tileMid)");
+                else
+                    gpu.CopyDeviceToDevice(tileFeatPtr, srcSlicePtr, sliceBytes, "MemcpyDtoD(tileMid)");
+
+                List<byte[]> tileFrames = DecodeUpsampleTail(c, tLen, h, w);
+                int globalStart = tStart * temporalScale * pt;
+                int globalEnd = globalStart + tileFrames.Count - 1;
+
+                if (idx == 0)
+                {
+                    for (int k = 0; k < tileFrames.Count; k++)
+                        outFrames[globalStart + k] = tileFrames[k];
+                }
+                else
+                {
+                    int ovStart = globalStart;
+                    int ovEnd = Math.Min(prevEndFrame, globalEnd);
+                    int ovCount = ovEnd - ovStart + 1;
+
+                    if (ovCount > 0)
+                    {
+                        int targetBlend = temporalScale * pt;
+                        int blendStart, blendEnd;
+                        if (ovCount > targetBlend)
+                        {
+                            int discardLeft = (ovCount - targetBlend) / 2;
+                            blendStart = ovStart + discardLeft;
+                            blendEnd = blendStart + targetBlend - 1;
+                        }
+                        else
+                        {
+                            blendStart = ovStart;
+                            blendEnd = ovEnd;
+                        }
+
+                        int blendLen = blendEnd - blendStart + 1;
+                        for (int gf = blendStart; gf <= blendEnd; gf++)
+                        {
+                            float alpha = (gf - blendStart + 0.5f) / blendLen;
+                            float invAlpha = 1f - alpha;
+                            byte[] prev = outFrames[gf];
+                            byte[] curr = tileFrames[gf - globalStart];
+                            var blended = new byte[prev.Length];
+                            for (int px = 0; px < prev.Length; px++)
+                                blended[px] = (byte)Math.Clamp((int)MathF.Round(prev[px] * invAlpha + curr[px] * alpha), 0, 255);
+                            outFrames[gf] = blended;
+                        }
+
+                        for (int gf = blendEnd + 1; gf <= ovEnd; gf++)
+                            outFrames[gf] = tileFrames[gf - globalStart];
+                    }
+
+                    int freshStart = Math.Max(globalStart, prevEndFrame + 1);
+                    for (int gf = freshStart; gf <= globalEnd; gf++)
+                        outFrames[gf] = tileFrames[gf - globalStart];
+                }
+
+                prevEndFrame = Math.Max(prevEndFrame, globalEnd);
+            }
+
+            return new List<byte[]>(outFrames);
+        }
         finally
         {
             if (stream != IntPtr.Zero)
@@ -1177,6 +1400,7 @@ public sealed unsafe class Ltx2RealVideoVaeDecoder : IDisposable
                 try { gpu.Driver.StreamSynchronize(stream); } catch { /* ignore */ }
             }
             if (dFeat != IntPtr.Zero) gpu.FreeDevice(dFeat);
+            if (dMidFeat != IntPtr.Zero) gpu.FreeDevice(dMidFeat);
             if (dAux != IntPtr.Zero) gpu.FreeDevice(dAux);
             if (dTmp16 != IntPtr.Zero) gpu.FreeDevice(dTmp16);
             if (dWScratch != IntPtr.Zero) gpu.FreeDevice(dWScratch);
@@ -1188,7 +1412,22 @@ public sealed unsafe class Ltx2RealVideoVaeDecoder : IDisposable
     {
         MetalContext ctx = _metalCtx!;
         Ltx2MetalKernels ltx = _metalLtx!;
-        var deferredFree = new List<MetalBufferSlice>(128);
+        var deferredFree = new List<MetalBufferSlice>(32);
+
+        void FlushAndFree(MetalBufferSlice keep)
+        {
+            if (ctx.IsBatchActive)
+                ctx.EndBatchAndWait();
+            for (int i = deferredFree.Count - 1; i >= 0; i--)
+            {
+                var s = deferredFree[i];
+                if (s.ContentsPtr != keep.ContentsPtr)
+                    ctx.FreeDevice(s.ContentsPtr);
+            }
+            deferredFree.Clear();
+            if (!keep.IsEmpty)
+                deferredFree.Add(keep);
+        }
 
         MetalBufferSlice Track(MetalBufferSlice s)
         {
@@ -1215,8 +1454,6 @@ public sealed unsafe class Ltx2RealVideoVaeDecoder : IDisposable
             return AllocCopy(conv.W!);
         }
 
-        // Pre-allocate/upload all buffers BEFORE opening the single Metal command batch
-        // (FreeDevice inside an active batch would force a premature EndBatchAndWait!).
         MetalBufferSlice EncodeConv(MetalBufferSlice sIn, int inC, int tt, int hh, int ww, Conv3dLayer conv, MetalBufferSlice residualOrDummy, bool addResidual)
         {
             var sW = UploadWeights(conv, out bool isQ8);
@@ -1226,8 +1463,8 @@ public sealed unsafe class Ltx2RealVideoVaeDecoder : IDisposable
             return sOut;
         }
 
-        // Pre-compute sizes & pre-upload all layers so the GPU executes the ENTIRE decode
-        // inside a single MTLCommandBuffer with ZERO im2col, ZERO scatter, and ZERO intra-VAE sync!
+        // Flush & release dead buffers per ResBlock/stage to keep peak UMA well under 32 GiB limits
+        // while keeping ZERO im2col, ZERO scatter, ZERO ResBlock clones, and fused residual adds.
         var sFeat = AllocCopy(initFeat);
         int curC = c, curT = t, curH = h, curW = w;
         int p = _patchSize, pt = _patchSizeT;
@@ -1237,41 +1474,49 @@ public sealed unsafe class Ltx2RealVideoVaeDecoder : IDisposable
 
         try
         {
-            ctx.BeginBatch();
             try
             {
+                ctx.BeginBatch();
                 sFeat = EncodeConv(sFeat, curC, curT, curH, curW, _convIn, ctx.DummySlice, addResidual: false);
                 curC = _convIn.OutC;
+                FlushAndFree(sFeat);
 
                 foreach (var rb in _midBlocks)
                 {
+                    ctx.BeginBatch();
                     int n = curT * curH * curW;
                     var sTmp = Track(ctx.AllocateSlice((nuint)((long)curC * n * sizeof(float))));
                     ltx.PerChannelRmsNormSiluOut(sFeat, sTmp, curC, n, 1e-8f, applySilu: true);
                     var sY = EncodeConv(sTmp, curC, curT, curH, curW, rb.Conv1, ctx.DummySlice, addResidual: false);
                     ltx.PerChannelRmsNormSilu(sY, rb.Conv1.OutC, n, 1e-8f, applySilu: true);
                     sFeat = EncodeConv(sY, rb.Conv1.OutC, curT, curH, curW, rb.Conv2, sFeat, addResidual: true);
+                    FlushAndFree(sFeat);
                 }
 
                 foreach (var ub in _upBlocks)
                 {
+                    ctx.BeginBatch();
                     int outC = ub.UpsamplerConv.OutC / 8, outT = 2 * curT - 1, outH = curH * 2, outW = curW * 2;
                     var sCy = EncodeConv(sFeat, curC, curT, curH, curW, ub.UpsamplerConv, ctx.DummySlice, addResidual: false);
                     var sUp = Track(ctx.AllocateSlice((nuint)((long)outC * outT * outH * outW * sizeof(float))));
                     ltx.Upsample3dResidual(sCy, sFeat, sUp, outC, curC, curT, curH, curW);
                     sFeat = sUp; curC = outC; curT = outT; curH = outH; curW = outW;
+                    FlushAndFree(sFeat);
 
                     foreach (var rb in ub.Resnets)
                     {
+                        ctx.BeginBatch();
                         int n = curT * curH * curW;
                         var sTmp = Track(ctx.AllocateSlice((nuint)((long)curC * n * sizeof(float))));
                         ltx.PerChannelRmsNormSiluOut(sFeat, sTmp, curC, n, 1e-8f, applySilu: true);
                         var sY = EncodeConv(sTmp, curC, curT, curH, curW, rb.Conv1, ctx.DummySlice, addResidual: false);
                         ltx.PerChannelRmsNormSilu(sY, rb.Conv1.OutC, n, 1e-8f, applySilu: true);
                         sFeat = EncodeConv(sY, rb.Conv1.OutC, curT, curH, curW, rb.Conv2, sFeat, addResidual: true);
+                        FlushAndFree(sFeat);
                     }
                 }
 
+                ctx.BeginBatch();
                 ltx.PerChannelRmsNormSilu(sFeat, curC, curT * curH * curW, 1e-8f, applySilu: true);
                 sFeat = EncodeConv(sFeat, curC, curT, curH, curW, _convOut, ctx.DummySlice, addResidual: false);
 
@@ -1281,7 +1526,7 @@ public sealed unsafe class Ltx2RealVideoVaeDecoder : IDisposable
                 sRgb = Track(ctx.AllocateSlice((nuint)((long)outFrames * frameBytes)));
                 ltx.UnpatchifyRgb24(sFeat, sRgb, curT, curH, curW, p, pt);
 
-                ctx.EndBatchAndWait();
+                FlushAndFree(sRgb);
             }
             catch
             {

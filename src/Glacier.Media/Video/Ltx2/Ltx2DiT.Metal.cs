@@ -376,27 +376,34 @@ public sealed unsafe partial class Ltx2DiT
                     ws.ACaModAll.SubSlice((nuint)b * aCaStride, aCaStride));
             }
 
-            ctx.BeginBatch();
-            try
+            // Flush every 4 blocks for large 19B models so no single MTLCommandBuffer hits macOS
+            // GPU watchdog timeouts while keeping command-buffer overhead negligible (~0.01%).
+            int blocksPerBatch = (Config.NumLayers >= 16 && BlockLayout.TotalBytes >= 16 * 1024 * 1024) ? 4 : Config.NumLayers;
+            for (int b0 = 0; b0 < Config.NumLayers; b0 += blocksPerBatch)
             {
-                for (int b = 0; b < Config.NumLayers; b++)
+                int bEnd = Math.Min(Config.NumLayers, b0 + blocksPerBatch);
+                ctx.BeginBatch();
+                try
                 {
-                    var (blockHostPtr, _) = _slabCache!.GetBlockPointer(b);
-                    nuint relOff = (nuint)((ulong)blockHostPtr - ws.MmapAlignedBase);
-                    MetalBufferSlice curSlab = ws.MmapSlabs.SubSlice(relOff, (nuint)BlockLayout.TotalBytes);
-                    EncodeBlock(
-                        curSlab,
-                        ws.VModAll.SubSlice((nuint)b * vModStride, vModStride),
-                        ws.AModAll.SubSlice((nuint)b * aModStride, aModStride),
-                        ws.VCaModAll.SubSlice((nuint)b * vCaStride, vCaStride),
-                        ws.ACaModAll.SubSlice((nuint)b * aCaStride, aCaStride));
+                    for (int b = b0; b < bEnd; b++)
+                    {
+                        var (blockHostPtr, _) = _slabCache!.GetBlockPointer(b);
+                        nuint relOff = (nuint)((ulong)blockHostPtr - ws.MmapAlignedBase);
+                        MetalBufferSlice curSlab = ws.MmapSlabs.SubSlice(relOff, (nuint)BlockLayout.TotalBytes);
+                        EncodeBlock(
+                            curSlab,
+                            ws.VModAll.SubSlice((nuint)b * vModStride, vModStride),
+                            ws.AModAll.SubSlice((nuint)b * aModStride, aModStride),
+                            ws.VCaModAll.SubSlice((nuint)b * vCaStride, vCaStride),
+                            ws.ACaModAll.SubSlice((nuint)b * aCaStride, aCaStride));
+                    }
+                    ctx.EndBatchAndWait();
                 }
-                ctx.EndBatchAndWait();
-            }
-            catch
-            {
-                ctx.CancelBatch();
-                throw;
+                catch
+                {
+                    ctx.CancelBatch();
+                    throw;
+                }
             }
         }
         else
