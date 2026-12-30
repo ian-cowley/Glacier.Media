@@ -1,0 +1,503 @@
+namespace Glacier.Media.Video.Ltx2;
+
+using System;
+using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics;
+using System.Threading.Tasks;
+using Glacier.Inference.Format;
+using Glacier.Inference.Gguf;
+
+/// <summary>
+/// Weight storage precision for native LTX-2 linear projections.
+/// Matches <see cref="MediaGpuRuntime"/> CUDA/HIP batched GEMM kernels with zero Python conversion.
+/// </summary>
+public enum Ltx2WeightPrecision
+{
+    /// <summary>Lossless 16-bit bfloat16 (2 bytes/element).</summary>
+    Bf16 = 0,
+    /// <summary>GGML Q8_0 block quantization (34 bytes per 32 elements, INT8 Matrix-Core fast path).</summary>
+    Q8_0 = 1,
+    /// <summary>GGML Q4_0 block quantization (18 bytes per 32 elements, ~3.56x smaller than BF16).</summary>
+    Q4_0 = 2
+}
+
+/// <summary>
+/// Zero-dependency GGML-compatible BF16/Q8_0/Q4_0 packer, optional distilled-LoRA fuser,
+/// and SIMD CPU reference quantized GEMM matching <see cref="MediaGpuRuntime"/> layouts bit-for-bit.
+/// </summary>
+public static unsafe class Ltx2WeightQuantizer
+{
+    public const int BlockSize = 32;
+    public const int Q8_0BlockBytes = 34; // 2-byte fp16 scale + 32 x sbyte
+    public const int Q4_0BlockBytes = 18; // 2-byte fp16 scale + 16 x packed 4-bit nibbles
+
+    public static GgufType ToGgufType(Ltx2WeightPrecision precision) => precision switch
+    {
+        Ltx2WeightPrecision.Bf16 => GgufType.BF16,
+        Ltx2WeightPrecision.Q8_0 => GgufType.Q8_0,
+        Ltx2WeightPrecision.Q4_0 => GgufType.Q4_0,
+        _ => throw new ArgumentOutOfRangeException(nameof(precision), precision, "Unsupported LTX-2 weight precision.")
+    };
+
+    public static long GetEncodedByteSize(int rows, int cols, Ltx2WeightPrecision precision)
+    {
+        if (rows < 0 || cols < 0)
+            throw new ArgumentOutOfRangeException(nameof(rows), "Matrix dimensions must be non-negative.");
+        if (precision is Ltx2WeightPrecision.Q8_0 or Ltx2WeightPrecision.Q4_0 && (cols % BlockSize) != 0)
+            throw new ArgumentException($"Columns ({cols}) must be a multiple of {BlockSize} for {precision} quantization.", nameof(cols));
+
+        return precision switch
+        {
+            Ltx2WeightPrecision.Bf16 => checked((long)rows * cols * 2L),
+            Ltx2WeightPrecision.Q8_0 => checked((long)rows * (cols / BlockSize) * Q8_0BlockBytes),
+            Ltx2WeightPrecision.Q4_0 => checked((long)rows * (cols / BlockSize) * Q4_0BlockBytes),
+            _ => throw new ArgumentOutOfRangeException(nameof(precision))
+        };
+    }
+
+    public static void QuantizeFloatToPrecision(ReadOnlySpan<float> src, Span<byte> dst, int rows, int cols, Ltx2WeightPrecision precision)
+    {
+        switch (precision)
+        {
+            case Ltx2WeightPrecision.Bf16:
+            {
+                int count = checked(rows * cols);
+                if (dst.Length < count * 2)
+                    throw new ArgumentException("Destination buffer too small for BF16.", nameof(dst));
+                for (int i = 0; i < count; i++)
+                {
+                    BinaryPrimitives.WriteUInt16LittleEndian(dst.Slice(i * 2, 2), ShardedSafetensorsStore.FloatToBf16(src[i]));
+                }
+                break;
+            }
+            case Ltx2WeightPrecision.Q8_0:
+                QuantizeFloatToQ8_0(src, dst, rows, cols);
+                break;
+            case Ltx2WeightPrecision.Q4_0:
+                QuantizeFloatToQ4_0(src, dst, rows, cols);
+                break;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(precision));
+        }
+    }
+
+    public static void QuantizeBf16ToQ8_0(ReadOnlySpan<ushort> bf16, Span<byte> dst, int rows, int cols)
+    {
+        if (cols % BlockSize != 0)
+            throw new ArgumentException($"Columns ({cols}) must be divisible by {BlockSize}.", nameof(cols));
+        int blocksPerRow = cols / BlockSize;
+        long totalBlocks = (long)rows * blocksPerRow;
+        if (dst.Length < totalBlocks * Q8_0BlockBytes)
+            throw new ArgumentException("Destination buffer too small for Q8_0.", nameof(dst));
+
+        Span<float> blockVals = stackalloc float[BlockSize];
+        int dstOff = 0;
+        for (int r = 0; r < rows; r++)
+        {
+            int rowBase = r * cols;
+            for (int b = 0; b < blocksPerRow; b++)
+            {
+                int baseIdx = rowBase + b * BlockSize;
+                float amax = 0f;
+                for (int k = 0; k < BlockSize; k++)
+                {
+                    float v = ShardedSafetensorsStore.Bf16ToFloat(bf16[baseIdx + k]);
+                    blockVals[k] = v;
+                    float av = MathF.Abs(v);
+                    if (av > amax) amax = av;
+                }
+                WriteQ8_0Block(blockVals, amax, dst.Slice(dstOff, Q8_0BlockBytes));
+                dstOff += Q8_0BlockBytes;
+            }
+        }
+    }
+
+    public static void QuantizeFloatToQ8_0(ReadOnlySpan<float> src, Span<byte> dst, int rows, int cols)
+    {
+        if (cols % BlockSize != 0)
+            throw new ArgumentException($"Columns ({cols}) must be divisible by {BlockSize}.", nameof(cols));
+        int blocksPerRow = cols / BlockSize;
+        long totalBlocks = (long)rows * blocksPerRow;
+        if (dst.Length < totalBlocks * Q8_0BlockBytes)
+            throw new ArgumentException("Destination buffer too small for Q8_0.", nameof(dst));
+
+        int dstOff = 0;
+        for (int r = 0; r < rows; r++)
+        {
+            int rowBase = r * cols;
+            for (int b = 0; b < blocksPerRow; b++)
+            {
+                ReadOnlySpan<float> block = src.Slice(rowBase + b * BlockSize, BlockSize);
+                float amax = 0f;
+                for (int k = 0; k < BlockSize; k++)
+                {
+                    float av = MathF.Abs(block[k]);
+                    if (av > amax) amax = av;
+                }
+                WriteQ8_0Block(block, amax, dst.Slice(dstOff, Q8_0BlockBytes));
+                dstOff += Q8_0BlockBytes;
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void WriteQ8_0Block(ReadOnlySpan<float> block, float amax, Span<byte> outBlock)
+    {
+        float d = amax / 127f;
+        Half dh = (Half)d;
+        float dExact = (float)dh;
+        float invD = dExact != 0f ? 1f / dExact : 0f;
+        BinaryPrimitives.WriteUInt16LittleEndian(outBlock[..2], BitConverter.HalfToUInt16Bits(dh));
+        for (int k = 0; k < BlockSize; k++)
+        {
+            int q = (int)MathF.Round(block[k] * invD);
+            if (q > 127) q = 127;
+            else if (q < -128) q = -128;
+            outBlock[2 + k] = (byte)(sbyte)q;
+        }
+    }
+
+    public static void QuantizeBf16ToQ4_0(ReadOnlySpan<ushort> bf16, Span<byte> dst, int rows, int cols)
+    {
+        if (cols % BlockSize != 0)
+            throw new ArgumentException($"Columns ({cols}) must be divisible by {BlockSize}.", nameof(cols));
+        int blocksPerRow = cols / BlockSize;
+        long totalBlocks = (long)rows * blocksPerRow;
+        if (dst.Length < totalBlocks * Q4_0BlockBytes)
+            throw new ArgumentException("Destination buffer too small for Q4_0.", nameof(dst));
+
+        Span<float> blockVals = stackalloc float[BlockSize];
+        int dstOff = 0;
+        for (int r = 0; r < rows; r++)
+        {
+            int rowBase = r * cols;
+            for (int b = 0; b < blocksPerRow; b++)
+            {
+                int baseIdx = rowBase + b * BlockSize;
+                float amax = 0f;
+                float maxSigned = 0f;
+                for (int k = 0; k < BlockSize; k++)
+                {
+                    float v = ShardedSafetensorsStore.Bf16ToFloat(bf16[baseIdx + k]);
+                    blockVals[k] = v;
+                    float av = MathF.Abs(v);
+                    if (av > amax)
+                    {
+                        amax = av;
+                        maxSigned = v;
+                    }
+                }
+                WriteQ4_0Block(blockVals, maxSigned, dst.Slice(dstOff, Q4_0BlockBytes));
+                dstOff += Q4_0BlockBytes;
+            }
+        }
+    }
+
+    public static void QuantizeFloatToQ4_0(ReadOnlySpan<float> src, Span<byte> dst, int rows, int cols)
+    {
+        if (cols % BlockSize != 0)
+            throw new ArgumentException($"Columns ({cols}) must be divisible by {BlockSize}.", nameof(cols));
+        int blocksPerRow = cols / BlockSize;
+        long totalBlocks = (long)rows * blocksPerRow;
+        if (dst.Length < totalBlocks * Q4_0BlockBytes)
+            throw new ArgumentException("Destination buffer too small for Q4_0.", nameof(dst));
+
+        int dstOff = 0;
+        for (int r = 0; r < rows; r++)
+        {
+            int rowBase = r * cols;
+            for (int b = 0; b < blocksPerRow; b++)
+            {
+                ReadOnlySpan<float> block = src.Slice(rowBase + b * BlockSize, BlockSize);
+                float amax = 0f;
+                float maxSigned = 0f;
+                for (int k = 0; k < BlockSize; k++)
+                {
+                    float v = block[k];
+                    float av = MathF.Abs(v);
+                    if (av > amax)
+                    {
+                        amax = av;
+                        maxSigned = v;
+                    }
+                }
+                WriteQ4_0Block(block, maxSigned, dst.Slice(dstOff, Q4_0BlockBytes));
+                dstOff += Q4_0BlockBytes;
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void WriteQ4_0Block(ReadOnlySpan<float> block, float maxSigned, Span<byte> outBlock)
+    {
+        // Canonical GGML Q4_0 encoding: d = maxSigned / -8.0, low nibble = [0..15], high nibble = [16..31]
+        float d = maxSigned / -8.0f;
+        Half dh = (Half)d;
+        float dExact = (float)dh;
+        float invD = dExact != 0f ? 1f / dExact : 0f;
+        BinaryPrimitives.WriteUInt16LittleEndian(outBlock[..2], BitConverter.HalfToUInt16Bits(dh));
+        for (int j = 0; j < 16; j++)
+        {
+            float v0 = block[j] * invD;
+            float v1 = block[j + 16] * invD;
+            int q0 = Math.Clamp((int)MathF.Truncate(v0 + 8.5f), 0, 15);
+            int q1 = Math.Clamp((int)MathF.Truncate(v1 + 8.5f), 0, 15);
+            outBlock[2 + j] = (byte)(q0 | (q1 << 4));
+        }
+    }
+
+    public static void DequantizeQ8_0ToFloat(ReadOnlySpan<byte> q8, Span<float> dst, int rows, int cols)
+    {
+        int blocksPerRow = cols / BlockSize;
+        int off = 0;
+        for (int r = 0; r < rows; r++)
+        {
+            int rowBase = r * cols;
+            for (int b = 0; b < blocksPerRow; b++)
+            {
+                float d = (float)BitConverter.UInt16BitsToHalf(BinaryPrimitives.ReadUInt16LittleEndian(q8.Slice(off, 2)));
+                int baseIdx = rowBase + b * BlockSize;
+                for (int k = 0; k < BlockSize; k++)
+                    dst[baseIdx + k] = (sbyte)q8[off + 2 + k] * d;
+                off += Q8_0BlockBytes;
+            }
+        }
+    }
+
+    public static void DequantizeQ4_0ToFloat(ReadOnlySpan<byte> q4, Span<float> dst, int rows, int cols)
+    {
+        int blocksPerRow = cols / BlockSize;
+        int off = 0;
+        for (int r = 0; r < rows; r++)
+        {
+            int rowBase = r * cols;
+            for (int b = 0; b < blocksPerRow; b++)
+            {
+                float d = (float)BitConverter.UInt16BitsToHalf(BinaryPrimitives.ReadUInt16LittleEndian(q4.Slice(off, 2)));
+                int baseIdx = rowBase + b * BlockSize;
+                for (int j = 0; j < 16; j++)
+                {
+                    byte packed = q4[off + 2 + j];
+                    dst[baseIdx + j] = ((packed & 0x0F) - 8) * d;
+                    dst[baseIdx + j + 16] = ((packed >> 4) - 8) * d;
+                }
+                off += Q4_0BlockBytes;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Computes <c>Y[batch, rows] = X[batch, cols] * W[rows, cols]^T (+ bias)</c> directly from
+    /// packed BF16/Q8_0/Q4_0 bytes using multi-core CPU SIMD-friendly inner loops.
+    /// </summary>
+    public static void MatMulQuantizedCpu(
+        Ltx2WeightPrecision precision,
+        ReadOnlySpan<byte> weights,
+        ReadOnlySpan<float> bias,
+        ReadOnlySpan<float> x,
+        Span<float> y,
+        int cols,
+        int rows,
+        int batch)
+    {
+        fixed (byte* pW = weights)
+        fixed (float* pB = bias)
+        fixed (float* pX = x)
+        fixed (float* pY = y)
+        {
+            byte* wPtr = pW;
+            float* bPtr = bias.IsEmpty ? null : pB;
+            float* xPtr = pX;
+            float* yPtr = pY;
+            int localCols = cols;
+            int localRows = rows;
+            int localBatch = batch;
+
+            if (batch * (long)rows >= 4096)
+            {
+                Parallel.For(0, localBatch, t =>
+                {
+                    ComputeRow(precision, wPtr, bPtr, xPtr + t * localCols, yPtr + t * localRows, localCols, localRows);
+                });
+            }
+            else
+            {
+                for (int t = 0; t < localBatch; t++)
+                {
+                    ComputeRow(precision, wPtr, bPtr, xPtr + t * localCols, yPtr + t * localRows, localCols, localRows);
+                }
+            }
+        }
+    }
+
+    private static void ComputeRow(
+        Ltx2WeightPrecision precision,
+        byte* wPtr,
+        float* bPtr,
+        float* xRow,
+        float* yRow,
+        int cols,
+        int rows)
+    {
+        switch (precision)
+        {
+            case Ltx2WeightPrecision.Bf16:
+            {
+                ushort* w = (ushort*)wPtr;
+                for (int r = 0; r < rows; r++)
+                {
+                    ushort* wr = w + (long)r * cols;
+                    float sum = bPtr != null ? bPtr[r] : 0f;
+                    for (int c = 0; c < cols; c++)
+                        sum += xRow[c] * BitConverter.UInt32BitsToSingle((uint)wr[c] << 16);
+                    yRow[r] = sum;
+                }
+                break;
+            }
+            case Ltx2WeightPrecision.Q8_0:
+            {
+                int bpr = cols / BlockSize;
+                long rowBytes = (long)bpr * Q8_0BlockBytes;
+                for (int r = 0; r < rows; r++)
+                {
+                    byte* wr = wPtr + r * rowBytes;
+                    float sum = bPtr != null ? bPtr[r] : 0f;
+                    for (int b = 0; b < bpr; b++)
+                    {
+                        byte* blk = wr + b * Q8_0BlockBytes;
+                        float d = (float)BitConverter.UInt16BitsToHalf(*(ushort*)blk);
+                        sbyte* qs = (sbyte*)(blk + 2);
+                        float* xb = xRow + b * BlockSize;
+                        float bsum = 0f;
+                        for (int k = 0; k < BlockSize; k++)
+                            bsum += qs[k] * xb[k];
+                        sum += bsum * d;
+                    }
+                    yRow[r] = sum;
+                }
+                break;
+            }
+            case Ltx2WeightPrecision.Q4_0:
+            {
+                int bpr = cols / BlockSize;
+                long rowBytes = (long)bpr * Q4_0BlockBytes;
+                for (int r = 0; r < rows; r++)
+                {
+                    byte* wr = wPtr + r * rowBytes;
+                    float sum = bPtr != null ? bPtr[r] : 0f;
+                    for (int b = 0; b < bpr; b++)
+                    {
+                        byte* blk = wr + b * Q4_0BlockBytes;
+                        float d = (float)BitConverter.UInt16BitsToHalf(*(ushort*)blk);
+                        byte* qs = blk + 2;
+                        float* xb = xRow + b * BlockSize;
+                        float bsum = 0f;
+                        for (int j = 0; j < 16; j++)
+                        {
+                            byte packed = qs[j];
+                            bsum += ((packed & 0x0F) - 8) * xb[j] + ((packed >> 4) - 8) * xb[j + 16];
+                        }
+                        sum += bsum * d;
+                    }
+                    yRow[r] = sum;
+                }
+                break;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Mathematically fuses a LoRA adapter delta <c>W += (alpha / rank) * (B @ A)</c> into a float32 weight matrix
+    /// <paramref name="baseWeight"/> of shape <c>[rows, cols]</c>.
+    /// </summary>
+    public static void FuseLoraDelta(
+        Span<float> baseWeight,
+        int rows,
+        int cols,
+        ReadOnlySpan<float> loraA,
+        ReadOnlySpan<float> loraB,
+        int rank,
+        float alpha)
+    {
+        if (rank <= 0)
+            throw new ArgumentOutOfRangeException(nameof(rank), "LoRA rank must be > 0.");
+        if (loraA.Length != rank * cols)
+            throw new ArgumentException($"loraA length {loraA.Length} != rank*cols ({rank * cols}).", nameof(loraA));
+        if (loraB.Length != rows * rank)
+            throw new ArgumentException($"loraB length {loraB.Length} != rows*rank ({rows * rank}).", nameof(loraB));
+
+        float scale = alpha / rank;
+        for (int r = 0; r < rows; r++)
+        {
+            int wRow = r * cols;
+            int bRow = r * rank;
+            for (int k = 0; k < rank; k++)
+            {
+                float bVal = loraB[bRow + k] * scale;
+                if (bVal == 0f) continue;
+                int aRow = k * cols;
+                for (int c = 0; c < cols; c++)
+                    baseWeight[wRow + c] += bVal * loraA[aRow + c];
+            }
+        }
+    }
+
+    /// <summary>
+    /// Attempts to locate and fuse matching distilled LoRA tensors from <paramref name="loraStore"/>
+    /// into <paramref name="baseWeight"/> for a diffusers weight tensor key (e.g. <c>transformer_blocks.0.attn1.to_q.weight</c>).
+    /// Returns <see langword="true"/> if a LoRA pair was found and fused.
+    /// </summary>
+    public static bool TryFuseFromStore(
+        ShardedSafetensorsStore? loraStore,
+        string baseWeightKey,
+        Span<float> baseWeight,
+        int rows,
+        int cols)
+    {
+        if (loraStore == null || string.IsNullOrEmpty(baseWeightKey))
+            return false;
+
+        string stem = baseWeightKey.EndsWith(".weight", StringComparison.Ordinal)
+            ? baseWeightKey[..^".weight".Length]
+            : baseWeightKey;
+
+        string? aKey = FindKey(loraStore, $"{stem}.lora_A.weight", $"{stem}.lora_A.default.weight", $"transformer.{stem}.lora_A.weight", $"diffusion_model.{stem}.lora_A.weight");
+        string? bKey = FindKey(loraStore, $"{stem}.lora_B.weight", $"{stem}.lora_B.default.weight", $"transformer.{stem}.lora_B.weight", $"diffusion_model.{stem}.lora_B.weight");
+        if (aKey == null || bKey == null)
+            return false;
+
+        SafetensorsTensorInfo aInfo = loraStore.GetTensorInfo(aKey);
+        SafetensorsTensorInfo bInfo = loraStore.GetTensorInfo(bKey);
+        if (aInfo.Shape.Length != 2 || bInfo.Shape.Length != 2)
+            return false;
+
+        int rank = (int)aInfo.Shape[0];
+        if ((int)aInfo.Shape[1] != cols || (int)bInfo.Shape[0] != rows || (int)bInfo.Shape[1] != rank)
+            return false;
+
+        float alpha = rank;
+        string? alphaKey = FindKey(loraStore, $"{stem}.alpha", $"transformer.{stem}.alpha", $"diffusion_model.{stem}.alpha");
+        if (alphaKey != null && loraStore.GetTensorInfo(alphaKey).ElementCount == 1)
+        {
+            Span<float> aBuf = stackalloc float[1];
+            loraStore.ReadAsFloat32(alphaKey, aBuf);
+            alpha = aBuf[0];
+        }
+
+        float[] aVals = loraStore.ReadAsFloat32Array(aKey);
+        float[] bVals = loraStore.ReadAsFloat32Array(bKey);
+        FuseLoraDelta(baseWeight, rows, cols, aVals, bVals, rank, alpha);
+        return true;
+    }
+
+    private static string? FindKey(ShardedSafetensorsStore store, params string[] candidates)
+    {
+        foreach (string c in candidates)
+        {
+            if (store.Contains(c))
+                return c;
+        }
+        return null;
+    }
+}
