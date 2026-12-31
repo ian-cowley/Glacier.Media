@@ -340,6 +340,9 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
     public int BlockSlabBytes => BlockLayout.TotalBytes;
     public long LoadMilliseconds { get; private set; }
     public double LastStepMilliseconds { get; private set; }
+    public double LastStepAdaLnCpuMilliseconds { get; private set; }
+    public double LastStepBlockExecMilliseconds { get; private set; }
+    public double LastStepProjMilliseconds { get; private set; }
     public int DistilledLoraTensorsFused { get; private set; }
 
     private readonly byte[][]? _blockSlabs;
@@ -1130,10 +1133,12 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
 
         EnsureRoPECached(vFrames, vH, vW, aFrames);
 
+        var projSw = Stopwatch.StartNew();
         var vX = new float[checked(vTokens * vDim)];
         var aX = new float[checked(aFrames * aDim)];
         MatMulF32Cpu(_videoProjInW, _videoProjInB, videoLatents, vX, Config.InChannels, vDim, vTokens);
         MatMulF32Cpu(_audioProjInW, _audioProjInB, audioLatents, aX, Config.AudioInChannels, aDim, aFrames);
+        double projMs = projSw.Elapsed.TotalMilliseconds;
 
         // Exact 2-layer GELU caption projections matching LTX2VideoTransformer3DModel (cached across steps!)
         float[] vTxt = [];
@@ -1187,6 +1192,7 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
         }
 
         // Exact sinusoidal AdaLN-single timestep embeddings
+        var adaSw = Stopwatch.StartNew();
         float scaledT = timestep * Config.TimestepScaleMultiplier;
         var (vTemb, vEmbT) = _videoTimeEmbed.Forward(scaledT);
         var (aTemb, aEmbT) = _audioTimeEmbed.Forward(scaledT);
@@ -1194,6 +1200,7 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
         var (vCaGate, _) = _videoCaGate.Forward(scaledT);
         var (aCaSs, _) = _audioCaScaleShift.Forward(scaledT);
         var (aCaGate, _) = _audioCaGate.Forward(scaledT);
+        LastStepAdaLnCpuMilliseconds = adaSw.Elapsed.TotalMilliseconds;
 
         if (!_videoTimeEmbed.HasWeights)
         {
@@ -1202,6 +1209,7 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
             for (int i = 0; i < aDim; i++) { aTemb[aDim + i] = fallbackBias; aTemb[4 * aDim + i] = fallbackBias; }
         }
 
+        var blkSw = Stopwatch.StartNew();
         if (IsMetalAccelerated)
         {
             ExecuteBlocksMetal(vX, vTokens, aX, aFrames, vTxt, numVideoTxtTokens, aTxt, numAudioTxtTokens, vTemb, aTemb, vCaSs, vCaGate, aCaSs, aCaGate);
@@ -1214,15 +1222,18 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
         {
             ExecuteBlocksCpu(vX, vTokens, aX, aFrames, vTxt, numVideoTxtTokens, aTxt, numAudioTxtTokens, vTemb, aTemb, vCaSs, vCaGate, aCaSs, aCaGate);
         }
+        LastStepBlockExecMilliseconds = blkSw.Elapsed.TotalMilliseconds;
 
         if (_fbEnabled)
             _fbStepIndex++;
 
+        projSw.Restart();
         ApplyFinalNormInPlace(vX, vTokens, vDim, _videoFinalScaleShift, vEmbT);
         ApplyFinalNormInPlace(aX, aFrames, aDim, _audioFinalScaleShift, aEmbT);
 
         MatMulF32Cpu(_videoProjOutW, _videoProjOutB, vX, videoVelocityOut, vDim, Config.OutChannels, vTokens);
         MatMulF32Cpu(_audioProjOutW, _audioProjOutB, aX, audioVelocityOut, aDim, Config.AudioOutChannels, aFrames);
+        LastStepProjMilliseconds = projMs + projSw.Elapsed.TotalMilliseconds;
 
         LastStepMilliseconds = sw.Elapsed.TotalMilliseconds;
     }

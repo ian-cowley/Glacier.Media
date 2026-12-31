@@ -44,6 +44,8 @@ public sealed unsafe class Ltx2SpatialLatentUpscaler : IDisposable
     private MediaGpuRuntime? _gpu;
     private IntPtr _fnConv3dImplicit;
     private IntPtr _fnF32ToF16;
+    private IntPtr _fnGroupNormSiluNhwc;
+    private IntPtr _fnPixelShuffle2xNhwc;
     private IntPtr _computeStream;
     private bool _disposed;
 
@@ -52,12 +54,13 @@ public sealed unsafe class Ltx2SpatialLatentUpscaler : IDisposable
     public int NumGroups => _numGroups;
     public bool HasTrainedWeights => true;
     public bool IsGpuAccelerated => _gpu != null && _fnConv3dImplicit != IntPtr.Zero && _fnF32ToF16 != IntPtr.Zero;
+    public bool IsFullGpuResident => IsGpuAccelerated && _fnGroupNormSiluNhwc != IntPtr.Zero && _fnPixelShuffle2xNhwc != IntPtr.Zero;
     public string ActiveBackend => IsGpuAccelerated ? _gpu!.ActiveBackend : "Cpu";
     public double LastUpsampleMilliseconds { get; private set; }
     public ulong PeakVramBytes { get; private set; }
 
     private sealed record Conv3dLayer(ushort[] WF16TapOutIn, float[] B, int OutC, int InC);
-    private sealed record Conv2dLayer(ushort[] WF16OutIn, float[] B, int OutC, int InC, int KH, int KW);
+    private sealed record Conv2dLayer(ushort[] WF16OutIn, float[] B, int OutC, int InC, int KH, int KW, ushort[]? WF16TapOutIn = null);
     private sealed record GroupNormLayer(float[] Weight, float[] Bias);
     private sealed record ResBlock3d(Conv3dLayer Conv1, GroupNormLayer Norm1, Conv3dLayer Conv2, GroupNormLayer Norm2);
 
@@ -83,6 +86,8 @@ public sealed unsafe class Ltx2SpatialLatentUpscaler : IDisposable
         {
             _fnConv3dImplicit = _gpu.TryGetFunction("conv3d_k3_implicit_f16_mma");
             _fnF32ToF16 = _gpu.TryGetFunction("f32_to_f16_batch");
+            _fnGroupNormSiluNhwc = _gpu.TryGetFunction("group_norm_silu_nhwc_f32");
+            _fnPixelShuffle2xNhwc = _gpu.TryGetFunction("pixel_shuffle_2x_nhwc_f32");
             if (_fnConv3dImplicit == IntPtr.Zero || _fnF32ToF16 == IntPtr.Zero)
             {
                 GlacierDiagnostics.LogWarning("[Ltx2SpatialLatentUpscaler] conv3d_k3_implicit_f16_mma unavailable; falling back to CPU.");
@@ -135,8 +140,9 @@ public sealed unsafe class Ltx2SpatialLatentUpscaler : IDisposable
                 int kH = (int)wi.Shape[2];
                 int kW = (int)wi.Shape[3];
                 ushort[] wf16 = PackConv2dF16OutInFromPtr(wPtr, wi.Dtype, outC, inC, kH, kW);
+                ushort[]? wf16Tap = (kH == 3 && kW == 3) ? PackConv2d3x3F16TapOutIn(wf16, outC, inC) : null;
                 float[] b = store.ReadAsFloat32Array(prefix + ".bias");
-                return new Conv2dLayer(wf16, b, outC, inC, kH, kW);
+                return new Conv2dLayer(wf16, b, outC, inC, kH, kW, wf16Tap);
             }
 
             GroupNormLayer LoadGn(string prefix) => new(
@@ -210,7 +216,8 @@ public sealed unsafe class Ltx2SpatialLatentUpscaler : IDisposable
                 w[i] = BitConverter.HalfToUInt16Bits((Half)Next(s));
             var b = new float[outC];
             for (int i = 0; i < outC; i++) b[i] = Next(0.02f);
-            return new Conv2dLayer(w, b, outC, inC, kH, kW);
+            ushort[]? wTap = (kH == 3 && kW == 3) ? PackConv2d3x3F16TapOutIn(w, outC, inC) : null;
+            return new Conv2dLayer(w, b, outC, inC, kH, kW, wTap);
         }
 
         GroupNormLayer MakeGn(int ch)
@@ -262,6 +269,13 @@ public sealed unsafe class Ltx2SpatialLatentUpscaler : IDisposable
         bool useGpu = IsGpuAccelerated && CanUseGpu();
         float[] input = unnormLatentsTHWC.Slice(0, expected).ToArray();
 
+        if (useGpu && IsFullGpuResident && _upsampleConv.WF16TapOutIn != null)
+        {
+            float[] gpuOut = Upsample2xGpuResident(input, vFrames, vH, vW, channels);
+            LastUpsampleMilliseconds = sw.Elapsed.TotalMilliseconds;
+            return gpuOut;
+        }
+
         using var scratch = new GpuScratch(useGpu ? _gpu : null, _computeStream, _fnConv3dImplicit, _fnF32ToF16);
 
         // 1. initial_conv -> initial_norm -> SiLU
@@ -289,6 +303,198 @@ public sealed unsafe class Ltx2SpatialLatentUpscaler : IDisposable
         PeakVramBytes = scratch.PeakBytes;
         LastUpsampleMilliseconds = sw.Elapsed.TotalMilliseconds;
         return output;
+    }
+
+    private float[] Upsample2xGpuResident(float[] inputNhwc, int t, int h, int w, int inC)
+    {
+        MediaGpuRuntime gpu = _gpu!;
+        IntPtr stream = _computeStream;
+        gpu.MakeCurrent();
+
+        IntPtr dX = IntPtr.Zero, dY = IntPtr.Zero, dZ = IntPtr.Zero, dTmp16 = IntPtr.Zero;
+        IntPtr dW = IntPtr.Zero, dB = IntPtr.Zero, dGnW = IntPtr.Zero, dGnB = IntPtr.Zero;
+        nuint xCap = 0, yCap = 0, zCap = 0, tmp16Cap = 0, wCap = 0, bCap = 0, gnWCap = 0, gnBCap = 0;
+        ulong peak = 0;
+
+        void Sync()
+        {
+            if (stream != IntPtr.Zero) gpu.Driver.Check(gpu.Driver.StreamSynchronize(stream), "Sync(upscalerRes)");
+            else gpu.Synchronize();
+        }
+
+        IntPtr Ensure(ref IntPtr ptr, ref nuint cap, nuint need)
+        {
+            if (cap < need)
+            {
+                if (ptr != IntPtr.Zero)
+                {
+                    Sync();
+                    gpu.FreeDevice(ptr);
+                }
+                ptr = gpu.AllocateDevice(need);
+                cap = need;
+                ulong cur = xCap + yCap + zCap + tmp16Cap + wCap + bCap + gnWCap + gnBCap;
+                if (cur > peak) peak = cur;
+            }
+            return ptr;
+        }
+
+        void HtoD(IntPtr dst, IntPtr src, nuint bytes)
+        {
+            if (stream != IntPtr.Zero)
+            {
+                gpu.Driver.Check(gpu.Driver.MemcpyHtoDAsync(dst, src, bytes, stream), "HtoD(upscalerRes)");
+                Sync();
+            }
+            else
+            {
+                gpu.CopyToDevice(dst, src, bytes);
+            }
+        }
+
+        void CastF32ToF16(IntPtr srcF32, IntPtr dstF16, int elems)
+        {
+            int nArg = elems;
+            void** args = stackalloc void*[3] { &srcF32, &dstF16, &nArg };
+            uint grid = (uint)((((long)elems + 3) / 4 + 255) / 256);
+            gpu.LaunchKernel(_fnF32ToF16, grid, 1, 1, 256, 1, 1, 0, stream, (IntPtr)args, "f32_to_f16_batch");
+        }
+
+        void RunConvImplicit(IntPtr srcF32, IntPtr dstF32, int curInC, int curOutC, int tt, int hh, int ww, ushort[] wf16Tap, float[] bias, int flags)
+        {
+            int totalN = tt * hh * ww;
+            int inElems = checked(totalN * curInC);
+            IntPtr tmp16 = Ensure(ref dTmp16, ref tmp16Cap, (nuint)((long)inElems * sizeof(ushort)));
+            CastF32ToF16(srcF32, tmp16, inElems);
+
+            nuint wBytes = (nuint)((long)wf16Tap.Length * sizeof(ushort));
+            nuint bBytes = (nuint)((long)bias.Length * sizeof(float));
+            if (dW != IntPtr.Zero) Sync();
+            IntPtr wPtr = Ensure(ref dW, ref wCap, wBytes);
+            IntPtr bPtr = Ensure(ref dB, ref bCap, bBytes);
+            fixed (ushort* pw = wf16Tap) HtoD(wPtr, (IntPtr)pw, wBytes);
+            fixed (float* pb = bias) HtoD(bPtr, (IntPtr)pb, bBytes);
+
+            int inCA = curInC, outCA = curOutC, tA = tt, hA = hh, wA = ww, flagsA = flags;
+            IntPtr resNull = IntPtr.Zero;
+            void** args = stackalloc void*[11];
+            args[0] = &tmp16; args[1] = &wPtr; args[2] = &dstF32; args[3] = &bPtr; args[4] = &resNull;
+            args[5] = &inCA; args[6] = &outCA; args[7] = &tA; args[8] = &hA; args[9] = &wA; args[10] = &flagsA;
+            uint gx = (uint)((curOutC + 127) / 128);
+            uint gy = (uint)((totalN + 127) / 128);
+            gpu.LaunchKernel(_fnConv3dImplicit, gx, gy, 1, 256, 1, 1, 0, stream, (IntPtr)args, "conv3d_k3_implicit_f16_mma");
+        }
+
+        void RunGroupNorm(IntPtr xPtr, GroupNormLayer gn, IntPtr resPtr, int n, int ch, bool applySilu)
+        {
+            nuint gnBytes = (nuint)((long)ch * sizeof(float));
+            if (dGnW != IntPtr.Zero) Sync();
+            IntPtr gwPtr = Ensure(ref dGnW, ref gnWCap, gnBytes);
+            IntPtr gbPtr = Ensure(ref dGnB, ref gnBCap, gnBytes);
+            fixed (float* pgw = gn.Weight) HtoD(gwPtr, (IntPtr)pgw, gnBytes);
+            fixed (float* pgb = gn.Bias) HtoD(gbPtr, (IntPtr)pgb, gnBytes);
+
+            int nA = n, cA = ch, gA = _numGroups, sA = applySilu ? 1 : 0;
+            float epsA = GroupNormEps;
+            void** args = stackalloc void*[9] { &xPtr, &gwPtr, &gbPtr, &resPtr, &nA, &cA, &gA, &epsA, &sA };
+            gpu.LaunchKernel(_fnGroupNormSiluNhwc, (uint)_numGroups, 1, 1, 256, 1, 1, 0, stream, (IntPtr)args, "group_norm_silu_nhwc_f32");
+        }
+
+        void RunResBlock(int curT, int curH, int curW, int ch, ResBlock3d rb)
+        {
+            int n = curT * curH * curW;
+            nuint actBytes = (nuint)((long)n * ch * sizeof(float));
+            IntPtr yPtr = Ensure(ref dY, ref yCap, actBytes);
+            IntPtr zPtr = Ensure(ref dZ, ref zCap, actBytes);
+            RunConvImplicit(dX, yPtr, ch, ch, curT, curH, curW, rb.Conv1.WF16TapOutIn, rb.Conv1.B, flags: 0);
+            RunGroupNorm(yPtr, rb.Norm1, IntPtr.Zero, n, ch, applySilu: true);
+            RunConvImplicit(yPtr, zPtr, ch, ch, curT, curH, curW, rb.Conv2.WF16TapOutIn, rb.Conv2.B, flags: 0);
+            // Fused GroupNorm2 + residual add (dX) + SiLU in-place on zPtr, then swap dX <-> dZ!
+            RunGroupNorm(zPtr, rb.Norm2, dX, n, ch, applySilu: true);
+            (dX, dZ) = (dZ, dX);
+            (xCap, zCap) = (zCap, xCap);
+        }
+
+        try
+        {
+            int midC = MidChannels;
+            nuint inBytes = (nuint)((long)inputNhwc.Length * sizeof(float));
+            IntPtr inPtr = Ensure(ref dX, ref xCap, inBytes);
+            fixed (float* px = inputNhwc) HtoD(inPtr, (IntPtr)px, inBytes);
+
+            // 1. initial_conv -> initial_norm -> SiLU
+            IntPtr y0 = Ensure(ref dY, ref yCap, (nuint)((long)t * h * w * midC * sizeof(float)));
+            RunConvImplicit(dX, y0, inC, midC, t, h, w, _initialConv.WF16TapOutIn, _initialConv.B, flags: 0);
+            RunGroupNorm(y0, _initialNorm, IntPtr.Zero, t * h * w, midC, applySilu: true);
+            (dX, dY) = (dY, dX);
+            (xCap, yCap) = (yCap, xCap);
+
+            // 2. Pre-upsample 3D ResBlocks
+            foreach (ResBlock3d rb in _preBlocks)
+                RunResBlock(t, h, w, midC, rb);
+
+            // 3. SpatialRationalResampler(scale=2.0): 2D Conv3x3 (flags=4) -> PixelShuffle(2) entirely in VRAM!
+            int outH = h * 2, outW = w * 2;
+            IntPtr up4Ptr = Ensure(ref dY, ref yCap, (nuint)((long)t * h * w * _upsampleConv.OutC * sizeof(float)));
+            RunConvImplicit(dX, up4Ptr, midC, _upsampleConv.OutC, t, h, w, _upsampleConv.WF16TapOutIn!, _upsampleConv.B, flags: 4);
+
+            IntPtr shufPtr = Ensure(ref dZ, ref zCap, (nuint)((long)t * outH * outW * midC * sizeof(float)));
+            {
+                int tA = t, hA = h, wA = w, ocA = midC;
+                long totalShuf = (long)t * outH * outW * midC;
+                void** pArgs = stackalloc void*[6] { &up4Ptr, &shufPtr, &tA, &hA, &wA, &ocA };
+                gpu.LaunchKernel(_fnPixelShuffle2xNhwc, (uint)((totalShuf + 255) / 256), 1, 1, 256, 1, 1, 0, stream, (IntPtr)pArgs, "pixel_shuffle_2x_nhwc_f32");
+            }
+            (dX, dZ) = (dZ, dX);
+            (xCap, zCap) = (zCap, xCap);
+
+            // 4. Post-upsample 3D ResBlocks
+            foreach (ResBlock3d rb in _postBlocks)
+                RunResBlock(t, outH, outW, midC, rb);
+
+            // 5. final_conv -> D2H
+            int outElems = checked(t * outH * outW * _finalConv.OutC);
+            nuint outBytes = (nuint)((long)outElems * sizeof(float));
+            IntPtr outPtr = Ensure(ref dY, ref yCap, outBytes);
+            RunConvImplicit(dX, outPtr, midC, _finalConv.OutC, t, outH, outW, _finalConv.WF16TapOutIn, _finalConv.B, flags: 0);
+
+            var output = new float[outElems];
+            Sync();
+            fixed (float* po = output) gpu.CopyToHost((IntPtr)po, outPtr, outBytes);
+            PeakVramBytes = peak;
+            return output;
+        }
+        finally
+        {
+            try { Sync(); } catch { /* best-effort unwind sync */ }
+            if (dX != IntPtr.Zero) gpu.FreeDevice(dX);
+            if (dY != IntPtr.Zero) gpu.FreeDevice(dY);
+            if (dZ != IntPtr.Zero) gpu.FreeDevice(dZ);
+            if (dTmp16 != IntPtr.Zero) gpu.FreeDevice(dTmp16);
+            if (dW != IntPtr.Zero) gpu.FreeDevice(dW);
+            if (dB != IntPtr.Zero) gpu.FreeDevice(dB);
+            if (dGnW != IntPtr.Zero) gpu.FreeDevice(dGnW);
+            if (dGnB != IntPtr.Zero) gpu.FreeDevice(dGnB);
+        }
+    }
+
+    private static ushort[] PackConv2d3x3F16TapOutIn(ushort[] wOutIn3x3, int outC, int inC)
+    {
+        var dst = new ushort[checked(9 * outC * inC)];
+        int tapPlane = outC * inC;
+        Parallel.For(0, outC, oc =>
+        {
+            int srcOcBase = oc * inC * 9;
+            int dstOcOff = oc * inC;
+            for (int ic = 0; ic < inC; ic++)
+            {
+                int srcBase = srcOcBase + ic * 9;
+                int dstBase = dstOcOff + ic;
+                for (int tap = 0; tap < 9; tap++)
+                    dst[tap * tapPlane + dstBase] = wOutIn3x3[srcBase + tap];
+            }
+        });
+        return dst;
     }
 
     private bool CanUseGpu()

@@ -168,39 +168,91 @@ public sealed unsafe class AsyncBlockStreamer : IDisposable
             FreeStreamSlots();
         }
 
-        for (int b = _residentDeviceSlots.Count; b < target; b++)
+        // Double-buffered temporary pinned host staging cuts cold mmap H2D pin time ~3-4x on Windows WDDM
+        // (pageable cuMemcpyHtoD bounces through a tiny driver buffer instead of full PCIe 4.0 DMA).
+        IntPtr pinStage0 = IntPtr.Zero, pinStage1 = IntPtr.Zero;
+        IntPtr ev0 = IntPtr.Zero, ev1 = IntPtr.Zero;
+        bool hasStage0 = false, hasStage1 = false;
+        bool useAsyncPin = target - _residentDeviceSlots.Count >= 2 && _slotCapacityBytes > 0 && !_driver.IsMetal;
+        if (useAsyncPin)
         {
-            var (hostPtr, byteSize) = getBlockSource(b);
-            if (byteSize > _slotCapacityBytes)
+            if (_driver.MemHostAlloc(out pinStage0, _slotCapacityBytes, 0) != 0) pinStage0 = IntPtr.Zero;
+            if (pinStage0 != IntPtr.Zero && _driver.MemHostAlloc(out pinStage1, _slotCapacityBytes, 0) != 0) pinStage1 = IntPtr.Zero;
+            if (pinStage0 != IntPtr.Zero && pinStage1 != IntPtr.Zero)
             {
-                throw new ArgumentOutOfRangeException(
-                    nameof(getBlockSource),
-                    $"Block {b} size ({byteSize} bytes) exceeds streamer slot capacity ({_slotCapacityBytes} bytes).");
+                if (_driver.EventCreate(out ev0, 0) != 0) ev0 = IntPtr.Zero;
+                if (_driver.EventCreate(out ev1, 0) != 0) ev1 = IntPtr.Zero;
             }
+        }
+        bool doubleBufferedPin = pinStage0 != IntPtr.Zero && pinStage1 != IntPtr.Zero && ev0 != IntPtr.Zero && ev1 != IntPtr.Zero;
+        int pinIdx = 0;
 
-            IntPtr devPtr = IntPtr.Zero;
-            try
+        try
+        {
+            for (int b = _residentDeviceSlots.Count; b < target; b++)
             {
-                nuint allocBytes = byteSize > 0 ? byteSize : 1;
-                devPtr = _driver.AllocateDevice(allocBytes);
-                if (byteSize > 0)
-                    _driver.Check(_driver.MemcpyHtoD(devPtr, hostPtr, byteSize), $"MemcpyHtoD(resident:{b})");
-
-                _residentDeviceSlots.Add(devPtr);
-                _residentSlotSizes.Add(allocBytes);
-                _residentVramBytes += allocBytes;
-                devPtr = IntPtr.Zero;
-            }
-            catch (Exception ex)
-            {
-                if (devPtr != IntPtr.Zero)
+                var (hostPtr, byteSize) = getBlockSource(b);
+                if (byteSize > _slotCapacityBytes)
                 {
-                    try { _driver.FreeDevice(devPtr); } catch { /* ignore */ }
+                    throw new ArgumentOutOfRangeException(
+                        nameof(getBlockSource),
+                        $"Block {b} size ({byteSize} bytes) exceeds streamer slot capacity ({_slotCapacityBytes} bytes).");
                 }
-                GlacierDiagnostics.LogWarning(
-                    $"[AsyncBlockStreamer] Stopped pinning resident blocks at {b}/{target} ({ex.Message}); streaming remaining blocks.", ex);
-                break;
+
+                IntPtr devPtr = IntPtr.Zero;
+                try
+                {
+                    nuint allocBytes = byteSize > 0 ? byteSize : 1;
+                    devPtr = _driver.AllocateDevice(allocBytes);
+                    if (byteSize > 0)
+                    {
+                        if (doubleBufferedPin)
+                        {
+                            int s = pinIdx & 1;
+                            IntPtr stage = s == 0 ? pinStage0 : pinStage1;
+                            IntPtr ev = s == 0 ? ev0 : ev1;
+                            bool pending = s == 0 ? hasStage0 : hasStage1;
+                            if (pending)
+                                _driver.Check(_driver.EventSynchronize(ev), $"EventSynchronize(pinStage:{s})");
+                            Buffer.MemoryCopy((void*)hostPtr, (void*)stage, _slotCapacityBytes, byteSize);
+                            _driver.Check(_driver.MemcpyHtoDAsync(devPtr, stage, byteSize, _transferStream), $"MemcpyHtoDAsync(resident:{b})");
+                            _driver.Check(_driver.EventRecord(ev, _transferStream), $"EventRecord(pinStage:{s})");
+                            if (s == 0) hasStage0 = true; else hasStage1 = true;
+                            pinIdx++;
+                        }
+                        else
+                        {
+                            _driver.Check(_driver.MemcpyHtoD(devPtr, hostPtr, byteSize), $"MemcpyHtoD(resident:{b})");
+                        }
+                    }
+
+                    _residentDeviceSlots.Add(devPtr);
+                    _residentSlotSizes.Add(allocBytes);
+                    _residentVramBytes += allocBytes;
+                    devPtr = IntPtr.Zero;
+                }
+                catch (Exception ex)
+                {
+                    if (devPtr != IntPtr.Zero)
+                    {
+                        try { _driver.FreeDevice(devPtr); } catch { /* ignore */ }
+                    }
+                    GlacierDiagnostics.LogWarning(
+                        $"[AsyncBlockStreamer] Stopped pinning resident blocks at {b}/{target} ({ex.Message}); streaming remaining blocks.", ex);
+                    break;
+                }
             }
+        }
+        finally
+        {
+            if (hasStage0 || hasStage1)
+            {
+                try { _driver.StreamSynchronize(_transferStream); } catch { /* ignore */ }
+            }
+            if (ev0 != IntPtr.Zero) _driver.EventDestroy(ev0);
+            if (ev1 != IntPtr.Zero) _driver.EventDestroy(ev1);
+            if (pinStage0 != IntPtr.Zero) _driver.MemFreeHost(pinStage0);
+            if (pinStage1 != IntPtr.Zero) _driver.MemFreeHost(pinStage1);
         }
 
         bool allResident = totalBlockCount > 0 && _residentDeviceSlots.Count >= totalBlockCount;

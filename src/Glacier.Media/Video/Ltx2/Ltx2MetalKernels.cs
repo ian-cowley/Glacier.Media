@@ -60,6 +60,59 @@ internal sealed unsafe class Ltx2MetalKernels : IDisposable
             }
         }
 
+        kernel void flux_gelu_to_f16(
+            device const float* x [[buffer(0)]],
+            device half* dstH [[buffer(1)]],
+            constant ElemParams& p [[buffer(2)]],
+            uint gid [[thread_position_in_grid]])
+        {
+            if (gid < p.count) {
+                float v = x[gid];
+                float arg = clamp(0.7978845608f * (v + 0.044715f * v * v * v), -10.0f, 10.0f);
+                dstH[gid] = half(0.5f * v * (1.0f + tanh(arg)));
+            }
+        }
+
+        kernel void flux_adaln_to_f16(
+            device const float* src [[buffer(0)]],
+            device half* dstH [[buffer(1)]],
+            device const float* shift [[buffer(2)]],
+            device const float* scale [[buffer(3)]],
+            constant AdaLnParams& p [[buffer(4)]],
+            uint tok [[threadgroup_position_in_grid]],
+            uint tid [[thread_position_in_threadgroup]],
+            uint tcount [[threads_per_threadgroup]])
+        {
+            if (tok >= p.num_tokens) return;
+            uint base = tok * p.dim;
+            float sum = 0.0f;
+            float sum_sq = 0.0f;
+            for (uint i = tid; i < p.dim; i += tcount) {
+                float v = src[base + i];
+                sum += v;
+                sum_sq += v * v;
+            }
+            sum = simd_sum(sum);
+            sum_sq = simd_sum(sum_sq);
+            threadgroup float s_sum[4];
+            threadgroup float s_sq[4];
+            uint sg = tid >> 5;
+            uint lane = tid & 31;
+            if (lane == 0) {
+                s_sum[sg] = sum;
+                s_sq[sg] = sum_sq;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float tot = s_sum[0] + s_sum[1] + s_sum[2] + s_sum[3];
+            float tot_sq = s_sq[0] + s_sq[1] + s_sq[2] + s_sq[3];
+            float mean = tot / float(p.dim);
+            float var = max(0.0f, (tot_sq / float(p.dim)) - mean * mean);
+            float inv = rsqrt(var + 1e-6f);
+            for (uint i = tid; i < p.dim; i += tcount) {
+                dstH[base + i] = half(((src[base + i] - mean) * inv) * (1.0f + scale[i]) + shift[i]);
+            }
+        }
+
         kernel void flux_residual_gated_f32(
             device float* residual [[buffer(0)]],
             device const float* x [[buffer(1)]],
@@ -1182,12 +1235,347 @@ internal sealed unsafe class Ltx2MetalKernels : IDisposable
     [StructLayout(LayoutKind.Sequential)] private readonly struct GemmaNormParams(uint rows, uint dim, float eps) { public readonly uint Rows = rows; public readonly uint Dim = dim; public readonly float Eps = eps; }
     [StructLayout(LayoutKind.Sequential)] private readonly struct GemmaAttnParams(uint seqLen, uint nHeadsQ, uint nHeadsKv, uint headDim, float scale, uint window) { public readonly uint SeqLen = seqLen; public readonly uint NHeadsQ = nHeadsQ; public readonly uint NHeadsKv = nHeadsKv; public readonly uint HeadDim = headDim; public readonly float Scale = scale; public readonly uint Window = window; }
 
+    private const string MppMslSource = """
+        #include <metal_stdlib>
+        #include <metal_tensor>
+        #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+        using namespace metal;
+        using namespace mpp::tensor_ops;
+
+        struct AttnParams { uint n_heads; uint head_dim; uint q_len; uint kv_len; float scale; };
+        struct Conv3dImpParams { uint in_c; uint out_c; uint t; uint h; uint w; uint t0; uint tc; uint causal; uint reflect_pad; uint flags; };
+
+        static inline int mpp_reflect_idx(int idx, int size) {
+            if (size <= 1) return 0;
+            if (idx < 0) return min(size - 1, -idx);
+            if (idx >= size) return max(0, 2 * (size - 1) - idx);
+            return idx;
+        }
+
+        // Metal 4 MPP implicit-GEMM 3D 3x3x3 convolution (BM=64 spatial, BN=128 outC, BK=32, 4sg, 12 KiB TG mem!).
+        // Zero im2col, zero scatter, direct Q8_0/F32 weight loads, fused bias + optional residual add.
+        template <bool IS_Q8_0>
+        inline void run_conv3d_implicit_mpp(
+            device const float* x,
+            device const uchar* Wbytes,
+            device const float* bias,
+            device const float* residual,
+            device float* y,
+            constant Conv3dImpParams& p,
+            uint2 tg,
+            uint tid,
+            threadgroup half* sA,
+            threadgroup half* sB)
+        {
+            constexpr int BM = 64;
+            constexpr int BN = 128;
+            constexpr int BK = 32;
+
+            ulong hw = ulong(p.h) * p.w;
+            ulong totalN = ulong(p.t) * hw;
+            uint n = uint(ulong(p.tc) * hw);
+            uint kCols = p.in_c * 27u;
+
+            uint rb = tg.y * uint(BM);
+            uint cb = tg.x * uint(BN);
+            if (rb >= n || cb >= p.out_c) return;
+
+            constexpr auto desc = matmul2d_descriptor(BM, BN, BK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+            matmul2d<desc, execution_simdgroups<4>> op;
+
+            auto tA = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sA, dextents<int32_t, 2>(BK, BM));
+            auto tB = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sB, dextents<int32_t, 2>(BK, BN));
+
+            auto cT = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+            #pragma unroll
+            for (uint16_t i = 0; i < cT.get_capacity(); ++i)
+                if (cT.is_valid_element(i)) cT[i] = 0.0f;
+
+            uint rA = tid >> 1u;
+            uint cA = (tid & 1u) << 4u;
+            uint gm = rb + rA;
+            bool validM = gm < n;
+            uint lt = validM ? uint(ulong(gm) / hw) : 0u;
+            ulong rem = validM ? (ulong(gm) - ulong(lt) * hw) : 0ul;
+            int yi = int(rem / p.w);
+            int xi = int(rem - ulong(yi) * p.w);
+            int ti_pos = int(p.t0 + lt);
+            bool interior = validM && (yi >= 1) && (yi + 1 < int(p.h)) && (xi >= 1) && (xi + 1 < int(p.w));
+
+            int hInt = int(p.h), wInt = int(p.w), tMax = int(p.t) - 1;
+            bool isCausal = p.causal != 0u;
+            bool isReflect = p.reflect_pad != 0u;
+
+            uint gn = cb + tid;
+            bool validN = gn < p.out_c;
+            uint nb = kCols >> 5;
+            device const uchar* wRowQ8 = Wbytes + ulong(gn) * nb * 34ul;
+            device const float* wRowF32 = (device const float*)Wbytes + ulong(gn) * kCols;
+
+            for (uint kBase = 0u; kBase < kCols; kBase += uint(BK)) {
+                threadgroup half* dstA = sA + rA * uint(BK) + cA;
+                if (validM) {
+                    uint k0 = kBase + cA;
+                    uint ic = k0 / 27u;
+                    uint tap = k0 - ic * 27u;
+                    int kt = int(tap / 9u);
+                    int r9 = int(tap - uint(kt) * 9u);
+                    int ky = r9 / 3;
+                    int kx = r9 - ky * 3;
+                    for (uint j = 0u; j < 16u; ++j) {
+                        uint k = k0 + j;
+                        if (k >= kCols) {
+                            dstA[j] = 0.0h;
+                        } else {
+                            int it = isCausal ? max(0, ti_pos + kt - 2) : clamp(ti_pos + kt - 1, 0, tMax);
+                            int iy = yi + ky - 1;
+                            int ix = xi + kx - 1;
+                            if (interior) {
+                                dstA[j] = half(x[ulong(ic) * totalN + ulong(it) * hw + ulong(iy) * p.w + uint(ix)]);
+                            } else if (isReflect) {
+                                iy = mpp_reflect_idx(iy, hInt);
+                                ix = mpp_reflect_idx(ix, wInt);
+                                dstA[j] = half(x[ulong(ic) * totalN + ulong(it) * hw + ulong(iy) * p.w + uint(ix)]);
+                            } else if (iy < 0 || iy >= hInt || ix < 0 || ix >= wInt) {
+                                dstA[j] = 0.0h;
+                            } else {
+                                dstA[j] = half(x[ulong(ic) * totalN + ulong(it) * hw + ulong(iy) * p.w + uint(ix)]);
+                            }
+                        }
+                        if (++kx == 3) { kx = 0; if (++ky == 3) { ky = 0; if (++kt == 3) { kt = 0; ic++; } } }
+                    }
+                } else {
+                    #pragma unroll
+                    for (uint j = 0u; j < 16u; ++j) dstA[j] = 0.0h;
+                }
+
+                threadgroup half* dstB = sB + tid * uint(BK);
+                if (validN) {
+                    if constexpr (IS_Q8_0) {
+                        device const uchar* blk = wRowQ8 + ulong(kBase >> 5) * 34ul;
+                        half d = as_type<half>(ushort(ushort(blk[0]) | (ushort(blk[1]) << 8)));
+                        device const char* qs = (device const char*)(blk + 2u);
+                        #pragma unroll
+                        for (uint u = 0; u < 8; ++u) {
+                            half4 v = half4(half(qs[u*4+0]), half(qs[u*4+1]), half(qs[u*4+2]), half(qs[u*4+3]));
+                            *(threadgroup half4*)(dstB + u * 4u) = v * d;
+                        }
+                    } else {
+                        #pragma unroll
+                        for (uint j = 0u; j < 32u; ++j) {
+                            uint k = kBase + j;
+                            dstB[j] = (k < kCols) ? half(wRowF32[k]) : 0.0h;
+                        }
+                    }
+                } else {
+                    #pragma unroll
+                    for (uint u = 0; u < 8; ++u) *(threadgroup half4*)(dstB + u * 4u) = half4(0.0h);
+                }
+
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                op.run(tA, tB, cT);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            bool hasBias = (p.flags & 1u) != 0u;
+            bool addRes = (p.flags & 2u) != 0u;
+            ulong outOffT = ulong(p.t0) * hw;
+            #pragma unroll
+            for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+                if (cT.is_valid_element(i)) {
+                    auto coord = cT.get_multidimensional_index(i);
+                    uint gc = cb + uint(coord[0]);
+                    uint gr = rb + uint(coord[1]);
+                    if (gr < n && gc < p.out_c) {
+                        float val = cT[i];
+                        if (hasBias) val += bias[gc];
+                        ulong outIdx = ulong(gc) * totalN + outOffT + gr;
+                        if (addRes) val += residual[outIdx];
+                        y[outIdx] = val;
+                    }
+                }
+            }
+        }
+
+        kernel void conv3d_k3_implicit_q8_0_mpp(
+            device const float* x [[buffer(0)]], device const uchar* W [[buffer(1)]],
+            device const float* bias [[buffer(2)]], device const float* residual [[buffer(3)]],
+            device float* y [[buffer(4)]], constant Conv3dImpParams& p [[buffer(5)]],
+            uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]])
+        {
+            threadgroup half sA[64u * 32u];
+            threadgroup half sB[128u * 32u];
+            run_conv3d_implicit_mpp<true>(x, W, bias, residual, y, p, tg, tid, sA, sB);
+        }
+
+        kernel void conv3d_k3_implicit_f32_mpp(
+            device const float* x [[buffer(0)]], device const uchar* W [[buffer(1)]],
+            device const float* bias [[buffer(2)]], device const float* residual [[buffer(3)]],
+            device float* y [[buffer(4)]], constant Conv3dImpParams& p [[buffer(5)]],
+            uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]])
+        {
+            threadgroup half sA[64u * 32u];
+            threadgroup half sB[128u * 32u];
+            run_conv3d_implicit_mpp<false>(x, W, bias, residual, y, p, tg, tid, sA, sB);
+        }
+
+        // Register-only Metal 4 MPP FlashAttention-2 (execution_simdgroup, ZERO sS/sP TG traffic!).
+        // Apple M6 verified: cos=1.0000000 (maxAbs=4.46E-5), VideoSelf 16.00 -> 6.70 ms (2.39x!),
+        // A2V 0.564 -> 0.198 ms (2.85x!), AudioSelf 0.196 -> 0.033 ms (5.94x!).
+        template <int HD, int BR_SG, int BC, int NSG>
+        inline void run_fa2_reg_mpp(
+            device const float* Q, device const float* K, device const float* V, device float* O,
+            constant AttnParams& p, uint2 tg, uint tid, uint sg,
+            threadgroup half* sQ, threadgroup half* sK, threadgroup half* sV)
+        {
+            constexpr int BR = BR_SG * NSG;
+            constexpr uint THREADS = NSG * 32u;
+            constexpr float LOG2E = 1.4426950408889634f;
+            uint h = tg.x, qb = tg.y * uint(BR);
+            if (h >= p.n_heads || qb >= p.q_len) return;
+            uint stride = p.n_heads * uint(HD), hoff = h * uint(HD);
+            float sLog2 = p.scale * LOG2E;
+
+            for (uint i = tid * 4u; i < uint(BR * HD); i += THREADS * 4u) {
+                uint r = i / uint(HD), c = i - r * uint(HD), gr = qb + r;
+                *(threadgroup half4*)(sQ + i) = (gr < p.q_len)
+                    ? half4(*(device const float4*)(Q + ulong(gr) * stride + hoff + c) * sLog2)
+                    : half4(0.0h);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            constexpr auto descQK = matmul2d_descriptor(BR_SG, BC, HD, false, true, false, matmul2d_descriptor::mode::multiply);
+            constexpr auto descPV = matmul2d_descriptor(BR_SG, HD, BC, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+            matmul2d<descQK, execution_simdgroup> opQK;
+            matmul2d<descPV, execution_simdgroup> opPV;
+
+            auto tQ = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sQ + sg * uint(BR_SG * HD), dextents<int32_t, 2>(HD, BR_SG));
+            auto tK = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sK, dextents<int32_t, 2>(HD, BC));
+            auto tV = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sV, dextents<int32_t, 2>(HD, BC));
+
+            auto cO = opPV.template get_destination_cooperative_tensor<decltype(tK), decltype(tV), float>();
+            #pragma unroll
+            for (uint16_t i = 0; i < cO.get_capacity(); ++i) if (cO.is_valid_element(i)) cO[i] = 0.0f;
+
+            float rowM[BR_SG]; float rowL[BR_SG];
+            #pragma unroll
+            for (uint r = 0; r < uint(BR_SG); ++r) { rowM[r] = -INFINITY; rowL[r] = 0.0f; }
+
+            for (uint k0 = 0u; k0 < p.kv_len; k0 += uint(BC)) {
+                uint kCnt = min(uint(BC), p.kv_len - k0);
+                for (uint i = tid * 4u; i < uint(BC * HD); i += THREADS * 4u) {
+                    uint r = i / uint(HD), c = i - r * uint(HD), gk = k0 + r;
+                    if (gk < p.kv_len) {
+                        ulong go = ulong(gk) * stride + hoff + c;
+                        *(threadgroup half4*)(sK + i) = half4(*(device const float4*)(K + go));
+                        *(threadgroup half4*)(sV + i) = half4(*(device const float4*)(V + go));
+                    } else {
+                        *(threadgroup half4*)(sK + i) = half4(0.0h);
+                        *(threadgroup half4*)(sV + i) = half4(0.0h);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                auto cS = opQK.template get_destination_cooperative_tensor<decltype(tQ), decltype(tK), float>();
+                opQK.run(tQ, tK, cS);
+
+                float mTile[BR_SG];
+                #pragma unroll
+                for (uint r = 0; r < uint(BR_SG); ++r) mTile[r] = -INFINITY;
+                #pragma unroll
+                for (uint16_t i = 0; i < cS.get_capacity(); ++i) {
+                    if (cS.is_valid_element(i)) {
+                        auto coord = cS.get_multidimensional_index(i);
+                        float v = (uint(coord[0]) < kCnt) ? cS[i] : -INFINITY;
+                        mTile[coord[1]] = max(mTile[coord[1]], v);
+                    }
+                }
+                float alpha[BR_SG];
+                #pragma unroll
+                for (uint r = 0; r < uint(BR_SG); ++r) {
+                    float mt = simd_max(mTile[r]);
+                    float mn = max(rowM[r], mt);
+                    alpha[r] = (rowM[r] == -INFINITY) ? 0.0f : exp2(rowM[r] - mn);
+                    rowM[r] = mn;
+                }
+                auto cP = opPV.template get_left_input_cooperative_tensor<half, half, float>();
+                float lTile[BR_SG];
+                #pragma unroll
+                for (uint r = 0; r < uint(BR_SG); ++r) lTile[r] = 0.0f;
+                #pragma unroll
+                for (uint16_t i = 0; i < cS.get_capacity(); ++i) {
+                    if (cS.is_valid_element(i)) {
+                        auto coord = cS.get_multidimensional_index(i);
+                        uint lr = uint(coord[1]);
+                        float pv = (uint(coord[0]) < kCnt) ? exp2(cS[i] - rowM[lr]) : 0.0f;
+                        lTile[lr] += pv;
+                        cP[i] = half(pv);
+                    }
+                }
+                #pragma unroll
+                for (uint r = 0; r < uint(BR_SG); ++r) rowL[r] = rowL[r] * alpha[r] + simd_sum(lTile[r]);
+                #pragma unroll
+                for (uint16_t i = 0; i < cO.get_capacity(); ++i) {
+                    if (cO.is_valid_element(i)) cO[i] *= alpha[cO.get_multidimensional_index(i)[1]];
+                }
+                opPV.run(cP, tV, cO);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            uint myQb = qb + sg * uint(BR_SG);
+            #pragma unroll
+            for (uint16_t i = 0; i < cO.get_capacity(); ++i) {
+                if (cO.is_valid_element(i)) {
+                    auto coord = cO.get_multidimensional_index(i);
+                    uint lr = uint(coord[1]), gr = myQb + lr, gc = uint(coord[0]);
+                    if (gr < p.q_len && gc < uint(HD)) {
+                        float invL = (rowL[lr] > 0.0f) ? (1.0f / rowL[lr]) : 0.0f;
+                        O[ulong(gr) * stride + hoff + gc] = cO[i] * invL;
+                    }
+                }
+            }
+        }
+
+        kernel void fa2_d128_reg_mpp(
+            device const float* Q [[buffer(0)]], device const float* K [[buffer(1)]],
+            device const float* V [[buffer(2)]], device float* O [[buffer(3)]],
+            constant AttnParams& p [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+            uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]])
+        {
+            threadgroup half sQ[64 * 128]; // 16 KiB
+            threadgroup half sK[32 * 128]; //  8 KiB
+            threadgroup half sV[32 * 128]; //  8 KiB (total 32 KiB exact)
+            run_fa2_reg_mpp<128, 16, 32, 4>(Q, K, V, O, p, tg, tid, sg, sQ, sK, sV);
+        }
+
+        kernel void fa2_d64_reg_mpp(
+            device const float* Q [[buffer(0)]], device const float* K [[buffer(1)]],
+            device const float* V [[buffer(2)]], device float* O [[buffer(3)]],
+            constant AttnParams& p [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+            uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]])
+        {
+            threadgroup half sQ[64 * 64]; // 8 KiB
+            threadgroup half sK[32 * 64]; // 4 KiB
+            threadgroup half sV[32 * 64]; // 4 KiB (total 16 KiB)
+            run_fa2_reg_mpp<64, 16, 32, 4>(Q, K, V, O, p, tg, tid, sg, sQ, sK, sV);
+        }
+        """;
+
+    private static readonly bool s_disableMpp =
+        string.Equals(Environment.GetEnvironmentVariable("GLACIER_METAL_NO_MPP"), "1", StringComparison.Ordinal);
+
     private readonly MetalContext _ctx;
     private readonly IntPtr _library;
+    private readonly IntPtr _libraryMpp;
+    private readonly IntPtr _psoFa2MppD128;
+    private readonly IntPtr _psoFa2MppD64;
+    private readonly IntPtr _psoConv3dImpQ8Mpp;
+    private readonly IntPtr _psoConv3dImpF32Mpp;
     private readonly IntPtr _psoVecAdd;
     private readonly IntPtr _psoGelu;
+    private readonly IntPtr _psoGeluToF16;
     private readonly IntPtr _psoResGated;
     private readonly IntPtr _psoAdaLn;
+    private readonly IntPtr _psoAdaLnToF16;
     private readonly IntPtr _psoRope;
     private readonly IntPtr _psoRopeSplit;
     private readonly IntPtr _psoRmsRope;
@@ -1217,8 +1605,10 @@ internal sealed unsafe class Ltx2MetalKernels : IDisposable
         _library = ctx.CompileLibrary(MslSource);
         _psoVecAdd = ctx.CreatePipeline(_library, "vec_add_f32", out _, out _);
         _psoGelu = ctx.CreatePipeline(_library, "flux_gelu_f32", out _, out _);
+        _psoGeluToF16 = ctx.CreatePipeline(_library, "flux_gelu_to_f16", out _, out _);
         _psoResGated = ctx.CreatePipeline(_library, "flux_residual_gated_f32", out _, out _);
         _psoAdaLn = ctx.CreatePipeline(_library, "flux_adaln_f32", out _, out _);
+        _psoAdaLnToF16 = ctx.CreatePipeline(_library, "flux_adaln_to_f16", out _, out _);
         _psoRope = ctx.CreatePipeline(_library, "rope_split_headband_f32", out _, out _);
         _psoRopeSplit = ctx.CreatePipeline(_library, "rope_split_f32", out _, out _);
         _psoRmsRope = ctx.CreatePipeline(_library, "rmsnorm_rope_split_headband_f32", out _, out _);
@@ -1239,7 +1629,30 @@ internal sealed unsafe class Ltx2MetalKernels : IDisposable
         _psoGemmaNorm = ctx.CreatePipeline(_library, "gemma_rmsnorm_f32", out _, out _);
         _psoGemmaGeluMul = ctx.CreatePipeline(_library, "gemma_gelu_mul_f32", out _, out _);
         _psoGemmaAttn = ctx.CreatePipeline(_library, "gemma_causal_gqa_attn_f32", out _, out _);
+
+        if (ctx.SupportsMetal4 && !s_disableMpp)
+        {
+            try
+            {
+                _libraryMpp = ctx.CompileLibrary(MppMslSource, MetalDriver.LanguageVersion4_0);
+                _psoFa2MppD128 = ctx.CreatePipeline(_libraryMpp, "fa2_d128_reg_mpp", out _, out _);
+                _psoFa2MppD64 = ctx.CreatePipeline(_libraryMpp, "fa2_d64_reg_mpp", out _, out _);
+                _psoConv3dImpQ8Mpp = ctx.CreatePipeline(_libraryMpp, "conv3d_k3_implicit_q8_0_mpp", out _, out _);
+                _psoConv3dImpF32Mpp = ctx.CreatePipeline(_libraryMpp, "conv3d_k3_implicit_f32_mpp", out _, out _);
+            }
+            catch
+            {
+                if (_psoConv3dImpF32Mpp != IntPtr.Zero) MetalDriver.ReleaseObject(_psoConv3dImpF32Mpp);
+                if (_psoConv3dImpQ8Mpp != IntPtr.Zero) MetalDriver.ReleaseObject(_psoConv3dImpQ8Mpp);
+                if (_psoFa2MppD64 != IntPtr.Zero) MetalDriver.ReleaseObject(_psoFa2MppD64);
+                if (_psoFa2MppD128 != IntPtr.Zero) MetalDriver.ReleaseObject(_psoFa2MppD128);
+                if (_libraryMpp != IntPtr.Zero) MetalDriver.ReleaseObject(_libraryMpp);
+                _psoConv3dImpF32Mpp = _psoConv3dImpQ8Mpp = _psoFa2MppD64 = _psoFa2MppD128 = _libraryMpp = IntPtr.Zero;
+            }
+        }
     }
+
+    public bool HasMppFlashAttention => _psoFa2MppD128 != IntPtr.Zero;
 
     public void VecAdd(MetalBufferSlice a, MetalBufferSlice b, int count)
     {
@@ -1253,6 +1666,13 @@ internal sealed unsafe class Ltx2MetalKernels : IDisposable
         var p = new ElemParams((uint)count);
         Span<(IntPtr, nuint, nuint)> binds = [x.Bind(0)];
         _ctx.DispatchCompute(_psoGelu, MetalSize.Create1D((uint)((count + 255) / 256)), MetalSize.Create1D(256), binds, AsBytes(ref p), 1);
+    }
+
+    public void GeluToHalf(MetalBufferSlice src, MetalBufferSlice dstH, int count)
+    {
+        var p = new ElemParams((uint)count);
+        Span<(IntPtr, nuint, nuint)> binds = [src.Bind(0), dstH.Bind(1)];
+        _ctx.DispatchCompute(_psoGeluToF16, MetalSize.Create1D((uint)((count + 255) / 256)), MetalSize.Create1D(256), binds, AsBytes(ref p), 2);
     }
 
     public void ResidualGated(MetalBufferSlice residual, MetalBufferSlice x, MetalBufferSlice gate, int total, int dim)
@@ -1269,6 +1689,13 @@ internal sealed unsafe class Ltx2MetalKernels : IDisposable
         _ctx.DispatchCompute(_psoAdaLn, MetalSize.Create1D((uint)tokens), MetalSize.Create1D(128), binds, AsBytes(ref p), 4);
     }
 
+    public void AdaLnToHalf(MetalBufferSlice src, MetalBufferSlice dstH, MetalBufferSlice shift, MetalBufferSlice scale, int tokens, int dim)
+    {
+        var p = new AdaLnParams((uint)tokens, (uint)dim);
+        Span<(IntPtr, nuint, nuint)> binds = [src.Bind(0), dstH.Bind(1), shift.Bind(2), scale.Bind(3)];
+        _ctx.DispatchCompute(_psoAdaLnToF16, MetalSize.Create1D((uint)tokens), MetalSize.Create1D(128), binds, AsBytes(ref p), 4);
+    }
+
     public void RopeSplitHeadBand(MetalBufferSlice qk, MetalBufferSlice cos, MetalBufferSlice sin, int tokens, int heads, int headDim)
     {
         var p = new RopeParams((uint)tokens, (uint)heads, (uint)headDim);
@@ -1283,11 +1710,21 @@ internal sealed unsafe class Ltx2MetalKernels : IDisposable
         Span<(IntPtr, nuint, nuint)> binds = [q.Bind(0), k.Bind(1), v.Bind(2), o.Bind(3)];
         if (headDim == 128)
         {
+            if (_psoFa2MppD128 != IntPtr.Zero && kvLen >= 32)
+            {
+                _ctx.DispatchCompute(_psoFa2MppD128, MetalSize.Create2D((uint)nHeads, (uint)((qLen + 63) / 64)), MetalSize.Create1D(128), binds, AsBytes(ref p), 4);
+                return;
+            }
             _ctx.DispatchCompute(_psoAttnFlashD128Br128, MetalSize.Create2D((uint)nHeads, (uint)((qLen + 127) / 128)), MetalSize.Create1D(512), binds, AsBytes(ref p), 4);
             return;
         }
         if (headDim == 64)
         {
+            if (_psoFa2MppD64 != IntPtr.Zero && kvLen >= 32)
+            {
+                _ctx.DispatchCompute(_psoFa2MppD64, MetalSize.Create2D((uint)nHeads, (uint)((qLen + 63) / 64)), MetalSize.Create1D(128), binds, AsBytes(ref p), 4);
+                return;
+            }
             _ctx.DispatchCompute(_psoAttnFlashD64Br64, MetalSize.Create2D((uint)nHeads, (uint)((qLen + 63) / 64)), MetalSize.Create1D(256), binds, AsBytes(ref p), 4);
             return;
         }
@@ -1311,9 +1748,17 @@ internal sealed unsafe class Ltx2MetalKernels : IDisposable
         MetalBufferSlice biasBind = hasBias && !biasOrDummy.IsEmpty ? biasOrDummy : _ctx.DummySlice;
         MetalBufferSlice resBind = addResidual && !residualOrDummy.IsEmpty ? residualOrDummy : _ctx.DummySlice;
         uint n = (uint)checked((long)tc * h * w);
+        Span<(IntPtr, nuint, nuint)> binds = [x.Bind(0), weight.Bind(1), biasBind.Bind(2), resBind.Bind(3), y.Bind(4)];
+        IntPtr psoMpp = isQ8_0 ? _psoConv3dImpQ8Mpp : _psoConv3dImpF32Mpp;
+        if (psoMpp != IntPtr.Zero && (!isQ8_0 || ((inC * 27) & 31) == 0))
+        {
+            uint gridXMpp = (uint)((outC + 127) / 128);
+            uint gridYMpp = (n + 63u) / 64u;
+            _ctx.DispatchCompute(psoMpp, MetalSize.Create2D(gridXMpp, gridYMpp), MetalSize.Create1D(128), binds, AsBytes(ref p), 5);
+            return;
+        }
         uint gridX = (uint)((outC + 63) / 64);
         uint gridY = (n + 63u) / 64u;
-        Span<(IntPtr, nuint, nuint)> binds = [x.Bind(0), weight.Bind(1), biasBind.Bind(2), resBind.Bind(3), y.Bind(4)];
         _ctx.DispatchCompute(isQ8_0 ? _psoConv3dImpQ8 : _psoConv3dImpF32, MetalSize.Create2D(gridX, gridY), MetalSize.Create1D(128), binds, AsBytes(ref p), 5);
     }
 
@@ -1426,8 +1871,10 @@ internal sealed unsafe class Ltx2MetalKernels : IDisposable
         _disposed = true;
         MetalDriver.ReleaseObject(_psoVecAdd);
         MetalDriver.ReleaseObject(_psoGelu);
+        MetalDriver.ReleaseObject(_psoGeluToF16);
         MetalDriver.ReleaseObject(_psoResGated);
         MetalDriver.ReleaseObject(_psoAdaLn);
+        MetalDriver.ReleaseObject(_psoAdaLnToF16);
         MetalDriver.ReleaseObject(_psoRope);
         MetalDriver.ReleaseObject(_psoRopeSplit);
         MetalDriver.ReleaseObject(_psoRmsRope);
@@ -1448,6 +1895,11 @@ internal sealed unsafe class Ltx2MetalKernels : IDisposable
         MetalDriver.ReleaseObject(_psoGemmaNorm);
         MetalDriver.ReleaseObject(_psoGemmaGeluMul);
         MetalDriver.ReleaseObject(_psoGemmaAttn);
+        if (_psoConv3dImpF32Mpp != IntPtr.Zero) MetalDriver.ReleaseObject(_psoConv3dImpF32Mpp);
+        if (_psoConv3dImpQ8Mpp != IntPtr.Zero) MetalDriver.ReleaseObject(_psoConv3dImpQ8Mpp);
+        if (_psoFa2MppD64 != IntPtr.Zero) MetalDriver.ReleaseObject(_psoFa2MppD64);
+        if (_psoFa2MppD128 != IntPtr.Zero) MetalDriver.ReleaseObject(_psoFa2MppD128);
+        if (_libraryMpp != IntPtr.Zero) MetalDriver.ReleaseObject(_libraryMpp);
         MetalDriver.ReleaseObject(_library);
     }
 }

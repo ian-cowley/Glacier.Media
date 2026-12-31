@@ -693,4 +693,66 @@ public sealed class Ltx2DiTResidencyAndPerfTests
             Environment.SetEnvironmentVariable("GLACIER_LTX2_SAGE_ATTN", prevSage);
         }
     }
+
+    [CudaFact(requireModel: false)]
+    public void RealLtx2_BeastHillClimbProfile_Cuda()
+    {
+        string? ltx2Dir = Environment.GetEnvironmentVariable("GLACIER_LTX2_DIR");
+        if (string.IsNullOrWhiteSpace(ltx2Dir) || !Directory.Exists(ltx2Dir))
+            return;
+
+        string cachePath = Environment.GetEnvironmentVariable("GLACIER_LTX2_CACHE_PATH")
+            ?? Path.Combine(ltx2Dir, "ltx2_19b_distilled.ltx2q4k");
+        string? gemmaCache = Environment.GetEnvironmentVariable("GLACIER_LTX2_GEMMA_CACHE_PATH");
+        string outDir = Environment.GetEnvironmentVariable("GLACIER_LTX2_HC_OUT_DIR")
+            ?? Path.Combine(Path.GetTempPath(), "glacier_ltx2_hc");
+        bool upscale2x = string.Equals(Environment.GetEnvironmentVariable("GLACIER_LTX2_UPSCALE_2X"), "1", StringComparison.Ordinal);
+        string tag = upscale2x ? "HD 1024x640" : "SD 512x320";
+
+        var loadSw = Stopwatch.StartNew();
+        using var pipe = Ltx2GenerationPipeline.LoadFromDirectory(
+            ltx2Dir,
+            precision: Ltx2WeightPrecision.Q4_K,
+            devicePreference: MediaDevicePreference.Cuda,
+            slabCachePath: cachePath,
+            loadRealTextAndDecoders: true,
+            gemmaCachePath: gemmaCache);
+        long loadMs = loadSw.ElapsedMilliseconds;
+
+        var opts = new Ltx2GenerationOptions
+        {
+            Width = 512,
+            Height = 320,
+            DurationSec = 2.0f,
+            Fps = 24,
+            NumSteps = 8,
+            Seed = 42,
+            Upscale2x = upscale2x,
+            UseDistilledSchedule = true,
+            WeightPrecision = Ltx2WeightPrecision.Q4_K,
+            DevicePreference = MediaDevicePreference.Cuda
+        };
+
+        var genSw = Stopwatch.StartNew();
+        var res = pipe.Generate(
+            "A cinematic slow push-in shot of a rain-slicked futuristic server room with glowing cyan fiber optic racks and crisp reflections",
+            opts);
+        long genMs = genSw.ElapsedMilliseconds;
+
+        // Also log single-step steady-state DiT breakdown (step 8 of warm VRAM residency)
+        _output.WriteLine($"[HC {tag}] LastStepMs={pipe.DiT.LastStepMilliseconds:F1} (AdaLnCpu={pipe.DiT.LastStepAdaLnCpuMilliseconds:F1}, BlkExec={pipe.DiT.LastStepBlockExecMilliseconds:F1}, ProjInOut={pipe.DiT.LastStepProjMilliseconds:F1})");
+
+        Directory.CreateDirectory(outDir);
+        int[] picks = [0, res.Frames.Count / 2, res.Frames.Count - 1];
+        foreach (int fi in picks)
+        {
+            string png = Path.Combine(outDir, $"frame_{fi:D2}.png");
+            Glacier.Media.Image.PngWriter.SavePng24(png, res.Frames[fi], res.Width, res.Height);
+        }
+
+        _output.WriteLine($"[HC {tag}] LoadMs={loadMs} | EncodeMs={pipe.LastEncodeMilliseconds:F1} (Gemma={pipe.LastGemmaEncodeMilliseconds:F1}, Conn={pipe.LastConnectorsMilliseconds:F1}) | DenoiseMs={pipe.LastDenoiseMilliseconds:F1} | DecodeMs={pipe.LastDecodeMilliseconds:F1} (Up={pipe.LastUpscaleMilliseconds:F1}, Vid={pipe.LastVideoDecodeMilliseconds:F1}, Aud={pipe.LastAudioDecodeMilliseconds:F1}) | TotalGenMs={genMs}");
+        _output.WriteLine($"[HC {tag}] Res={pipe.DiT.ResidentBlockCount}/{pipe.DiT.TotalBlockCount} | ResVRAM={pipe.DiT.ResidentWeightVramBytes / 1048576.0:F1} MiB | PeakStreamVRAM={pipe.PeakStreamVramBytes / 1048576.0:F1} MiB | HostReg={pipe.DiT.RegisteredHostRangeCount} | PinMs={pipe.DiT.LastResidencyPinMilliseconds} (fgPin={pipe.DiT.LastPinOnlyMilliseconds}, hostReg={pipe.DiT.LastHostRegisterMilliseconds}) | FusedQ8Act={pipe.DiT.IsFusedQ8ActActive} | CudaGraph={pipe.DiT.IsCudaGraphEnabled} | Out={res.Width}x{res.Height}x{res.Frames.Count}f | Audio={res.AudioSamples?.Length ?? 0}");
+
+        Assert.True(res.Frames.Count > 0 && res.HasAudio);
+    }
 }

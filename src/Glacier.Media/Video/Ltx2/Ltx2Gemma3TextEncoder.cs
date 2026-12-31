@@ -580,7 +580,7 @@ public sealed unsafe class Ltx2Gemma3TextEncoder : IDisposable
                         }
 
                         GemmaRmsNormInPlace(projOut, postAttnNorm, seqLen, HiddenSize);
-                        for (int i = 0; i < x.Length; i++) x[i] += projOut[i];
+                        AddInPlaceSimd(x, projOut);
 
                         GemmaRmsNorm(x, preFfNorm, hNorm, seqLen, HiddenSize);
                         fixed (float* pH = hNorm) fixed (float* pG = gate) fixed (float* pU = up)
@@ -593,12 +593,7 @@ public sealed unsafe class Ltx2Gemma3TextEncoder : IDisposable
                             gpu.CopyToHost((IntPtr)pU, dUp, mBytes);
                         }
 
-                        for (int i = 0; i < gate.Length; i++)
-                        {
-                            float g = gate[i];
-                            float gelu = 0.5f * g * (1f + MathF.Tanh(0.7978845608f * (g + 0.044715f * g * g * g)));
-                            gate[i] = gelu * up[i];
-                        }
+                        GeluMulInPlaceParallel(gate, up);
 
                         fixed (float* pG = gate) fixed (float* pM = mlpOut)
                         {
@@ -609,7 +604,7 @@ public sealed unsafe class Ltx2Gemma3TextEncoder : IDisposable
                         }
 
                         GemmaRmsNormInPlace(mlpOut, postFfNorm, seqLen, HiddenSize);
-                        for (int i = 0; i < x.Length; i++) x[i] += mlpOut[i];
+                        AddInPlaceSimd(x, mlpOut);
 
                         if (l < NumLayers - 1)
                         {
@@ -757,35 +752,67 @@ public sealed unsafe class Ltx2Gemma3TextEncoder : IDisposable
         });
     }
 
+    private static void GeluMulInPlaceParallel(float[] gate, float[] up)
+    {
+        int len = gate.Length;
+        int chunk = Math.Max(4096, len / Math.Max(1, Environment.ProcessorCount * 2));
+        Parallel.For(0, (len + chunk - 1) / chunk, ci =>
+        {
+            int start = ci * chunk;
+            int end = Math.Min(len, start + chunk);
+            for (int i = start; i < end; i++)
+            {
+                float g = gate[i];
+                float gelu = 0.5f * g * (1f + MathF.Tanh(0.7978845608f * (g + 0.044715f * g * g * g)));
+                gate[i] = gelu * up[i];
+            }
+        });
+    }
+
+    private static void AddInPlaceSimd(float[] dst, float[] src)
+    {
+        int len = dst.Length;
+        int vw = System.Numerics.Vector<float>.Count;
+        int simdEnd = len - (len % vw);
+        int i = 0;
+        for (; i < simdEnd; i += vw)
+        {
+            var v = System.Numerics.Vector.LoadUnsafe(ref dst[0], (nuint)i)
+                  + System.Numerics.Vector.LoadUnsafe(ref src[0], (nuint)i);
+            v.CopyTo(dst.AsSpan(i, vw));
+        }
+        for (; i < len; i++) dst[i] += src[i];
+    }
+
     private static void StoreHiddenLayer(float[] stacked, float[] layer, int seqLen, int layerIdx, int numLayers)
     {
         int packedDim = HiddenSize * numLayers;
-        for (int t = 0; t < seqLen; t++)
+        Parallel.For(0, seqLen, t =>
         {
             int srcBase = t * HiddenSize;
             int dstBase = t * packedDim + layerIdx;
             for (int d = 0; d < HiddenSize; d++)
                 stacked[dstBase + d * numLayers] = layer[srcBase + d];
-        }
+        });
     }
 
     private static void GemmaRmsNorm(float[] src, float[] w, float[] dst, int tokens, int dim)
     {
-        for (int t = 0; t < tokens; t++)
+        Parallel.For(0, tokens, t =>
         {
             int b = t * dim;
             double sumSq = 0;
             for (int i = 0; i < dim; i++) { float v = src[b + i]; sumSq += (double)v * v; }
             float inv = 1f / MathF.Sqrt((float)(sumSq / dim) + RmsEps);
             for (int i = 0; i < dim; i++) dst[b + i] = src[b + i] * inv * (1f + w[i]);
-        }
+        });
     }
 
     private static void GemmaRmsNormInPlace(float[] x, float[] w, int tokens, int dim) => GemmaRmsNorm(x, w, x, tokens, dim);
 
     private static void GemmaHeadRmsNormInPlace(float[] x, float[] w, int tokens, int heads, int headDim)
     {
-        for (int t = 0; t < tokens; t++)
+        Parallel.For(0, tokens, t =>
         {
             for (int h = 0; h < heads; h++)
             {
@@ -795,7 +822,7 @@ public sealed unsafe class Ltx2Gemma3TextEncoder : IDisposable
                 float inv = 1f / MathF.Sqrt((float)(sumSq / headDim) + RmsEps);
                 for (int i = 0; i < headDim; i++) x[b + i] = x[b + i] * inv * (1f + w[i]);
             }
-        }
+        });
     }
 
     private static (float[] Cos, float[] Sin) BuildRope(int[] posIds, int headDim, double theta, double linearScale)
@@ -821,7 +848,7 @@ public sealed unsafe class Ltx2Gemma3TextEncoder : IDisposable
     private static void ApplyRopeHalfInPlace(float[] x, float[] cos, float[] sin, int tokens, int heads, int headDim)
     {
         int half = headDim / 2;
-        for (int t = 0; t < tokens; t++)
+        Parallel.For(0, tokens, t =>
         {
             int cb = t * half;
             for (int h = 0; h < heads; h++)
@@ -837,7 +864,7 @@ public sealed unsafe class Ltx2Gemma3TextEncoder : IDisposable
                     x[b + half + i] = x1 * c + x0 * s;
                 }
             }
-        }
+        });
     }
 
     private static void CausalGqaAttention(float[] q, float[] k, float[] v, float[] output, int[] mask, int seqLen, float scale, int window)

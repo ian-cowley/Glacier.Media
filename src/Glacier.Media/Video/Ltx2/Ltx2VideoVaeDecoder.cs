@@ -962,9 +962,9 @@ public sealed unsafe class Ltx2RealVideoVaeDecoder : IDisposable
             curC = outC; curT = outT; curH = outH; curW = outW;
         }
 
-        // Include final RGB24 staging buffer on device
+        // Final stage: dFeat is released before dRgb is allocated (avoids double-counting at HD!)
         long rgbBytes = (long)curT * _patchSizeT * (curH * _patchSize) * (curW * _patchSize) * 3L;
-        long finalStagePeak = (long)curT * curH * curW * (curC * (sizeof(float) + sizeof(ushort)) + _convOut.OutC * sizeof(float)) + rgbBytes;
+        long finalStagePeak = (long)curT * curH * curW * (curC * sizeof(ushort) + _convOut.OutC * sizeof(float)) + rgbBytes;
         if (finalStagePeak > peak) peak = finalStagePeak;
         return peak;
     }
@@ -978,11 +978,11 @@ public sealed unsafe class Ltx2RealVideoVaeDecoder : IDisposable
             return forcedTileT >= t ? t : Math.Max(3, forcedTileT);
 
         long untiledPeak = EstimatePeakActivationBytes(t, h, w);
-        long activationBudget = (long)(safeAvailableBytes * 0.45);
+        long activationBudget = (long)(safeAvailableBytes * 0.55);
         if (untiledPeak <= activationBudget)
             return t;
 
-        // Binary-search / step down largest latent tile length in [3 .. t - 1] fitting within 0.45 * SafeAvailableBytes
+        // Pick largest latent tile length in [3 .. t - 1] fitting within 0.55 * SafeAvailableBytes
         int bestTileT = 3;
         for (int candidate = t - 1; candidate >= 3; candidate--)
         {
@@ -1219,6 +1219,16 @@ public sealed unsafe class Ltx2RealVideoVaeDecoder : IDisposable
             IntPtr convOutPtr = EnsureBuf(ref dAux, ref auxCap, (nuint)((long)curT * curH * curW * _convOut.OutC * sizeof(float)));
             Conv3dImplicit(finalTmp16, convOutPtr, IntPtr.Zero, curC, curT, curH, curW, _convOut);
 
+            // Release dFeat before allocating dRgb to reduce HD peak VRAM by up to 524 MiB
+            if (dFeat != IntPtr.Zero)
+            {
+                if (stream != IntPtr.Zero) gpu.Driver.Check(gpu.Driver.StreamSynchronize(stream), "StreamSynchronize(preRgb)");
+                else gpu.Synchronize();
+                gpu.FreeDevice(dFeat);
+                dFeat = IntPtr.Zero;
+                featCap = 0;
+            }
+
             int p = _patchSize, pt = _patchSizeT;
             int outFrames = curT * pt, outHpx = curH * p, outWpx = curW * p;
             int frameBytes = checked(outHpx * outWpx * 3);
@@ -1294,25 +1304,20 @@ public sealed unsafe class Ltx2RealVideoVaeDecoder : IDisposable
             int temporalScale = 1 << _upBlocks.Length;
             int pt = _patchSizeT;
             int totalOutFrames = checked(((t - 1) * temporalScale + 1) * pt);
-            int effectiveHalo = Math.Min(2, Math.Max(1, (tileT - 1) / 2));
+            int haloLatent = tileT >= 5 ? 2 : 1;
+            int overlapLatent = Math.Min(2 * haloLatent, tileT - 1);
+            int strideLatent = Math.Max(1, tileT - overlapLatent);
 
             var tiles = new List<(int TStart, int TEnd)>(8);
-            int coreStart = 0;
-            while (coreStart < t)
+            int tStartCur = 0;
+            while (tStartCur < t)
             {
-                int tStart = Math.Max(0, coreStart - effectiveHalo);
-                int tEnd = Math.Min(t, tStart + tileT);
-                if (tEnd == t && t - tileT >= 0 && tiles.Count > 0)
-                {
-                    int shiftedStart = Math.Min(tStart, t - tileT);
-                    if (shiftedStart >= 0 && shiftedStart <= coreStart - effectiveHalo)
-                        tStart = shiftedStart;
-                }
-                tiles.Add((tStart, tEnd));
-                if (tEnd >= t) break;
-                int coreEnd = tEnd - effectiveHalo;
-                if (coreEnd <= coreStart) coreEnd = coreStart + 1;
-                coreStart = coreEnd;
+                int tEndCur = Math.Min(t, tStartCur + tileT);
+                if (tEndCur == t && t - tileT >= 0 && tiles.Count > 0)
+                    tStartCur = Math.Min(tStartCur, t - tileT);
+                tiles.Add((tStartCur, tEndCur));
+                if (tEndCur >= t) break;
+                tStartCur += strideLatent;
             }
 
             LastDecodeUsedTemporalTiling = true;
