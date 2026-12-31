@@ -514,17 +514,49 @@ public sealed class Ltx2GenerationPipeline : IDisposable
             outH = height * 2;
         }
 
-        var vDecSw = Stopwatch.StartNew();
-        List<byte[]> frames = _realVideoVae != null
-            ? _realVideoVae.Decode(finalVLatents, vFrames, decVH, decVW, Config.Transformer.InChannels)
-            : VideoDecoder.Decode(finalVLatents, vFrames, decVH, decVW, Config.Transformer.InChannels, numFrames, outW, outH);
-        LastVideoDecodeMilliseconds = vDecSw.Elapsed.TotalMilliseconds;
+        bool overlapDecode = _realVideoVae != null && _realAudioVocoder != null &&
+                             !string.Equals(Environment.GetEnvironmentVariable("GLACIER_LTX2_NO_OVERLAP_DECODE"), "1", StringComparison.Ordinal) &&
+                             !OperatingSystem.IsMacOS(); // Metal shares a single non-concurrent command-buffer queue in pipeline
 
-        var aDecSw = Stopwatch.StartNew();
-        float[] audioPcm = _realAudioVocoder != null
-            ? _realAudioVocoder.Decode(aLatents, aFrames, Config.Transformer.AudioInChannels)
-            : AudioVocoder.Decode(aLatents, aFrames, Config.Transformer.AudioInChannels, actualDuration);
-        LastAudioDecodeMilliseconds = aDecSw.Elapsed.TotalMilliseconds;
+        List<byte[]> frames;
+        float[] audioPcm = [];
+        if (overlapDecode)
+        {
+            double audioMs = 0.0;
+            var audioTask = System.Threading.Tasks.Task.Run(() =>
+            {
+                var aSw = Stopwatch.StartNew();
+                float[] pcm = _realAudioVocoder!.Decode(aLatents, aFrames, Config.Transformer.AudioInChannels);
+                audioMs = aSw.Elapsed.TotalMilliseconds;
+                return pcm;
+            });
+
+            var vDecSw = Stopwatch.StartNew();
+            try
+            {
+                frames = _realVideoVae!.Decode(finalVLatents, vFrames, decVH, decVW, Config.Transformer.InChannels);
+                LastVideoDecodeMilliseconds = vDecSw.Elapsed.TotalMilliseconds;
+            }
+            finally
+            {
+                audioPcm = audioTask.GetAwaiter().GetResult();
+                LastAudioDecodeMilliseconds = audioMs;
+            }
+        }
+        else
+        {
+            var vDecSw = Stopwatch.StartNew();
+            frames = _realVideoVae != null
+                ? _realVideoVae.Decode(finalVLatents, vFrames, decVH, decVW, Config.Transformer.InChannels)
+                : VideoDecoder.Decode(finalVLatents, vFrames, decVH, decVW, Config.Transformer.InChannels, numFrames, outW, outH);
+            LastVideoDecodeMilliseconds = vDecSw.Elapsed.TotalMilliseconds;
+
+            var aDecSw = Stopwatch.StartNew();
+            audioPcm = _realAudioVocoder != null
+                ? _realAudioVocoder.Decode(aLatents, aFrames, Config.Transformer.AudioInChannels)
+                : AudioVocoder.Decode(aLatents, aFrames, Config.Transformer.AudioInChannels, actualDuration);
+            LastAudioDecodeMilliseconds = aDecSw.Elapsed.TotalMilliseconds;
+        }
         int outSampleRate = _realAudioVocoder?.SampleRate ?? AudioVocoder.SampleRate;
         int outChannels = _realAudioVocoder?.Channels ?? AudioVocoder.Channels;
         LastDecodeMilliseconds = decSw.Elapsed.TotalMilliseconds;
