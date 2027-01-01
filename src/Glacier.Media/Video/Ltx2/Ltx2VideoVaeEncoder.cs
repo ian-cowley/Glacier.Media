@@ -58,6 +58,7 @@ public sealed unsafe class Ltx2RealVideoVaeEncoder : IDisposable
     private MetalContext? _metalCtx;
     private MetalInferenceKernels? _metalInf;
     private Ltx2MetalKernels? _metalLtx;
+    private int _activeMetalWeightBuffers;
     private bool _disposed;
 
     public bool HasTrainedWeights { get; }
@@ -183,7 +184,7 @@ public sealed unsafe class Ltx2RealVideoVaeEncoder : IDisposable
             if (useQ8Gpu && (kCols % Ltx2WeightQuantizer.BlockSize) == 0)
             {
                 var q8 = new byte[Ltx2WeightQuantizer.GetEncodedByteSize(outC, kCols, Ltx2WeightPrecision.Q8_0)];
-                Ltx2WeightQuantizer.QuantizeFloatToQ8_0(wF32, q8, outC, kCols);
+                Ltx2WeightQuantizer.QuantizeFloatToQ8_0Parallel(wF32, q8, outC, kCols);
                 return new Conv3dLayer(null, q8, b, outC, inC);
             }
             return new Conv3dLayer(wF32, null, b, outC, inC);
@@ -1144,25 +1145,92 @@ public sealed unsafe class Ltx2RealVideoVaeEncoder : IDisposable
         }
     }
 
+    /// <summary>Number of live wired Metal weight buffers retained by the encoder (always 0 outside EncodeMetalResident).</summary>
+    internal int ActiveMetalWeightBuffers => _activeMetalWeightBuffers;
+
+    /// <summary>Number of encoder Conv3D layers cached as compact unwired host-RAM Q8_0 byte arrays.</summary>
+    internal int HostQuantizedWeightCount => EnumerateHostQ8Stats().Count;
+
+    /// <summary>Total bytes of unwired host-RAM Q8_0 weight arrays (0 extra wired GPU memory during DiT/VAE decode).</summary>
+    internal long HostQuantizedWeightBytes => EnumerateHostQ8Stats().Bytes;
+
+    private (int Count, long Bytes) EnumerateHostQ8Stats()
+    {
+        int count = 0;
+        long bytes = 0;
+        void Add(Conv3dLayer l)
+        {
+            if (l.WQ8 != null) { count++; bytes += l.WQ8.Length + (long)l.B.Length * sizeof(float); }
+        }
+        Add(_convIn);
+        foreach (var db in _downBlocks)
+        {
+            foreach (var rb in db.Resnets) { Add(rb.Conv1); Add(rb.Conv2); }
+            Add(db.DownsamplerConv);
+        }
+        foreach (var rb in _midBlocks) { Add(rb.Conv1); Add(rb.Conv2); }
+        Add(_convOut);
+        return (count, bytes);
+    }
+
+    private (MetalBufferSlice W, MetalBufferSlice B, bool IsQ8) UploadTransientMetalWeights(
+        Conv3dLayer conv,
+        MetalContext ctx,
+        List<MetalBufferSlice> deferredFree,
+        List<IntPtr> transientWeightPtrs)
+    {
+        // Only unwired host-RAM Q8_0 bytes persist across calls. All MTLBuffers are transient and
+        // strictly freed at FlushAndFree / finally so 0 B remain wired alongside Ltx2DiT on 32 GiB UMA.
+        bool isQ8 = conv.WQ8 != null;
+        long wBytes = isQ8 ? conv.WQ8!.Length : (long)conv.W!.Length * sizeof(float);
+        long bBytes = (long)conv.B.Length * sizeof(float);
+
+        MetalBufferSlice sW = ctx.AllocateSlice((nuint)wBytes);
+        deferredFree.Add(sW);
+        transientWeightPtrs.Add(sW.ContentsPtr);
+        _activeMetalWeightBuffers++;
+        if (isQ8)
+            conv.WQ8!.AsSpan().CopyTo(new Span<byte>((void*)sW.ContentsPtr, conv.WQ8!.Length));
+        else
+            conv.W!.AsSpan().CopyTo(new Span<float>((void*)sW.ContentsPtr, conv.W!.Length));
+
+        MetalBufferSlice sB = ctx.AllocateSlice((nuint)bBytes);
+        deferredFree.Add(sB);
+        transientWeightPtrs.Add(sB.ContentsPtr);
+        _activeMetalWeightBuffers++;
+        conv.B.AsSpan().CopyTo(new Span<float>((void*)sB.ContentsPtr, conv.B.Length));
+        return (sW, sB, isQ8);
+    }
+
     private (float[] Feat, int C, int T, int H, int W) EncodeMetalResident(float[] initFeat, int c, int t, int h, int w)
     {
         MetalContext ctx = _metalCtx!;
         Ltx2MetalKernels ltx = _metalLtx!;
         var deferredFree = new List<MetalBufferSlice>(32);
+        var transientWeightPtrs = new List<IntPtr>(16);
+
+        void ReleaseDeferredList(MetalBufferSlice keep)
+        {
+            for (int i = deferredFree.Count - 1; i >= 0; i--)
+            {
+                var s = deferredFree[i];
+                if (s.ContentsPtr != keep.ContentsPtr)
+                {
+                    if (transientWeightPtrs.Remove(s.ContentsPtr))
+                        _activeMetalWeightBuffers--;
+                    ctx.FreeDevice(s.ContentsPtr);
+                }
+            }
+            deferredFree.Clear();
+            if (!keep.IsEmpty)
+                deferredFree.Add(keep);
+        }
 
         void FlushAndFree(MetalBufferSlice keep)
         {
             if (ctx.IsBatchActive)
                 ctx.EndBatchAndWait();
-            for (int i = deferredFree.Count - 1; i >= 0; i--)
-            {
-                var s = deferredFree[i];
-                if (s.ContentsPtr != keep.ContentsPtr)
-                    ctx.FreeDevice(s.ContentsPtr);
-            }
-            deferredFree.Clear();
-            if (!keep.IsEmpty)
-                deferredFree.Add(keep);
+            ReleaseDeferredList(keep);
         }
 
         MetalBufferSlice Track(MetalBufferSlice s)
@@ -1178,22 +1246,9 @@ public sealed unsafe class Ltx2RealVideoVaeEncoder : IDisposable
             return s;
         }
 
-        MetalBufferSlice UploadWeights(Conv3dLayer conv, out bool isQ8)
-        {
-            isQ8 = conv.WQ8 != null;
-            if (isQ8)
-            {
-                var sW = Track(ctx.AllocateSlice((nuint)conv.WQ8!.Length));
-                conv.WQ8.AsSpan().CopyTo(new Span<byte>((void*)sW.ContentsPtr, conv.WQ8.Length));
-                return sW;
-            }
-            return AllocCopy(conv.W!);
-        }
-
         MetalBufferSlice EncodeConv(MetalBufferSlice sIn, int inC, int tt, int hh, int ww, Conv3dLayer conv, MetalBufferSlice residualOrDummy, bool addResidual)
         {
-            var sW = UploadWeights(conv, out bool isQ8);
-            var sB = AllocCopy(conv.B);
+            var (sW, sB, isQ8) = UploadTransientMetalWeights(conv, ctx, deferredFree, transientWeightPtrs);
             var sOut = Track(ctx.AllocateSlice((nuint)((long)conv.OutC * tt * hh * ww * sizeof(float))));
             ltx.Conv3dImplicit(isQ8, sIn, sW, sB, residualOrDummy, sOut, inC, conv.OutC, tt, hh, ww, t0: 0, tc: tt, causal: true, reflectPad: false, hasBias: true, addResidual: addResidual);
             return sOut;
@@ -1273,8 +1328,11 @@ public sealed unsafe class Ltx2RealVideoVaeEncoder : IDisposable
         }
         finally
         {
-            for (int i = deferredFree.Count - 1; i >= 0; i--)
-                ctx.FreeDevice(deferredFree[i].ContentsPtr);
+            if (ctx.IsBatchActive)
+            {
+                try { ctx.EndBatchAndWait(); } catch { /* ignore teardown error */ }
+            }
+            ReleaseDeferredList(default);
         }
     }
 
@@ -1310,5 +1368,6 @@ public sealed unsafe class Ltx2RealVideoVaeEncoder : IDisposable
         _metalLtx?.Dispose(); _metalLtx = null;
         _metalInf?.Dispose(); _metalInf = null;
         _metalCtx?.Dispose(); _metalCtx = null;
+        _activeMetalWeightBuffers = 0;
     }
 }

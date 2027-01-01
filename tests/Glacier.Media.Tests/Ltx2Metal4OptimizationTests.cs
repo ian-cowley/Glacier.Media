@@ -483,6 +483,58 @@ public sealed unsafe class Ltx2Metal4OptimizationTests
         }
     }
 
+    [Fact]
+    public void RealVaeEncoder_MetalM6_ColdVsWarm_ZeroWiredLeak()
+    {
+        if (!OperatingSystem.IsMacOS() || !MetalContext.IsSupported)
+        {
+            _output.WriteLine("Skipping standalone M6 VAE encoder test (not macOS/Metal).");
+            return;
+        }
+        string? ltxDir = Environment.GetEnvironmentVariable("GLACIER_LTX2_DIR");
+        string? inputPng = Environment.GetEnvironmentVariable("GLACIER_LTX2_I2V_INPUT_PNG");
+        if (string.IsNullOrWhiteSpace(ltxDir) || !Directory.Exists(Path.Combine(ltxDir, "vae")))
+        {
+            _output.WriteLine("Skipping standalone M6 VAE encoder test (GLACIER_LTX2_DIR/vae not set).");
+            return;
+        }
+
+        byte[] rgb;
+        int w, h;
+        if (!string.IsNullOrWhiteSpace(inputPng) && File.Exists(inputPng))
+        {
+            (rgb, w, h) = ImageDecoder.Load(inputPng);
+        }
+        else
+        {
+            w = 512; h = 320;
+            rgb = new byte[w * h * 3];
+            for (int i = 0; i < rgb.Length; i++) rgb[i] = (byte)((i * 37) % 256);
+        }
+
+        var loadSw = Stopwatch.StartNew();
+        using var enc = Ltx2RealVideoVaeEncoder.LoadFromDirectory(
+            Path.Combine(ltxDir, "vae"),
+            devicePreference: MediaDevicePreference.Metal);
+        double loadMs = loadSw.Elapsed.TotalMilliseconds;
+        Assert.True(enc.IsMetalAccelerated);
+        Assert.Equal(0, enc.ActiveMetalWeightBuffers);
+
+        var sw = Stopwatch.StartNew();
+        var r1 = enc.EncodeImage(rgb, w, h);
+        double coldMs = sw.Elapsed.TotalMilliseconds;
+        Assert.Equal(0, enc.ActiveMetalWeightBuffers);
+
+        sw.Restart();
+        var r2 = enc.EncodeImage(rgb, w, h);
+        double warmMs = sw.Elapsed.TotalMilliseconds;
+        Assert.Equal(0, enc.ActiveMetalWeightBuffers);
+
+        double cos = Cosine(r1.LatentTHWC, r2.LatentTHWC);
+        Assert.True(cos >= 0.999999, $"Expected exact repeatable encoder output, got cos={cos}");
+        _output.WriteLine($"[M6 RealVaeEnc] {w}x{h} | LoadQ8ParallelMs={loadMs:F1} | ColdMs={coldMs:F1} | WarmMs={warmMs:F1} | HostQ8Layers={enc.HostQuantizedWeightCount} ({enc.HostQuantizedWeightBytes / 1048576.0:F1} MiB) | ActiveWiredMtlBufs={enc.ActiveMetalWeightBuffers} | cos={cos:F8} | WorkingSet={Environment.WorkingSet / 1048576.0:F1} MB");
+    }
+
     private void SaveAndLogFrames(string tag, string prefix, VideoGenerationResult res, string outDir)
     {
         int[] keyIdx = [0, res.Frames.Count / 2, res.Frames.Count - 1];

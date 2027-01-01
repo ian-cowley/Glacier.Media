@@ -28,9 +28,9 @@ public sealed unsafe partial class Ltx2DiT
         public MetalBufferSlice Slab0, Slab1;
         public bool UsesZeroCopyMmap => !MmapSlabs.IsEmpty;
         public MetalBufferSlice VX, VY, VQ, VK, VV, VAttn, VFfn, VTxt;
-        public MetalBufferSlice VYH, VAttnH, VFfnH, VTxtH, CmVAttnH;
+        public MetalBufferSlice VYH, VAttnH, VFfnH, VTxtH, VTxtK, VTxtV, CmVAttnH;
         public MetalBufferSlice AX, AY, AQ, AK, AV, AAttn, AFfn, ATxt;
-        public MetalBufferSlice AYH, AAttnH, AFfnH, ATxtH, CmAAttnH;
+        public MetalBufferSlice AYH, AAttnH, AFfnH, ATxtH, ATxtK, ATxtV, CmAAttnH;
         public MetalBufferSlice CmVQ, CmAK, CmAV, CmVAttn, CmAQ, CmVK, CmVV, CmAAttn;
         public MetalBufferSlice OnesV, OnesA, VMod0, VMod1, AMod0, AMod1, VCaMod0, VCaMod1, ACaMod0, ACaMod1;
         public MetalBufferSlice VModAll, AModAll, VCaModAll, ACaModAll;
@@ -105,16 +105,22 @@ public sealed unsafe partial class Ltx2DiT
 
             if (vTxtTokens > VTxtCap)
             {
-                Free(ref VTxt); Free(ref VTxtH); VTxtCap = vTxtTokens;
-                VTxt = AllocF32(Math.Max(1, vTxtTokens) * cfg.CrossAttentionDim);
-                VTxtH = AllocF16(Math.Max(1, vTxtTokens) * cfg.CrossAttentionDim);
+                Free(ref VTxt); Free(ref VTxtH); Free(ref VTxtK); Free(ref VTxtV); VTxtCap = vTxtTokens;
+                int cap = Math.Max(1, vTxtTokens);
+                VTxt = AllocF32(cap * cfg.CrossAttentionDim);
+                VTxtH = AllocF16(cap * cfg.CrossAttentionDim);
+                VTxtK = AllocF32(cap * vDim);
+                VTxtV = AllocF32(cap * vDim);
             }
 
             if (aTxtTokens > ATxtCap)
             {
-                Free(ref ATxt); Free(ref ATxtH); ATxtCap = aTxtTokens;
-                ATxt = AllocF32(Math.Max(1, aTxtTokens) * cfg.AudioCrossAttentionDim);
-                ATxtH = AllocF16(Math.Max(1, aTxtTokens) * cfg.AudioCrossAttentionDim);
+                Free(ref ATxt); Free(ref ATxtH); Free(ref ATxtK); Free(ref ATxtV); ATxtCap = aTxtTokens;
+                int cap = Math.Max(1, aTxtTokens);
+                ATxt = AllocF32(cap * cfg.AudioCrossAttentionDim);
+                ATxtH = AllocF16(cap * cfg.AudioCrossAttentionDim);
+                ATxtK = AllocF32(cap * aDim);
+                ATxtV = AllocF32(cap * aDim);
             }
         }
 
@@ -151,6 +157,7 @@ public sealed unsafe partial class Ltx2DiT
         {
             FreeVideo(); FreeAudio();
             Free(ref VTxt); Free(ref ATxt); Free(ref VTxtH); Free(ref ATxtH);
+            Free(ref VTxtK); Free(ref VTxtV); Free(ref ATxtK); Free(ref ATxtV);
             Free(ref OnesV); Free(ref OnesA);
             Free(ref VMod0); Free(ref VMod1); Free(ref AMod0); Free(ref AMod1);
             Free(ref VCaMod0); Free(ref VCaMod1); Free(ref ACaMod0); Free(ref ACaMod1);
@@ -278,57 +285,85 @@ public sealed unsafe partial class Ltx2DiT
             for (int i = 0; i < aDim; i++) aCaSpan[4 * aDim + i] = aCaTbl[4 * aDim + i] + aCaGate[i];
         }
 
-        bool useMppHalf = inf.HasMppMatMul && wType is GgufType.Q4_K or GgufType.Q8_0;
+        int colMask = wType == GgufType.Q4_K ? 255 : 31;
+        bool forceFp32Gemm = string.Equals(Environment.GetEnvironmentVariable("GLACIER_METAL_FP32_GEMM"), "1", StringComparison.Ordinal);
+        bool useMppHalf = inf.HasMppMatMul && !forceFp32Gemm && wType is GgufType.Q4_K or GgufType.Q8_0;
+        Ltx2LoraWeights? activeLora = MathF.Abs(_activeLoraStrength) > 1e-8f ? _activeLora : null;
 
-        void EncodeBlock(MetalBufferSlice curSlab, MetalBufferSlice curVMod, MetalBufferSlice curAMod, MetalBufferSlice curVCaMod, MetalBufferSlice curACaMod)
+        void EncodeBlock(int layerIdx, MetalBufferSlice curSlab, MetalBufferSlice curVMod, MetalBufferSlice curAMod, MetalBufferSlice curVCaMod, MetalBufferSlice curACaMod)
         {
             MetalBufferSlice Slice(Ltx2SlabTensorSlice s) => curSlab.SubSlice((nuint)s.Offset, (nuint)s.ByteLength);
-            void Linear(Ltx2SlabTensorSlice w, Ltx2SlabTensorSlice b, MetalBufferSlice xF32, MetalBufferSlice xHalf, MetalBufferSlice y, int m)
+            bool hasLora = activeLora != null && activeLora.HasAnyForLayer(layerIdx);
+            // Only write half-only activations (AdaLnToHalf / GeluToHalf) when TryLinearGemmHalfX is guaranteed
+            // to accept the shape & type; otherwise m < 16 or unaligned cols would fall back to stale FP32 buffers.
+            bool useHalfV = useMppHalf && !hasLora && vTokens >= 16 && (vDim & colMask) == 0 && (Config.VideoFfnDim & colMask) == 0;
+            bool useHalfA = useMppHalf && !hasLora && aFrames >= 16 && (aDim & colMask) == 0 && (Config.AudioFfnDim & colMask) == 0;
+            bool useHalfCmV = useHalfV && (aDim & colMask) == 0;
+            bool useHalfVTxt = useMppHalf && !hasLora && numVTxt >= 16 && (Config.CrossAttentionDim & colMask) == 0;
+            bool useHalfATxt = useMppHalf && !hasLora && numATxt >= 16 && (Config.AudioCrossAttentionDim & colMask) == 0;
+
+            void Linear(Ltx2SlabTensorSlice w, Ltx2SlabTensorSlice b, MetalBufferSlice xF32, MetalBufferSlice xHalf, MetalBufferSlice y, int m, Ltx2LoraTarget loraTarget, bool allowHalf)
             {
-                if (useMppHalf && inf.TryLinearGemmHalfX(wType, Slice(w), xHalf, Slice(b), y, (uint)m, (uint)w.Rows, (uint)w.Cols, hasBias: true))
+                if (allowHalf && inf.TryLinearGemmHalfX(wType, Slice(w), xHalf, Slice(b), y, (uint)m, (uint)w.Rows, (uint)w.Cols, hasBias: true))
                     return;
                 inf.LinearGemm(wType, Slice(w), xF32, Slice(b), y, (uint)m, (uint)w.Rows, (uint)w.Cols, hasBias: true, useFp16TensorCore: true);
+                if (hasLora && activeLora!.TryGet(layerIdx, loraTarget, out var pair))
+                {
+                    // Zero-copy UMA: wait for pending Metal batch, apply low-rank delta directly on shared pages, resume batch.
+                    bool wasBatch = ctx.IsBatchActive;
+                    if (wasBatch) ctx.EndBatchAndWait();
+                    int need = checked(m * pair.Rank);
+                    if (_loraScratch == null || _loraScratch.Length < need)
+                        _loraScratch = new float[need];
+                    pair.ApplyDelta(
+                        new ReadOnlySpan<float>((void*)xF32.ContentsPtr, checked(m * pair.Cols)),
+                        new Span<float>((void*)y.ContentsPtr, checked(m * pair.Rows)),
+                        m,
+                        _activeLoraStrength,
+                        _loraScratch);
+                    if (wasBatch) ctx.BeginBatch();
+                }
             }
 
             // 1a. Video Self-Attention
-            if (useMppHalf) ltx.AdaLnToHalf(ws.VX, ws.VYH, curVMod.SubSlice(0, vSB), curVMod.SubSlice(vSB, vSB), vTokens, vDim);
+            if (useHalfV) ltx.AdaLnToHalf(ws.VX, ws.VYH, curVMod.SubSlice(0, vSB), curVMod.SubSlice(vSB, vSB), vTokens, vDim);
             else ltx.AdaLn(ws.VX, ws.VY, curVMod.SubSlice(0, vSB), curVMod.SubSlice(vSB, vSB), vTokens, vDim);
-            Linear(BlockLayout.VAttn1Q_W, BlockLayout.VAttn1Q_B, ws.VY, ws.VYH, ws.VQ, vTokens);
-            Linear(BlockLayout.VAttn1K_W, BlockLayout.VAttn1K_B, ws.VY, ws.VYH, ws.VK, vTokens);
-            Linear(BlockLayout.VAttn1V_W, BlockLayout.VAttn1V_B, ws.VY, ws.VYH, ws.VV, vTokens);
+            Linear(BlockLayout.VAttn1Q_W, BlockLayout.VAttn1Q_B, ws.VY, ws.VYH, ws.VQ, vTokens, Ltx2LoraTarget.VAttn1Q, useHalfV);
+            Linear(BlockLayout.VAttn1K_W, BlockLayout.VAttn1K_B, ws.VY, ws.VYH, ws.VK, vTokens, Ltx2LoraTarget.VAttn1K, useHalfV);
+            Linear(BlockLayout.VAttn1V_W, BlockLayout.VAttn1V_B, ws.VY, ws.VYH, ws.VV, vTokens, Ltx2LoraTarget.VAttn1V, useHalfV);
             ltx.RmsNormRopeSplitHeadBand(ws.VQ, Slice(BlockLayout.VAttn1NormQ), ws.VRopeCos, ws.VRopeSin, vTokens, vHeads, vHeadDim, Config.NormEps);
             ltx.RmsNormRopeSplitHeadBand(ws.VK, Slice(BlockLayout.VAttn1NormK), ws.VRopeCos, ws.VRopeSin, vTokens, vHeads, vHeadDim, Config.NormEps);
             ltx.AttentionFlash(ws.VQ, ws.VK, ws.VV, ws.VAttn, vHeads, vHeadDim, vTokens, vTokens, vScale);
-            if (useMppHalf) inf.FloatToHalf(ws.VAttn, ws.VAttnH, (uint)(vTokens * vDim));
-            Linear(BlockLayout.VAttn1O_W, BlockLayout.VAttn1O_B, ws.VAttn, ws.VAttnH, ws.VY, vTokens);
+            if (useHalfV) inf.FloatToHalf(ws.VAttn, ws.VAttnH, (uint)(vTokens * vDim));
+            Linear(BlockLayout.VAttn1O_W, BlockLayout.VAttn1O_B, ws.VAttn, ws.VAttnH, ws.VY, vTokens, Ltx2LoraTarget.VAttn1O, useHalfV);
             ltx.ResidualGated(ws.VX, ws.VY, curVMod.SubSlice(2 * vSB, vSB), vTokens * vDim, vDim);
 
             // 1b. Audio Self-Attention
-            if (useMppHalf) ltx.AdaLnToHalf(ws.AX, ws.AYH, curAMod.SubSlice(0, aSB), curAMod.SubSlice(aSB, aSB), aFrames, aDim);
+            if (useHalfA) ltx.AdaLnToHalf(ws.AX, ws.AYH, curAMod.SubSlice(0, aSB), curAMod.SubSlice(aSB, aSB), aFrames, aDim);
             else ltx.AdaLn(ws.AX, ws.AY, curAMod.SubSlice(0, aSB), curAMod.SubSlice(aSB, aSB), aFrames, aDim);
-            Linear(BlockLayout.AAttn1Q_W, BlockLayout.AAttn1Q_B, ws.AY, ws.AYH, ws.AQ, aFrames);
-            Linear(BlockLayout.AAttn1K_W, BlockLayout.AAttn1K_B, ws.AY, ws.AYH, ws.AK, aFrames);
-            Linear(BlockLayout.AAttn1V_W, BlockLayout.AAttn1V_B, ws.AY, ws.AYH, ws.AV, aFrames);
+            Linear(BlockLayout.AAttn1Q_W, BlockLayout.AAttn1Q_B, ws.AY, ws.AYH, ws.AQ, aFrames, Ltx2LoraTarget.AAttn1Q, useHalfA);
+            Linear(BlockLayout.AAttn1K_W, BlockLayout.AAttn1K_B, ws.AY, ws.AYH, ws.AK, aFrames, Ltx2LoraTarget.AAttn1K, useHalfA);
+            Linear(BlockLayout.AAttn1V_W, BlockLayout.AAttn1V_B, ws.AY, ws.AYH, ws.AV, aFrames, Ltx2LoraTarget.AAttn1V, useHalfA);
             ltx.RmsNormRopeSplitHeadBand(ws.AQ, Slice(BlockLayout.AAttn1NormQ), ws.ARopeCos, ws.ARopeSin, aFrames, aHeads, aHeadDim, Config.NormEps);
             ltx.RmsNormRopeSplitHeadBand(ws.AK, Slice(BlockLayout.AAttn1NormK), ws.ARopeCos, ws.ARopeSin, aFrames, aHeads, aHeadDim, Config.NormEps);
             ltx.AttentionFlash(ws.AQ, ws.AK, ws.AV, ws.AAttn, aHeads, aHeadDim, aFrames, aFrames, aScale);
-            if (useMppHalf) inf.FloatToHalf(ws.AAttn, ws.AAttnH, (uint)(aFrames * aDim));
-            Linear(BlockLayout.AAttn1O_W, BlockLayout.AAttn1O_B, ws.AAttn, ws.AAttnH, ws.AY, aFrames);
+            if (useHalfA) inf.FloatToHalf(ws.AAttn, ws.AAttnH, (uint)(aFrames * aDim));
+            Linear(BlockLayout.AAttn1O_W, BlockLayout.AAttn1O_B, ws.AAttn, ws.AAttnH, ws.AY, aFrames, Ltx2LoraTarget.AAttn1O, useHalfA);
             ltx.ResidualGated(ws.AX, ws.AY, curAMod.SubSlice(2 * aSB, aSB), aFrames * aDim, aDim);
 
             // 2a. Video Text Cross-Attention
             if (numVTxt > 0)
             {
                 inf.RmsNorm(ws.VX, ws.OnesV, ws.VY, (uint)vTokens, (uint)vDim, Config.NormEps);
-                if (useMppHalf) inf.FloatToHalf(ws.VY, ws.VYH, (uint)(vTokens * vDim));
-                Linear(BlockLayout.VAttn2Q_W, BlockLayout.VAttn2Q_B, ws.VY, ws.VYH, ws.VQ, vTokens);
-                Linear(BlockLayout.VAttn2K_W, BlockLayout.VAttn2K_B, ws.VTxt, ws.VTxtH, ws.VK, numVTxt);
-                Linear(BlockLayout.VAttn2V_W, BlockLayout.VAttn2V_B, ws.VTxt, ws.VTxtH, ws.VV, numVTxt);
+                if (useHalfV) inf.FloatToHalf(ws.VY, ws.VYH, (uint)(vTokens * vDim));
+                Linear(BlockLayout.VAttn2Q_W, BlockLayout.VAttn2Q_B, ws.VY, ws.VYH, ws.VQ, vTokens, Ltx2LoraTarget.VAttn2Q, useHalfV);
+                Linear(BlockLayout.VAttn2K_W, BlockLayout.VAttn2K_B, ws.VTxt, ws.VTxtH, ws.VTxtK, numVTxt, Ltx2LoraTarget.VAttn2K, useHalfVTxt);
+                Linear(BlockLayout.VAttn2V_W, BlockLayout.VAttn2V_B, ws.VTxt, ws.VTxtH, ws.VTxtV, numVTxt, Ltx2LoraTarget.VAttn2V, useHalfVTxt);
                 inf.RmsNorm(ws.VQ, Slice(BlockLayout.VAttn2NormQ), ws.VQ, (uint)vTokens, (uint)vDim, Config.NormEps);
-                inf.RmsNorm(ws.VK, Slice(BlockLayout.VAttn2NormK), ws.VK, (uint)numVTxt, (uint)vDim, Config.NormEps);
-                ltx.AttentionFlash(ws.VQ, ws.VK, ws.VV, ws.VAttn, vHeads, vHeadDim, vTokens, numVTxt, vScale);
-                if (useMppHalf) inf.FloatToHalf(ws.VAttn, ws.VAttnH, (uint)(vTokens * vDim));
-                Linear(BlockLayout.VAttn2O_W, BlockLayout.VAttn2O_B, ws.VAttn, ws.VAttnH, ws.VY, vTokens);
+                inf.RmsNorm(ws.VTxtK, Slice(BlockLayout.VAttn2NormK), ws.VTxtK, (uint)numVTxt, (uint)vDim, Config.NormEps);
+                ltx.AttentionFlash(ws.VQ, ws.VTxtK, ws.VTxtV, ws.VAttn, vHeads, vHeadDim, vTokens, numVTxt, vScale);
+                if (useHalfV) inf.FloatToHalf(ws.VAttn, ws.VAttnH, (uint)(vTokens * vDim));
+                Linear(BlockLayout.VAttn2O_W, BlockLayout.VAttn2O_B, ws.VAttn, ws.VAttnH, ws.VY, vTokens, Ltx2LoraTarget.VAttn2O, useHalfV);
                 ltx.VecAdd(ws.VX, ws.VY, vTokens * vDim);
             }
 
@@ -336,76 +371,64 @@ public sealed unsafe partial class Ltx2DiT
             if (numATxt > 0)
             {
                 inf.RmsNorm(ws.AX, ws.OnesA, ws.AY, (uint)aFrames, (uint)aDim, Config.NormEps);
-                if (useMppHalf) inf.FloatToHalf(ws.AY, ws.AYH, (uint)(aFrames * aDim));
-                Linear(BlockLayout.AAttn2Q_W, BlockLayout.AAttn2Q_B, ws.AY, ws.AYH, ws.AQ, aFrames);
-                Linear(BlockLayout.AAttn2K_W, BlockLayout.AAttn2K_B, ws.ATxt, ws.ATxtH, ws.AK, numATxt);
-                Linear(BlockLayout.AAttn2V_W, BlockLayout.AAttn2V_B, ws.ATxt, ws.ATxtH, ws.AV, numATxt);
+                if (useHalfA) inf.FloatToHalf(ws.AY, ws.AYH, (uint)(aFrames * aDim));
+                Linear(BlockLayout.AAttn2Q_W, BlockLayout.AAttn2Q_B, ws.AY, ws.AYH, ws.AQ, aFrames, Ltx2LoraTarget.AAttn2Q, useHalfA);
+                Linear(BlockLayout.AAttn2K_W, BlockLayout.AAttn2K_B, ws.ATxt, ws.ATxtH, ws.ATxtK, numATxt, Ltx2LoraTarget.AAttn2K, useHalfATxt);
+                Linear(BlockLayout.AAttn2V_W, BlockLayout.AAttn2V_B, ws.ATxt, ws.ATxtH, ws.ATxtV, numATxt, Ltx2LoraTarget.AAttn2V, useHalfATxt);
                 inf.RmsNorm(ws.AQ, Slice(BlockLayout.AAttn2NormQ), ws.AQ, (uint)aFrames, (uint)aDim, Config.NormEps);
-                inf.RmsNorm(ws.AK, Slice(BlockLayout.AAttn2NormK), ws.AK, (uint)numATxt, (uint)aDim, Config.NormEps);
-                ltx.AttentionFlash(ws.AQ, ws.AK, ws.AV, ws.AAttn, aHeads, aHeadDim, aFrames, numATxt, aScale);
-                if (useMppHalf) inf.FloatToHalf(ws.AAttn, ws.AAttnH, (uint)(aFrames * aDim));
-                Linear(BlockLayout.AAttn2O_W, BlockLayout.AAttn2O_B, ws.AAttn, ws.AAttnH, ws.AY, aFrames);
+                inf.RmsNorm(ws.ATxtK, Slice(BlockLayout.AAttn2NormK), ws.ATxtK, (uint)numATxt, (uint)aDim, Config.NormEps);
+                ltx.AttentionFlash(ws.AQ, ws.ATxtK, ws.ATxtV, ws.AAttn, aHeads, aHeadDim, aFrames, numATxt, aScale);
+                if (useHalfA) inf.FloatToHalf(ws.AAttn, ws.AAttnH, (uint)(aFrames * aDim));
+                Linear(BlockLayout.AAttn2O_W, BlockLayout.AAttn2O_B, ws.AAttn, ws.AAttnH, ws.AY, aFrames, Ltx2LoraTarget.AAttn2O, useHalfA);
                 ltx.VecAdd(ws.AX, ws.AY, aFrames * aDim);
             }
 
             // 3. Bidirectional Audio <-> Video Cross-Modal Attention
-            if (useMppHalf)
-            {
-                ltx.AdaLnToHalf(ws.VX, ws.VYH, curVCaMod.SubSlice(vSB, vSB), curVCaMod.SubSlice(0, vSB), vTokens, vDim);
-                ltx.AdaLnToHalf(ws.AX, ws.AYH, curACaMod.SubSlice(aSB, aSB), curACaMod.SubSlice(0, aSB), aFrames, aDim);
-            }
-            else
-            {
-                ltx.AdaLn(ws.VX, ws.VY, curVCaMod.SubSlice(vSB, vSB), curVCaMod.SubSlice(0, vSB), vTokens, vDim);
-                ltx.AdaLn(ws.AX, ws.AY, curACaMod.SubSlice(aSB, aSB), curACaMod.SubSlice(0, aSB), aFrames, aDim);
-            }
-            Linear(BlockLayout.A2VQ_W, BlockLayout.A2VQ_B, ws.VY, ws.VYH, ws.CmVQ, vTokens);
-            Linear(BlockLayout.A2VK_W, BlockLayout.A2VK_B, ws.AY, ws.AYH, ws.CmAK, aFrames);
-            Linear(BlockLayout.A2VV_W, BlockLayout.A2VV_B, ws.AY, ws.AYH, ws.CmAV, aFrames);
+            if (useHalfV) ltx.AdaLnToHalf(ws.VX, ws.VYH, curVCaMod.SubSlice(vSB, vSB), curVCaMod.SubSlice(0, vSB), vTokens, vDim);
+            else ltx.AdaLn(ws.VX, ws.VY, curVCaMod.SubSlice(vSB, vSB), curVCaMod.SubSlice(0, vSB), vTokens, vDim);
+            if (useHalfA) ltx.AdaLnToHalf(ws.AX, ws.AYH, curACaMod.SubSlice(aSB, aSB), curACaMod.SubSlice(0, aSB), aFrames, aDim);
+            else ltx.AdaLn(ws.AX, ws.AY, curACaMod.SubSlice(aSB, aSB), curACaMod.SubSlice(0, aSB), aFrames, aDim);
+            Linear(BlockLayout.A2VQ_W, BlockLayout.A2VQ_B, ws.VY, ws.VYH, ws.CmVQ, vTokens, Ltx2LoraTarget.A2VQ, useHalfV);
+            Linear(BlockLayout.A2VK_W, BlockLayout.A2VK_B, ws.AY, ws.AYH, ws.CmAK, aFrames, Ltx2LoraTarget.A2VK, useHalfA);
+            Linear(BlockLayout.A2VV_W, BlockLayout.A2VV_B, ws.AY, ws.AYH, ws.CmAV, aFrames, Ltx2LoraTarget.A2VV, useHalfA);
             ltx.RmsNormRopeSplitHeadBand(ws.CmVQ, Slice(BlockLayout.A2VNormQ), ws.VCaRopeCos, ws.VCaRopeSin, vTokens, aHeads, aHeadDim, Config.NormEps);
             ltx.RmsNormRopeSplitHeadBand(ws.CmAK, Slice(BlockLayout.A2VNormK), ws.ARopeCos, ws.ARopeSin, aFrames, aHeads, aHeadDim, Config.NormEps);
             ltx.AttentionFlash(ws.CmVQ, ws.CmAK, ws.CmAV, ws.CmVAttn, aHeads, aHeadDim, vTokens, aFrames, aScale);
-            if (useMppHalf) inf.FloatToHalf(ws.CmVAttn, ws.CmVAttnH, (uint)(vTokens * aDim));
-            Linear(BlockLayout.A2VO_W, BlockLayout.A2VO_B, ws.CmVAttn, ws.CmVAttnH, ws.VQ, vTokens);
+            if (useHalfCmV) inf.FloatToHalf(ws.CmVAttn, ws.CmVAttnH, (uint)(vTokens * aDim));
+            Linear(BlockLayout.A2VO_W, BlockLayout.A2VO_B, ws.CmVAttn, ws.CmVAttnH, ws.VQ, vTokens, Ltx2LoraTarget.A2VO, useHalfCmV);
 
-            if (useMppHalf)
-            {
-                ltx.AdaLnToHalf(ws.VX, ws.VYH, curVCaMod.SubSlice(3 * vSB, vSB), curVCaMod.SubSlice(2 * vSB, vSB), vTokens, vDim);
-                ltx.AdaLnToHalf(ws.AX, ws.AYH, curACaMod.SubSlice(3 * aSB, aSB), curACaMod.SubSlice(2 * aSB, aSB), aFrames, aDim);
-            }
-            else
-            {
-                ltx.AdaLn(ws.VX, ws.VY, curVCaMod.SubSlice(3 * vSB, vSB), curVCaMod.SubSlice(2 * vSB, vSB), vTokens, vDim);
-                ltx.AdaLn(ws.AX, ws.AY, curACaMod.SubSlice(3 * aSB, aSB), curACaMod.SubSlice(2 * aSB, aSB), aFrames, aDim);
-            }
-            Linear(BlockLayout.V2AQ_W, BlockLayout.V2AQ_B, ws.AY, ws.AYH, ws.CmAQ, aFrames);
-            Linear(BlockLayout.V2AK_W, BlockLayout.V2AK_B, ws.VY, ws.VYH, ws.CmVK, vTokens);
-            Linear(BlockLayout.V2AV_W, BlockLayout.V2AV_B, ws.VY, ws.VYH, ws.CmVV, vTokens);
+            if (useHalfV) ltx.AdaLnToHalf(ws.VX, ws.VYH, curVCaMod.SubSlice(3 * vSB, vSB), curVCaMod.SubSlice(2 * vSB, vSB), vTokens, vDim);
+            else ltx.AdaLn(ws.VX, ws.VY, curVCaMod.SubSlice(3 * vSB, vSB), curVCaMod.SubSlice(2 * vSB, vSB), vTokens, vDim);
+            if (useHalfA) ltx.AdaLnToHalf(ws.AX, ws.AYH, curACaMod.SubSlice(3 * aSB, aSB), curACaMod.SubSlice(2 * aSB, aSB), aFrames, aDim);
+            else ltx.AdaLn(ws.AX, ws.AY, curACaMod.SubSlice(3 * aSB, aSB), curACaMod.SubSlice(2 * aSB, aSB), aFrames, aDim);
+            Linear(BlockLayout.V2AQ_W, BlockLayout.V2AQ_B, ws.AY, ws.AYH, ws.CmAQ, aFrames, Ltx2LoraTarget.V2AQ, useHalfA);
+            Linear(BlockLayout.V2AK_W, BlockLayout.V2AK_B, ws.VY, ws.VYH, ws.CmVK, vTokens, Ltx2LoraTarget.V2AK, useHalfV);
+            Linear(BlockLayout.V2AV_W, BlockLayout.V2AV_B, ws.VY, ws.VYH, ws.CmVV, vTokens, Ltx2LoraTarget.V2AV, useHalfV);
             ltx.RmsNormRopeSplitHeadBand(ws.CmAQ, Slice(BlockLayout.V2ANormQ), ws.ARopeCos, ws.ARopeSin, aFrames, aHeads, aHeadDim, Config.NormEps);
             ltx.RmsNormRopeSplitHeadBand(ws.CmVK, Slice(BlockLayout.V2ANormK), ws.VCaRopeCos, ws.VCaRopeSin, vTokens, aHeads, aHeadDim, Config.NormEps);
             ltx.AttentionFlash(ws.CmAQ, ws.CmVK, ws.CmVV, ws.CmAAttn, aHeads, aHeadDim, aFrames, vTokens, aScale);
-            if (useMppHalf) inf.FloatToHalf(ws.CmAAttn, ws.CmAAttnH, (uint)(aFrames * aDim));
-            Linear(BlockLayout.V2AO_W, BlockLayout.V2AO_B, ws.CmAAttn, ws.CmAAttnH, ws.AQ, aFrames);
+            if (useHalfA) inf.FloatToHalf(ws.CmAAttn, ws.CmAAttnH, (uint)(aFrames * aDim));
+            Linear(BlockLayout.V2AO_W, BlockLayout.V2AO_B, ws.CmAAttn, ws.CmAAttnH, ws.AQ, aFrames, Ltx2LoraTarget.V2AO, useHalfA);
 
             ltx.ResidualGated(ws.VX, ws.VQ, curVCaMod.SubSlice(4 * vSB, vSB), vTokens * vDim, vDim);
             ltx.ResidualGated(ws.AX, ws.AQ, curACaMod.SubSlice(4 * aSB, aSB), aFrames * aDim, aDim);
 
             // 4a. Video FFN
-            if (useMppHalf) ltx.AdaLnToHalf(ws.VX, ws.VYH, curVMod.SubSlice(3 * vSB, vSB), curVMod.SubSlice(4 * vSB, vSB), vTokens, vDim);
+            if (useHalfV) ltx.AdaLnToHalf(ws.VX, ws.VYH, curVMod.SubSlice(3 * vSB, vSB), curVMod.SubSlice(4 * vSB, vSB), vTokens, vDim);
             else ltx.AdaLn(ws.VX, ws.VY, curVMod.SubSlice(3 * vSB, vSB), curVMod.SubSlice(4 * vSB, vSB), vTokens, vDim);
-            Linear(BlockLayout.VFf0_W, BlockLayout.VFf0_B, ws.VY, ws.VYH, ws.VFfn, vTokens);
-            if (useMppHalf) ltx.GeluToHalf(ws.VFfn, ws.VFfnH, vTokens * Config.VideoFfnDim);
+            Linear(BlockLayout.VFf0_W, BlockLayout.VFf0_B, ws.VY, ws.VYH, ws.VFfn, vTokens, Ltx2LoraTarget.VFf0, useHalfV);
+            if (useHalfV) ltx.GeluToHalf(ws.VFfn, ws.VFfnH, vTokens * Config.VideoFfnDim);
             else ltx.Gelu(ws.VFfn, vTokens * Config.VideoFfnDim);
-            Linear(BlockLayout.VFf2_W, BlockLayout.VFf2_B, ws.VFfn, ws.VFfnH, ws.VY, vTokens);
+            Linear(BlockLayout.VFf2_W, BlockLayout.VFf2_B, ws.VFfn, ws.VFfnH, ws.VY, vTokens, Ltx2LoraTarget.VFf2, useHalfV);
             ltx.ResidualGated(ws.VX, ws.VY, curVMod.SubSlice(5 * vSB, vSB), vTokens * vDim, vDim);
 
             // 4b. Audio FFN
-            if (useMppHalf) ltx.AdaLnToHalf(ws.AX, ws.AYH, curAMod.SubSlice(3 * aSB, aSB), curAMod.SubSlice(4 * aSB, aSB), aFrames, aDim);
+            if (useHalfA) ltx.AdaLnToHalf(ws.AX, ws.AYH, curAMod.SubSlice(3 * aSB, aSB), curAMod.SubSlice(4 * aSB, aSB), aFrames, aDim);
             else ltx.AdaLn(ws.AX, ws.AY, curAMod.SubSlice(3 * aSB, aSB), curAMod.SubSlice(4 * aSB, aSB), aFrames, aDim);
-            Linear(BlockLayout.AFf0_W, BlockLayout.AFf0_B, ws.AY, ws.AYH, ws.AFfn, aFrames);
-            if (useMppHalf) ltx.GeluToHalf(ws.AFfn, ws.AFfnH, aFrames * Config.AudioFfnDim);
+            Linear(BlockLayout.AFf0_W, BlockLayout.AFf0_B, ws.AY, ws.AYH, ws.AFfn, aFrames, Ltx2LoraTarget.AFf0, useHalfA);
+            if (useHalfA) ltx.GeluToHalf(ws.AFfn, ws.AFfnH, aFrames * Config.AudioFfnDim);
             else ltx.Gelu(ws.AFfn, aFrames * Config.AudioFfnDim);
-            Linear(BlockLayout.AFf2_W, BlockLayout.AFf2_B, ws.AFfn, ws.AFfnH, ws.AY, aFrames);
+            Linear(BlockLayout.AFf2_W, BlockLayout.AFf2_B, ws.AFfn, ws.AFfnH, ws.AY, aFrames, Ltx2LoraTarget.AFf2, useHalfA);
             ltx.ResidualGated(ws.AX, ws.AY, curAMod.SubSlice(5 * aSB, aSB), aFrames * aDim, aDim);
         }
 
@@ -444,6 +467,7 @@ public sealed unsafe partial class Ltx2DiT
                         nuint relOff = (nuint)((ulong)blockHostPtr - ws.MmapAlignedBase);
                         MetalBufferSlice curSlab = ws.MmapSlabs.SubSlice(relOff, (nuint)BlockLayout.TotalBytes);
                         EncodeBlock(
+                            b,
                             curSlab,
                             ws.VModAll.SubSlice((nuint)b * vModStride, vModStride),
                             ws.AModAll.SubSlice((nuint)b * aModStride, aModStride),
@@ -492,7 +516,7 @@ public sealed unsafe partial class Ltx2DiT
                             if (numVTxt > 0) inf.FloatToHalf(ws.VTxt, ws.VTxtH, (uint)vTxt.Length);
                             if (numATxt > 0) inf.FloatToHalf(ws.ATxt, ws.ATxtH, (uint)aTxt.Length);
                         }
-                        EncodeBlock(curSlab, curVMod, curAMod, curVCaMod, curACaMod);
+                        EncodeBlock(b, curSlab, curVMod, curAMod, curVCaMod, curACaMod);
                         IntPtr curCb = ctx.EndBatchAsync();
                         prevPrevCb = prevCb;
                         prevCb = curCb;

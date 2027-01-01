@@ -1116,6 +1116,29 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
         return model;
     }
 
+    private Ltx2LoraWeights? _activeLora;
+    private float _activeLoraStrength = 1.0f;
+    private float[]? _loraScratch;
+
+    /// <summary>Currently active runtime LoRA adapter (null when none is attached).</summary>
+    public Ltx2LoraWeights? ActiveLora => _activeLora;
+
+    /// <summary>Additive multiplier applied to <see cref="ActiveLora"/>.</summary>
+    public float ActiveLoraStrength => _activeLoraStrength;
+
+    /// <summary>
+    /// Hot-swaps a runtime LoRA adapter directly on top of quantized base weights without re-quantizing.
+    /// Passing <c>null</c> clears the active LoRA.
+    /// </summary>
+    public void SetLora(Ltx2LoraWeights? lora, float strength = 1.0f)
+    {
+        _activeLora = lora;
+        _activeLoraStrength = strength;
+    }
+
+    /// <summary>Removes any currently attached runtime LoRA adapter.</summary>
+    public void ClearLora() => SetLora(null, 1.0f);
+
     public void PredictVelocity(
         ReadOnlySpan<float> videoLatents, int vFrames, int vH, int vW,
         ReadOnlySpan<float> audioLatents, int aFrames,
@@ -1333,42 +1356,42 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
 
             // 1a. Video Self-Attention
             AdaLnCpu(vX, vY, vMod.AsSpan(0, vDim), vMod.AsSpan(vDim, vDim), vTokens, vDim, Config.NormEps);
-            Proj(slab, BlockLayout.VAttn1Q_W, BlockLayout.VAttn1Q_B, vY, vQ, vTokens);
-            Proj(slab, BlockLayout.VAttn1K_W, BlockLayout.VAttn1K_B, vY, vK, vTokens);
-            Proj(slab, BlockLayout.VAttn1V_W, BlockLayout.VAttn1V_B, vY, vV, vTokens);
+            Proj(slab, BlockLayout.VAttn1Q_W, BlockLayout.VAttn1Q_B, vY, vQ, vTokens, b, Ltx2LoraTarget.VAttn1Q);
+            Proj(slab, BlockLayout.VAttn1K_W, BlockLayout.VAttn1K_B, vY, vK, vTokens, b, Ltx2LoraTarget.VAttn1K);
+            Proj(slab, BlockLayout.VAttn1V_W, BlockLayout.VAttn1V_B, vY, vV, vTokens, b, Ltx2LoraTarget.VAttn1V);
             RmsNormCpu(vQ, SliceF32(slab, BlockLayout.VAttn1NormQ), vTokens, vDim, Config.NormEps);
             RmsNormCpu(vK, SliceF32(slab, BlockLayout.VAttn1NormK), vTokens, vDim, Config.NormEps);
             Ltx2RoPE.ApplyHeadBandSplitRoPECpu(vQ, _vRopeCos, _vRopeSin, vTokens, vHeads, vHeadDim);
             Ltx2RoPE.ApplyHeadBandSplitRoPECpu(vK, _vRopeCos, _vRopeSin, vTokens, vHeads, vHeadDim);
             AttentionCpu(vQ, vK, vV, vAttn, vHeads, vHeadDim, vTokens, vTokens, vScale);
-            Proj(slab, BlockLayout.VAttn1O_W, BlockLayout.VAttn1O_B, vAttn, vY, vTokens);
+            Proj(slab, BlockLayout.VAttn1O_W, BlockLayout.VAttn1O_B, vAttn, vY, vTokens, b, Ltx2LoraTarget.VAttn1O);
             ResidualGatedCpu(vX, vY, vMod.AsSpan(2 * vDim, vDim), vTokens, vDim);
 
             // 1b. Audio Self-Attention
             AdaLnCpu(aX, aY, aMod.AsSpan(0, aDim), aMod.AsSpan(aDim, aDim), aFrames, aDim, Config.NormEps);
-            Proj(slab, BlockLayout.AAttn1Q_W, BlockLayout.AAttn1Q_B, aY, aQ, aFrames);
-            Proj(slab, BlockLayout.AAttn1K_W, BlockLayout.AAttn1K_B, aY, aK, aFrames);
-            Proj(slab, BlockLayout.AAttn1V_W, BlockLayout.AAttn1V_B, aY, aV, aFrames);
+            Proj(slab, BlockLayout.AAttn1Q_W, BlockLayout.AAttn1Q_B, aY, aQ, aFrames, b, Ltx2LoraTarget.AAttn1Q);
+            Proj(slab, BlockLayout.AAttn1K_W, BlockLayout.AAttn1K_B, aY, aK, aFrames, b, Ltx2LoraTarget.AAttn1K);
+            Proj(slab, BlockLayout.AAttn1V_W, BlockLayout.AAttn1V_B, aY, aV, aFrames, b, Ltx2LoraTarget.AAttn1V);
             RmsNormCpu(aQ, SliceF32(slab, BlockLayout.AAttn1NormQ), aFrames, aDim, Config.NormEps);
             RmsNormCpu(aK, SliceF32(slab, BlockLayout.AAttn1NormK), aFrames, aDim, Config.NormEps);
             Ltx2RoPE.ApplyHeadBandSplitRoPECpu(aQ, _aRopeCos, _aRopeSin, aFrames, aHeads, aHeadDim);
             Ltx2RoPE.ApplyHeadBandSplitRoPECpu(aK, _aRopeCos, _aRopeSin, aFrames, aHeads, aHeadDim);
             AttentionCpu(aQ, aK, aV, aAttn, aHeads, aHeadDim, aFrames, aFrames, aScale);
-            Proj(slab, BlockLayout.AAttn1O_W, BlockLayout.AAttn1O_B, aAttn, aY, aFrames);
+            Proj(slab, BlockLayout.AAttn1O_W, BlockLayout.AAttn1O_B, aAttn, aY, aFrames, b, Ltx2LoraTarget.AAttn1O);
             ResidualGatedCpu(aX, aY, aMod.AsSpan(2 * aDim, aDim), aFrames, aDim);
 
             // 2a. Video Text Cross-Attention
             if (numVTxt > 0)
             {
                 RmsNormCopyCpu(vX, vY, onesV, vTokens, vDim, Config.NormEps);
-                Proj(slab, BlockLayout.VAttn2Q_W, BlockLayout.VAttn2Q_B, vY, vQ, vTokens);
+                Proj(slab, BlockLayout.VAttn2Q_W, BlockLayout.VAttn2Q_B, vY, vQ, vTokens, b, Ltx2LoraTarget.VAttn2Q);
                 var vTxtK = new float[numVTxt * vDim]; var vTxtV = new float[numVTxt * vDim];
-                Proj(slab, BlockLayout.VAttn2K_W, BlockLayout.VAttn2K_B, vTxt, vTxtK, numVTxt);
-                Proj(slab, BlockLayout.VAttn2V_W, BlockLayout.VAttn2V_B, vTxt, vTxtV, numVTxt);
+                Proj(slab, BlockLayout.VAttn2K_W, BlockLayout.VAttn2K_B, vTxt, vTxtK, numVTxt, b, Ltx2LoraTarget.VAttn2K);
+                Proj(slab, BlockLayout.VAttn2V_W, BlockLayout.VAttn2V_B, vTxt, vTxtV, numVTxt, b, Ltx2LoraTarget.VAttn2V);
                 RmsNormCpu(vQ, SliceF32(slab, BlockLayout.VAttn2NormQ), vTokens, vDim, Config.NormEps);
                 RmsNormCpu(vTxtK, SliceF32(slab, BlockLayout.VAttn2NormK), numVTxt, vDim, Config.NormEps);
                 AttentionCpu(vQ, vTxtK, vTxtV, vAttn, vHeads, vHeadDim, vTokens, numVTxt, vScale);
-                Proj(slab, BlockLayout.VAttn2O_W, BlockLayout.VAttn2O_B, vAttn, vY, vTokens);
+                Proj(slab, BlockLayout.VAttn2O_W, BlockLayout.VAttn2O_B, vAttn, vY, vTokens, b, Ltx2LoraTarget.VAttn2O);
                 VecAddCpu(vX, vY);
             }
 
@@ -1376,57 +1399,57 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
             if (numATxt > 0)
             {
                 RmsNormCopyCpu(aX, aY, onesA, aFrames, aDim, Config.NormEps);
-                Proj(slab, BlockLayout.AAttn2Q_W, BlockLayout.AAttn2Q_B, aY, aQ, aFrames);
+                Proj(slab, BlockLayout.AAttn2Q_W, BlockLayout.AAttn2Q_B, aY, aQ, aFrames, b, Ltx2LoraTarget.AAttn2Q);
                 var aTxtK = new float[numATxt * aDim]; var aTxtV = new float[numATxt * aDim];
-                Proj(slab, BlockLayout.AAttn2K_W, BlockLayout.AAttn2K_B, aTxt, aTxtK, numATxt);
-                Proj(slab, BlockLayout.AAttn2V_W, BlockLayout.AAttn2V_B, aTxt, aTxtV, numATxt);
+                Proj(slab, BlockLayout.AAttn2K_W, BlockLayout.AAttn2K_B, aTxt, aTxtK, numATxt, b, Ltx2LoraTarget.AAttn2K);
+                Proj(slab, BlockLayout.AAttn2V_W, BlockLayout.AAttn2V_B, aTxt, aTxtV, numATxt, b, Ltx2LoraTarget.AAttn2V);
                 RmsNormCpu(aQ, SliceF32(slab, BlockLayout.AAttn2NormQ), aFrames, aDim, Config.NormEps);
                 RmsNormCpu(aTxtK, SliceF32(slab, BlockLayout.AAttn2NormK), numATxt, aDim, Config.NormEps);
                 AttentionCpu(aQ, aTxtK, aTxtV, aAttn, aHeads, aHeadDim, aFrames, numATxt, aScale);
-                Proj(slab, BlockLayout.AAttn2O_W, BlockLayout.AAttn2O_B, aAttn, aY, aFrames);
+                Proj(slab, BlockLayout.AAttn2O_W, BlockLayout.AAttn2O_B, aAttn, aY, aFrames, b, Ltx2LoraTarget.AAttn2O);
                 VecAddCpu(aX, aY);
             }
 
             // 3. Bidirectional Audio <-> Video Cross-Modal Attention with [5, dim] scale/shift/gate
             AdaLnCpu(vX, vY, vCaMod.AsSpan(vDim, vDim), vCaMod.AsSpan(0, vDim), vTokens, vDim, Config.NormEps);
             AdaLnCpu(aX, aY, aCaMod.AsSpan(aDim, aDim), aCaMod.AsSpan(0, aDim), aFrames, aDim, Config.NormEps);
-            Proj(slab, BlockLayout.A2VQ_W, BlockLayout.A2VQ_B, vY, cmVQ, vTokens);
-            Proj(slab, BlockLayout.A2VK_W, BlockLayout.A2VK_B, aY, cmAK, aFrames);
-            Proj(slab, BlockLayout.A2VV_W, BlockLayout.A2VV_B, aY, cmAV, aFrames);
+            Proj(slab, BlockLayout.A2VQ_W, BlockLayout.A2VQ_B, vY, cmVQ, vTokens, b, Ltx2LoraTarget.A2VQ);
+            Proj(slab, BlockLayout.A2VK_W, BlockLayout.A2VK_B, aY, cmAK, aFrames, b, Ltx2LoraTarget.A2VK);
+            Proj(slab, BlockLayout.A2VV_W, BlockLayout.A2VV_B, aY, cmAV, aFrames, b, Ltx2LoraTarget.A2VV);
             RmsNormCpu(cmVQ, SliceF32(slab, BlockLayout.A2VNormQ), vTokens, aDim, Config.NormEps);
             RmsNormCpu(cmAK, SliceF32(slab, BlockLayout.A2VNormK), aFrames, aDim, Config.NormEps);
             Ltx2RoPE.ApplyHeadBandSplitRoPECpu(cmVQ, _vCaRopeCos, _vCaRopeSin, vTokens, aHeads, aHeadDim);
             Ltx2RoPE.ApplyHeadBandSplitRoPECpu(cmAK, _aRopeCos, _aRopeSin, aFrames, aHeads, aHeadDim);
             AttentionCpu(cmVQ, cmAK, cmAV, cmVAttn, aHeads, aHeadDim, vTokens, aFrames, aScale);
-            Proj(slab, BlockLayout.A2VO_W, BlockLayout.A2VO_B, cmVAttn, vQ, vTokens);
+            Proj(slab, BlockLayout.A2VO_W, BlockLayout.A2VO_B, cmVAttn, vQ, vTokens, b, Ltx2LoraTarget.A2VO);
 
             AdaLnCpu(vX, vY, vCaMod.AsSpan(3 * vDim, vDim), vCaMod.AsSpan(2 * vDim, vDim), vTokens, vDim, Config.NormEps);
             AdaLnCpu(aX, aY, aCaMod.AsSpan(3 * aDim, aDim), aCaMod.AsSpan(2 * aDim, aDim), aFrames, aDim, Config.NormEps);
-            Proj(slab, BlockLayout.V2AQ_W, BlockLayout.V2AQ_B, aY, cmAQ, aFrames);
-            Proj(slab, BlockLayout.V2AK_W, BlockLayout.V2AK_B, vY, cmVK, vTokens);
-            Proj(slab, BlockLayout.V2AV_W, BlockLayout.V2AV_B, vY, cmVV, vTokens);
+            Proj(slab, BlockLayout.V2AQ_W, BlockLayout.V2AQ_B, aY, cmAQ, aFrames, b, Ltx2LoraTarget.V2AQ);
+            Proj(slab, BlockLayout.V2AK_W, BlockLayout.V2AK_B, vY, cmVK, vTokens, b, Ltx2LoraTarget.V2AK);
+            Proj(slab, BlockLayout.V2AV_W, BlockLayout.V2AV_B, vY, cmVV, vTokens, b, Ltx2LoraTarget.V2AV);
             RmsNormCpu(cmAQ, SliceF32(slab, BlockLayout.V2ANormQ), aFrames, aDim, Config.NormEps);
             RmsNormCpu(cmVK, SliceF32(slab, BlockLayout.V2ANormK), vTokens, aDim, Config.NormEps);
             Ltx2RoPE.ApplyHeadBandSplitRoPECpu(cmAQ, _aRopeCos, _aRopeSin, aFrames, aHeads, aHeadDim);
             Ltx2RoPE.ApplyHeadBandSplitRoPECpu(cmVK, _vCaRopeCos, _vCaRopeSin, vTokens, aHeads, aHeadDim);
             AttentionCpu(cmAQ, cmVK, cmVV, cmAAttn, aHeads, aHeadDim, aFrames, vTokens, aScale);
-            Proj(slab, BlockLayout.V2AO_W, BlockLayout.V2AO_B, cmAAttn, aQ, aFrames);
+            Proj(slab, BlockLayout.V2AO_W, BlockLayout.V2AO_B, cmAAttn, aQ, aFrames, b, Ltx2LoraTarget.V2AO);
 
             ResidualGatedCpu(vX, vQ, vCaMod.AsSpan(4 * vDim, vDim), vTokens, vDim);
             ResidualGatedCpu(aX, aQ, aCaMod.AsSpan(4 * aDim, aDim), aFrames, aDim);
 
             // 4a. Video FFN
             AdaLnCpu(vX, vY, vMod.AsSpan(3 * vDim, vDim), vMod.AsSpan(4 * vDim, vDim), vTokens, vDim, Config.NormEps);
-            Proj(slab, BlockLayout.VFf0_W, BlockLayout.VFf0_B, vY, vFfn, vTokens);
+            Proj(slab, BlockLayout.VFf0_W, BlockLayout.VFf0_B, vY, vFfn, vTokens, b, Ltx2LoraTarget.VFf0);
             GeluApproxInPlaceCpu(vFfn);
-            Proj(slab, BlockLayout.VFf2_W, BlockLayout.VFf2_B, vFfn, vY, vTokens);
+            Proj(slab, BlockLayout.VFf2_W, BlockLayout.VFf2_B, vFfn, vY, vTokens, b, Ltx2LoraTarget.VFf2);
             ResidualGatedCpu(vX, vY, vMod.AsSpan(5 * vDim, vDim), vTokens, vDim);
 
             // 4b. Audio FFN
             AdaLnCpu(aX, aY, aMod.AsSpan(3 * aDim, aDim), aMod.AsSpan(4 * aDim, aDim), aFrames, aDim, Config.NormEps);
-            Proj(slab, BlockLayout.AFf0_W, BlockLayout.AFf0_B, aY, aFfn, aFrames);
+            Proj(slab, BlockLayout.AFf0_W, BlockLayout.AFf0_B, aY, aFfn, aFrames, b, Ltx2LoraTarget.AFf0);
             GeluApproxInPlaceCpu(aFfn);
-            Proj(slab, BlockLayout.AFf2_W, BlockLayout.AFf2_B, aFfn, aY, aFrames);
+            Proj(slab, BlockLayout.AFf2_W, BlockLayout.AFf2_B, aFfn, aY, aFrames, b, Ltx2LoraTarget.AFf2);
             ResidualGatedCpu(aX, aY, aMod.AsSpan(5 * aDim, aDim), aFrames, aDim);
 
             if (useFbCache && b == 0)
@@ -1451,9 +1474,25 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
         }
     }
 
-    private void Proj(ReadOnlySpan<byte> slab, Ltx2SlabTensorSlice wSlice, Ltx2SlabTensorSlice bSlice, ReadOnlySpan<float> x, Span<float> y, int batch)
+    private void Proj(
+        ReadOnlySpan<byte> slab,
+        Ltx2SlabTensorSlice wSlice,
+        Ltx2SlabTensorSlice bSlice,
+        ReadOnlySpan<float> x,
+        Span<float> y,
+        int batch,
+        int layer = -1,
+        Ltx2LoraTarget target = default)
     {
         Ltx2WeightQuantizer.MatMulQuantizedCpu(WeightPrecision, slab.Slice(wSlice.Offset, wSlice.ByteLength), SliceF32(slab, bSlice), x, y, wSlice.Cols, wSlice.Rows, batch);
+        if (_activeLora != null && layer >= 0 && MathF.Abs(_activeLoraStrength) > 1e-8f &&
+            _activeLora.TryGet(layer, target, out var pair))
+        {
+            int need = checked(batch * pair.Rank);
+            if (_loraScratch == null || _loraScratch.Length < need)
+                _loraScratch = new float[need];
+            pair.ApplyDelta(x, y, batch, _activeLoraStrength, _loraScratch);
+        }
     }
 
     private static ReadOnlySpan<float> SliceF32(ReadOnlySpan<byte> slab, Ltx2SlabTensorSlice slice)

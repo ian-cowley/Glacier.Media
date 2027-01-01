@@ -153,6 +153,47 @@ public static unsafe class Ltx2WeightQuantizer
         }
     }
 
+    /// <summary>
+    /// Multi-core row-parallel <c>Q8_0</c> quantization (bit-identical to <see cref="QuantizeFloatToQ8_0"/>)
+    /// used to accelerate large Video VAE encoder weight loading on cold start.
+    /// </summary>
+    public static void QuantizeFloatToQ8_0Parallel(float[] src, byte[] dst, int rows, int cols)
+    {
+        ArgumentNullException.ThrowIfNull(src);
+        ArgumentNullException.ThrowIfNull(dst);
+        if (cols % BlockSize != 0)
+            throw new ArgumentException($"Columns ({cols}) must be divisible by {BlockSize}.", nameof(cols));
+        int blocksPerRow = cols / BlockSize;
+        long totalBlocks = (long)rows * blocksPerRow;
+        if (dst.Length < totalBlocks * Q8_0BlockBytes)
+            throw new ArgumentException("Destination buffer too small for Q8_0.", nameof(dst));
+
+        if (rows < 32 || totalBlocks < 4096)
+        {
+            QuantizeFloatToQ8_0(src, dst, rows, cols);
+            return;
+        }
+
+        int rowDstBytes = blocksPerRow * Q8_0BlockBytes;
+        Parallel.For(0, rows, r =>
+        {
+            int rowBase = r * cols;
+            int dstOff = r * rowDstBytes;
+            for (int b = 0; b < blocksPerRow; b++)
+            {
+                ReadOnlySpan<float> block = src.AsSpan(rowBase + b * BlockSize, BlockSize);
+                float amax = 0f;
+                for (int k = 0; k < BlockSize; k++)
+                {
+                    float av = MathF.Abs(block[k]);
+                    if (av > amax) amax = av;
+                }
+                WriteQ8_0Block(block, amax, dst.AsSpan(dstOff, Q8_0BlockBytes));
+                dstOff += Q8_0BlockBytes;
+            }
+        });
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void WriteQ8_0Block(ReadOnlySpan<float> block, float amax, Span<byte> outBlock)
     {
