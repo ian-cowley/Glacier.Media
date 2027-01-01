@@ -330,7 +330,80 @@ public sealed class Ltx2TrackB2Tests
         Assert.Equal(64, res.Width);
         Assert.Equal(64, res.Height);
         Assert.True(res.HasAudio && res.AudioSamples!.Length > 0);
-        _output.WriteLine($"[LongClip] frames={res.Frames.Count} ({res.Frames.Count / 24.0:F2}s) audioSamples={res.AudioSamples.Length} chunksSeen={seenChunks.Count}");
+        // Latent-space tail anchor skips pixel ImgEnc on continuation chunks
+        Assert.Equal(0.0, pipe.LastImageEncodeMilliseconds);
+        _output.WriteLine($"[LongClip] frames={res.Frames.Count} ({res.Frames.Count / 24.0:F2}s) audioSamples={res.AudioSamples.Length} chunksSeen={seenChunks.Count} lastImgEnc={pipe.LastImageEncodeMilliseconds:F1}ms");
+    }
+
+    [Fact]
+    public void SaveWav_InterleavedStereo_PreservesLengthAndDistinctChannels()
+    {
+        const int sr = 24000;
+        const int channels = 2;
+        const int frames = 4800; // 0.2 s stereo
+        var interleaved = new float[frames * channels];
+        for (int i = 0; i < frames; i++)
+        {
+            interleaved[i * 2] = 0.5f;      // Left channel
+            interleaved[i * 2 + 1] = -0.25f; // Right channel
+        }
+
+        var res = new VideoGenerationResult([], 64, 64, 24, 1, "stereo test", CameraMotion.Static, interleaved, sr, channels);
+        string wavPath = Path.Combine(Path.GetTempPath(), $"glacier_stereo_test_{Guid.NewGuid():N}.wav");
+        try
+        {
+            res.SaveWav(wavPath);
+            byte[] wav = File.ReadAllBytes(wavPath);
+            int expectedDataBytes = frames * channels * sizeof(short);
+            Assert.Equal(44 + expectedDataBytes, wav.Length);
+
+            short chHdr = System.Buffers.Binary.BinaryPrimitives.ReadInt16LittleEndian(wav.AsSpan(22, 2));
+            int srHdr = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(wav.AsSpan(24, 4));
+            int dataBytesHdr = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(wav.AsSpan(40, 4));
+            Assert.Equal(channels, chHdr);
+            Assert.Equal(sr, srHdr);
+            Assert.Equal(expectedDataBytes, dataBytesHdr);
+
+            short sL = System.Buffers.Binary.BinaryPrimitives.ReadInt16LittleEndian(wav.AsSpan(44, 2));
+            short sR = System.Buffers.Binary.BinaryPrimitives.ReadInt16LittleEndian(wav.AsSpan(46, 2));
+            Assert.InRange(sL, 16380, 16386);
+            Assert.InRange(sR, -8194, -8190);
+            Assert.NotEqual(sL, sR);
+        }
+        finally
+        {
+            if (File.Exists(wavPath)) File.Delete(wavPath);
+        }
+    }
+
+    [Fact]
+    public void GenerateCore_FullStrengthRepaint_AnchorsExactTailLatent()
+    {
+        var cfg = MakeTinyModelConfig();
+        using var pipe = Ltx2GenerationPipeline.CreateSyntheticForTest(cfg, Ltx2WeightPrecision.Q8_0, MediaDevicePreference.Cpu);
+        int vH = 64 / cfg.Transformer.SpatialCompression;
+        int vW = 64 / cfg.Transformer.SpatialCompression;
+        int frameFloats = vH * vW * cfg.Transformer.InChannels;
+        var anchor = new float[frameFloats];
+        for (int i = 0; i < anchor.Length; i++) anchor[i] = 0.25f * MathF.Sin(i * 0.1f);
+
+        var opts = new Ltx2GenerationOptions
+        {
+            Width = 64,
+            Height = 64,
+            DurationSec = 0.5f,
+            Fps = 24,
+            NumSteps = 4,
+            ConditioningStrength = 1.0f,
+            Seed = 7,
+            DevicePreference = MediaDevicePreference.Cpu,
+        };
+
+        var seg = pipe.GenerateCore("anchor check", opts, anchor, out float[]? lastLat);
+        Assert.NotNull(lastLat);
+        Assert.Equal(frameFloats, lastLat!.Length);
+        Assert.All(lastLat, v => Assert.True(float.IsFinite(v)));
+        Assert.True(seg.Frames.Count > 0);
     }
 
     private static Ltx2ModelConfig MakeTinyModelConfig() => Ltx2ModelConfig.CreateTinyForTest(

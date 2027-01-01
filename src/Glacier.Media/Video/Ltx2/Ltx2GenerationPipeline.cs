@@ -355,6 +355,13 @@ public sealed class Ltx2GenerationPipeline : IDisposable
     /// Generates synchronized video frames and <c>24 kHz</c> stereo audio PCM in a single joint DiT pass.
     /// </summary>
     public VideoGenerationResult Generate(string prompt, Ltx2GenerationOptions? options = null)
+        => GenerateCore(prompt, options, firstLatentCondOverride: null, out _);
+
+    internal VideoGenerationResult GenerateCore(
+        string prompt,
+        Ltx2GenerationOptions? options,
+        float[]? firstLatentCondOverride,
+        out float[]? lastPreUpscaleLatentFrame)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (string.IsNullOrWhiteSpace(prompt))
@@ -432,7 +439,21 @@ public sealed class Ltx2GenerationPipeline : IDisposable
         float[]? lastCond = null;
         LastImageEncodeMilliseconds = 0.0;
 
-        if ((opts.FirstFrameRgb != null || opts.LastFrameRgb != null) && condStrength > 0f)
+        if (firstLatentCondOverride != null && condStrength > 0f)
+        {
+            firstCond = firstLatentCondOverride;
+            if (opts.LastFrameRgb != null)
+            {
+                var imgSw = Stopwatch.StartNew();
+                Ltx2RealVideoVaeEncoder? enc = EnsureImageEncoder();
+                byte[] rgb = ResizeRgb24Bilinear(opts.LastFrameRgb, opts.LastFrameWidth, opts.LastFrameHeight, width, height);
+                lastCond = enc != null
+                    ? enc.EncodeImage(rgb, width, height).LatentTHWC
+                    : EncodeSyntheticKeyframe(rgb, width, height, vH, vW, Config.Transformer.InChannels);
+                LastImageEncodeMilliseconds = imgSw.Elapsed.TotalMilliseconds;
+            }
+        }
+        else if ((opts.FirstFrameRgb != null || opts.LastFrameRgb != null) && condStrength > 0f)
         {
             var imgSw = Stopwatch.StartNew();
             Ltx2RealVideoVaeEncoder? enc = EnsureImageEncoder();
@@ -459,17 +480,25 @@ public sealed class Ltx2GenerationPipeline : IDisposable
         var vVel = new float[vLatents.Length];
         var aVel = new float[aLatents.Length];
 
-        if (firstCond != null) BlendFrame(vLatents, 0, firstCond, frameLatFloats, condStrength);
-        if (lastCond != null && vFrames > 1) BlendFrame(vLatents, vFrames - 1, lastCond, frameLatFloats, condStrength);
+        // Keep fixed initial Gaussian noise for Repaint flow-matching conditioning trajectories
+        float[]? firstEps = firstCond != null ? ExtractFrame(vLatents, 0, frameLatFloats) : null;
+        float[]? lastEps = (lastCond != null && vFrames > 1) ? ExtractFrame(vLatents, vFrames - 1, frameLatFloats) : null;
+
+        float[] sigmas = Ltx2Scheduler.BuildSigmas(opts.NumSteps, vFrames * vH * vW, Config.Scheduler, opts.UseDistilledSchedule);
+        int totalSteps = sigmas.Length - 1;
+
+        if (firstCond != null)
+            ApplyKeyframeConditioning(vLatents, 0, firstCond, firstEps!, frameLatFloats, condStrength, sigmas[0], stepIdx: -1, totalSteps);
+        if (lastCond != null && vFrames > 1)
+            ApplyKeyframeConditioning(vLatents, vFrames - 1, lastCond, lastEps!, frameLatFloats, condStrength, sigmas[0], stepIdx: -1, totalSteps);
 
         // 3. Flow-matching Euler denoising loop
         var denoiseSw = Stopwatch.StartNew();
-        float[] sigmas = Ltx2Scheduler.BuildSigmas(opts.NumSteps, vFrames * vH * vW, Config.Scheduler, opts.UseDistilledSchedule);
         DiT.BeginDenoisingSchedule(
-            sigmas.Length - 1,
+            totalSteps,
             enableFirstBlockCache: opts.EnableFirstBlockCache ? true : null,
             threshold: opts.FirstBlockCacheThreshold);
-        for (int s = 0; s < sigmas.Length - 1; s++)
+        for (int s = 0; s < totalSteps; s++)
         {
             DiT.PredictVelocity(
                 vLatents, vFrames, vH, vW,
@@ -482,10 +511,15 @@ public sealed class Ltx2GenerationPipeline : IDisposable
             Ltx2Scheduler.EulerStep(vLatents, vVel, sigmas[s], sigmas[s + 1]);
             Ltx2Scheduler.EulerStep(aLatents, aVel, sigmas[s], sigmas[s + 1]);
 
-            if (firstCond != null) BlendFrame(vLatents, 0, firstCond, frameLatFloats, condStrength);
-            if (lastCond != null && vFrames > 1) BlendFrame(vLatents, vFrames - 1, lastCond, frameLatFloats, condStrength);
+            if (firstCond != null)
+                ApplyKeyframeConditioning(vLatents, 0, firstCond, firstEps!, frameLatFloats, condStrength, sigmas[s + 1], s, totalSteps);
+            if (lastCond != null && vFrames > 1)
+                ApplyKeyframeConditioning(vLatents, vFrames - 1, lastCond, lastEps!, frameLatFloats, condStrength, sigmas[s + 1], s, totalSteps);
         }
         LastDenoiseMilliseconds = denoiseSw.Elapsed.TotalMilliseconds;
+
+        // Capture pre-upscaled tail latent frame for drift-free latent-space continuation
+        lastPreUpscaleLatentFrame = vFrames > 0 ? ExtractFrame(vLatents, vFrames - 1, frameLatFloats) : null;
 
         // 4. Optional 2x spatial latent upscale + video/audio decoding
         var decSw = Stopwatch.StartNew();
@@ -639,6 +673,7 @@ public sealed class Ltx2GenerationPipeline : IDisposable
         byte[]? prevLastRgb = opts.FirstFrameRgb;
         int prevW = opts.FirstFrameWidth;
         int prevH = opts.FirstFrameHeight;
+        float[]? prevLatentFrame = null;
 
         for (int ci = 0; ci < totalChunks; ci++)
         {
@@ -650,15 +685,19 @@ public sealed class Ltx2GenerationPipeline : IDisposable
                 DurationSec = (chunkFrames - 1) / (float)fps,
                 MaxFrames = chunkMaxFrames,
                 Seed = unchecked(opts.Seed + ci),
-                FirstFrameRgb = prevLastRgb,
-                FirstFrameWidth = prevW,
-                FirstFrameHeight = prevH,
+                FirstFrameRgb = prevLatentFrame != null ? null : prevLastRgb,
+                FirstFrameWidth = prevLatentFrame != null ? 0 : prevW,
+                FirstFrameHeight = prevLatentFrame != null ? 0 : prevH,
                 LastFrameRgb = ci == totalChunks - 1 ? opts.LastFrameRgb : null,
                 LastFrameWidth = ci == totalChunks - 1 ? opts.LastFrameWidth : 0,
                 LastFrameHeight = ci == totalChunks - 1 ? opts.LastFrameHeight : 0,
             };
 
-            VideoGenerationResult seg = Generate(prompt, chunkOpts);
+            VideoGenerationResult seg = GenerateCore(
+                prompt,
+                chunkOpts,
+                prevLatentFrame,
+                out float[]? nextLastLatent);
             outW = seg.Width;
             outH = seg.Height;
             audioSampleRate = seg.AudioSampleRate;
@@ -674,6 +713,8 @@ public sealed class Ltx2GenerationPipeline : IDisposable
                 prevW = seg.Width;
                 prevH = seg.Height;
             }
+            if (nextLastLatent != null)
+                prevLatentFrame = nextLastLatent;
 
             if (seg.AudioSamples != null && seg.AudioSamples.Length > 0)
             {
@@ -761,13 +802,44 @@ public sealed class Ltx2GenerationPipeline : IDisposable
         return _realVideoVaeEncoder;
     }
 
-    private static void BlendFrame(float[] latents, int frameIndex, float[] condFrame, int frameFloats, float strength)
+    private static float[] ExtractFrame(float[] latents, int frameIndex, int frameFloats)
+    {
+        var copy = new float[frameFloats];
+        Array.Copy(latents, frameIndex * frameFloats, copy, 0, frameFloats);
+        return copy;
+    }
+
+    private static void ApplyKeyframeConditioning(
+        float[] latents,
+        int frameIndex,
+        float[] condFrame,
+        float[] epsFrame,
+        int frameFloats,
+        float strength,
+        float sigmaNext,
+        int stepIdx,
+        int totalSteps)
     {
         int off = frameIndex * frameFloats;
-        float inv = 1f - strength;
-        int len = Math.Min(frameFloats, condFrame.Length);
+        int len = Math.Min(frameFloats, Math.Min(condFrame.Length, epsFrame.Length));
+        float s = Math.Clamp(strength, 0f, 1f);
+        if (s <= 0f) return;
+
+        // Flow-matching Repaint trajectory clamping: x_target = (1 - sigmaNext) * cond + sigmaNext * eps0.
+        // At full strength (>= 0.999), clamp across every step so sigmaNext == 0 lands exactly on condFrame.
+        // For partial strength, leave the final 2 clean steps unconstrained so the DiT harmonizes frame 0
+        // with frames 1..T-1 without compounding high-frequency ringing across multi-chunk continuations.
+        if (s < 0.999f && totalSteps >= 3 && stepIdx >= totalSteps - 2)
+            return;
+
+        float c1 = 1f - sigmaNext;
+        float c0 = sigmaNext;
+        float inv = 1f - s;
         for (int i = 0; i < len; i++)
-            latents[off + i] = latents[off + i] * inv + condFrame[i] * strength;
+        {
+            float target = c1 * condFrame[i] + c0 * epsFrame[i];
+            latents[off + i] = s >= 0.999f ? target : latents[off + i] * inv + target * s;
+        }
     }
 
     private static byte[] ResizeRgb24Bilinear(byte[] src, int srcW, int srcH, int dstW, int dstH)
