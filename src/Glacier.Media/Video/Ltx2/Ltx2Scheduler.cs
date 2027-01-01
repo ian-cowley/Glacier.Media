@@ -14,6 +14,25 @@ public static class Ltx2Scheduler
         1.0f, 0.99375f, 0.9875f, 0.98125f, 0.975f, 0.909375f, 0.725f, 0.421875f, 0.0f
     ];
 
+    /// <summary>Canonical Lightricks LTX-2 Stage-2 3-step high-resolution latent refinement schedule (terminal 0.0).</summary>
+    public static readonly float[] DistilledStage2Sigmas =
+    [
+        0.909375f, 0.725f, 0.421875f, 0.0f
+    ];
+
+    /// <summary>
+    /// Builds the official 3-step Stage-2 high-res refinement sigma schedule scaled by <paramref name="strength"/> in <c>(0, 1]</c>.
+    /// </summary>
+    public static float[] BuildStage2Sigmas(float strength = 1.0f)
+    {
+        float s = Math.Clamp(strength, 0.05f, 1.0f);
+        var sigmas = new float[DistilledStage2Sigmas.Length];
+        for (int i = 0; i < sigmas.Length - 1; i++)
+            sigmas[i] = Math.Clamp(DistilledStage2Sigmas[i] * s, 1e-4f, 1.0f);
+        sigmas[^1] = 0.0f;
+        return sigmas;
+    }
+
     /// <summary>
     /// Clamps video frame count to LTX-2's required <c>8 * k + 1</c> temporal latent grid.
     /// </summary>
