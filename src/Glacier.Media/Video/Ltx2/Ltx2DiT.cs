@@ -1146,11 +1146,39 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
         ReadOnlySpan<float> videoPromptContext, int numVideoTxtTokens,
         ReadOnlySpan<float> audioPromptContext, int numAudioTxtTokens,
         Span<float> videoVelocityOut, Span<float> audioVelocityOut)
+        => PredictVelocity(
+            videoLatents, vFrames, vH, vW,
+            audioLatents, aFrames,
+            timestep,
+            videoPromptContext, numVideoTxtTokens,
+            audioPromptContext, numAudioTxtTokens,
+            videoVelocityOut, audioVelocityOut,
+            condPrefixFrames: 0, condSuffixFrames: 0);
+
+    /// <summary>
+    /// Runs one dual-stream LTX-2 denoising step with optional official per-token <c>t = 0.0</c> conditioning
+    /// on <paramref name="condPrefixFrames"/> leading and/or <paramref name="condSuffixFrames"/> trailing
+    /// video latent frames (keeping those frames clean from Step 0 onward).
+    /// </summary>
+    public void PredictVelocity(
+        ReadOnlySpan<float> videoLatents, int vFrames, int vH, int vW,
+        ReadOnlySpan<float> audioLatents, int aFrames,
+        float timestep,
+        ReadOnlySpan<float> videoPromptContext, int numVideoTxtTokens,
+        ReadOnlySpan<float> audioPromptContext, int numAudioTxtTokens,
+        Span<float> videoVelocityOut, Span<float> audioVelocityOut,
+        int condPrefixFrames, int condSuffixFrames)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         var sw = Stopwatch.StartNew();
 
         int vTokens = checked(vFrames * vH * vW);
+        int patchPerFrame = checked(vH * vW);
+        int clampedPrefFrames = Math.Clamp(condPrefixFrames, 0, vFrames);
+        int clampedSuffFrames = Math.Clamp(condSuffixFrames, 0, Math.Max(0, vFrames - clampedPrefFrames));
+        int prefTok = checked(clampedPrefFrames * patchPerFrame);
+        int suffTok = checked(clampedSuffFrames * patchPerFrame);
+        bool hasCond = prefTok > 0 || suffTok > 0;
         int vDim = Config.VideoDim;
         int aDim = Config.AudioDim;
 
@@ -1214,7 +1242,7 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
             }
         }
 
-        // Exact sinusoidal AdaLN-single timestep embeddings
+        // Exact sinusoidal AdaLN-single timestep embeddings (+ t=0.0 clean slice when I2V/FLF2V active)
         var adaSw = Stopwatch.StartNew();
         float scaledT = timestep * Config.TimestepScaleMultiplier;
         var (vTemb, vEmbT) = _videoTimeEmbed.Forward(scaledT);
@@ -1223,6 +1251,14 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
         var (vCaGate, _) = _videoCaGate.Forward(scaledT);
         var (aCaSs, _) = _audioCaScaleShift.Forward(scaledT);
         var (aCaGate, _) = _audioCaGate.Forward(scaledT);
+
+        float[]? vTembClean = null, vEmbTClean = null, vCaSsClean = null, vCaGateClean = null;
+        if (hasCond)
+        {
+            (vTembClean, vEmbTClean) = _videoTimeEmbed.Forward(0.0f);
+            (vCaSsClean, _) = _videoCaScaleShift.Forward(0.0f);
+            (vCaGateClean, _) = _videoCaGate.Forward(0.0f);
+        }
         LastStepAdaLnCpuMilliseconds = adaSw.Elapsed.TotalMilliseconds;
 
         if (!_videoTimeEmbed.HasWeights)
@@ -1235,23 +1271,33 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
         var blkSw = Stopwatch.StartNew();
         if (IsMetalAccelerated)
         {
-            ExecuteBlocksMetal(vX, vTokens, aX, aFrames, vTxt, numVideoTxtTokens, aTxt, numAudioTxtTokens, vTemb, aTemb, vCaSs, vCaGate, aCaSs, aCaGate);
+            ExecuteBlocksMetal(vX, vTokens, aX, aFrames, vTxt, numVideoTxtTokens, aTxt, numAudioTxtTokens, vTemb, aTemb, vCaSs, vCaGate, aCaSs, aCaGate, prefTok, suffTok, vTembClean, vCaSsClean, vCaGateClean);
         }
         else if (IsGpuAccelerated)
         {
-            ExecuteBlocksGpu(vX, vTokens, aX, aFrames, vTxt, numVideoTxtTokens, aTxt, numAudioTxtTokens, vTemb, aTemb, vCaSs, vCaGate, aCaSs, aCaGate);
+            ExecuteBlocksGpu(vX, vTokens, aX, aFrames, vTxt, numVideoTxtTokens, aTxt, numAudioTxtTokens, vTemb, aTemb, vCaSs, vCaGate, aCaSs, aCaGate, prefTok, suffTok, vTembClean, vCaSsClean, vCaGateClean);
         }
         else
         {
-            ExecuteBlocksCpu(vX, vTokens, aX, aFrames, vTxt, numVideoTxtTokens, aTxt, numAudioTxtTokens, vTemb, aTemb, vCaSs, vCaGate, aCaSs, aCaGate);
+            ExecuteBlocksCpu(vX, vTokens, aX, aFrames, vTxt, numVideoTxtTokens, aTxt, numAudioTxtTokens, vTemb, aTemb, vCaSs, vCaGate, aCaSs, aCaGate, prefTok, suffTok, vTembClean, vCaSsClean, vCaGateClean);
         }
         LastStepBlockExecMilliseconds = blkSw.Elapsed.TotalMilliseconds;
 
-        if (_fbEnabled)
+        if (_fbEnabled && !hasCond)
             _fbStepIndex++;
 
         projSw.Restart();
-        ApplyFinalNormInPlace(vX, vTokens, vDim, _videoFinalScaleShift, vEmbT);
+        if (hasCond && vEmbTClean != null)
+        {
+            int midTok = vTokens - prefTok - suffTok;
+            if (prefTok > 0) ApplyFinalNormInPlace(vX.AsSpan(0, prefTok * vDim), prefTok, vDim, _videoFinalScaleShift, vEmbTClean);
+            if (midTok > 0) ApplyFinalNormInPlace(vX.AsSpan(prefTok * vDim, midTok * vDim), midTok, vDim, _videoFinalScaleShift, vEmbT);
+            if (suffTok > 0) ApplyFinalNormInPlace(vX.AsSpan((prefTok + midTok) * vDim, suffTok * vDim), suffTok, vDim, _videoFinalScaleShift, vEmbTClean);
+        }
+        else
+        {
+            ApplyFinalNormInPlace(vX, vTokens, vDim, _videoFinalScaleShift, vEmbT);
+        }
         ApplyFinalNormInPlace(aX, aFrames, aDim, _audioFinalScaleShift, aEmbT);
 
         MatMulF32Cpu(_videoProjOutW, _videoProjOutB, vX, videoVelocityOut, vDim, Config.OutChannels, vTokens);
@@ -1305,8 +1351,12 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
         float[] aTxt, int numATxt,
         float[] vTemb, float[] aTemb,
         float[] vCaSs, float[] vCaGate,
-        float[] aCaSs, float[] aCaGate)
+        float[] aCaSs, float[] aCaGate,
+        int prefTok = 0, int suffTok = 0,
+        float[]? vTembClean = null, float[]? vCaSsClean = null, float[]? vCaGateClean = null)
     {
+        bool hasCond = (prefTok > 0 || suffTok > 0) && vTembClean != null && vCaSsClean != null && vCaGateClean != null;
+        int midTok = vTokens - prefTok - suffTok;
         int vDim = Config.VideoDim, aDim = Config.AudioDim;
         int vHeads = Config.NumAttentionHeads, vHeadDim = Config.AttentionHeadDim;
         int aHeads = Config.AudioNumAttentionHeads, aHeadDim = Config.AudioAttentionHeadDim;
@@ -1327,10 +1377,46 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
         var aMod = new float[6 * aDim];
         var vCaMod = new float[5 * vDim];
         var aCaMod = new float[5 * aDim];
+        float[]? vModClean = hasCond ? new float[6 * vDim] : null;
+        float[]? vCaModClean = hasCond ? new float[5 * vDim] : null;
         var onesV = new float[vDim]; Array.Fill(onesV, 1f);
         var onesA = new float[aDim]; Array.Fill(onesA, 1f);
 
-        bool useFbCache = _fbEnabled && Config.NumLayers >= 2;
+        void AdaLnVideo(int shiftOff, int scaleOff, bool isCrossAttn)
+        {
+            float[] noisyArr = isCrossAttn ? vCaMod : vMod;
+            if (!hasCond)
+            {
+                AdaLnCpu(vX, vY, noisyArr.AsSpan(shiftOff, vDim), noisyArr.AsSpan(scaleOff, vDim), vTokens, vDim, Config.NormEps);
+                return;
+            }
+            float[] cleanArr = isCrossAttn ? vCaModClean! : vModClean!;
+            if (prefTok > 0)
+                AdaLnCpu(vX.AsSpan(0, prefTok * vDim), vY.AsSpan(0, prefTok * vDim), cleanArr.AsSpan(shiftOff, vDim), cleanArr.AsSpan(scaleOff, vDim), prefTok, vDim, Config.NormEps);
+            if (midTok > 0)
+                AdaLnCpu(vX.AsSpan(prefTok * vDim, midTok * vDim), vY.AsSpan(prefTok * vDim, midTok * vDim), noisyArr.AsSpan(shiftOff, vDim), noisyArr.AsSpan(scaleOff, vDim), midTok, vDim, Config.NormEps);
+            if (suffTok > 0)
+                AdaLnCpu(vX.AsSpan((prefTok + midTok) * vDim, suffTok * vDim), vY.AsSpan((prefTok + midTok) * vDim, suffTok * vDim), cleanArr.AsSpan(shiftOff, vDim), cleanArr.AsSpan(scaleOff, vDim), suffTok, vDim, Config.NormEps);
+        }
+
+        void ResidualGatedVideo(float[] update, int gateOff, bool isCrossAttn)
+        {
+            float[] noisyArr = isCrossAttn ? vCaMod : vMod;
+            if (!hasCond)
+            {
+                ResidualGatedCpu(vX, update, noisyArr.AsSpan(gateOff, vDim), vTokens, vDim);
+                return;
+            }
+            float[] cleanArr = isCrossAttn ? vCaModClean! : vModClean!;
+            if (prefTok > 0)
+                ResidualGatedCpu(vX.AsSpan(0, prefTok * vDim), update.AsSpan(0, prefTok * vDim), cleanArr.AsSpan(gateOff, vDim), prefTok, vDim);
+            if (midTok > 0)
+                ResidualGatedCpu(vX.AsSpan(prefTok * vDim, midTok * vDim), update.AsSpan(prefTok * vDim, midTok * vDim), noisyArr.AsSpan(gateOff, vDim), midTok, vDim);
+            if (suffTok > 0)
+                ResidualGatedCpu(vX.AsSpan((prefTok + midTok) * vDim, suffTok * vDim), update.AsSpan((prefTok + midTok) * vDim, suffTok * vDim), cleanArr.AsSpan(gateOff, vDim), suffTok, vDim);
+        }
+
+        bool useFbCache = _fbEnabled && !hasCond && Config.NumLayers >= 2;
         float[]? fbVIn = null, fbAIn = null, fbVB0 = null, fbAB0 = null;
         if (useFbCache)
         {
@@ -1353,9 +1439,15 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
             for (int i = 0; i < vDim; i++) vCaMod[4 * vDim + i] = vCaTbl[4 * vDim + i] + vCaGate[i];
             for (int i = 0; i < 4 * aDim; i++) aCaMod[i] = aCaTbl[i] + aCaSs[i];
             for (int i = 0; i < aDim; i++) aCaMod[4 * aDim + i] = aCaTbl[4 * aDim + i] + aCaGate[i];
+            if (hasCond)
+            {
+                for (int i = 0; i < vModClean!.Length; i++) vModClean[i] = vTbl[i] + vTembClean![i];
+                for (int i = 0; i < 4 * vDim; i++) vCaModClean![i] = vCaTbl[i] + vCaSsClean![i];
+                for (int i = 0; i < vDim; i++) vCaModClean![4 * vDim + i] = vCaTbl[4 * vDim + i] + vCaGateClean![i];
+            }
 
             // 1a. Video Self-Attention
-            AdaLnCpu(vX, vY, vMod.AsSpan(0, vDim), vMod.AsSpan(vDim, vDim), vTokens, vDim, Config.NormEps);
+            AdaLnVideo(0, vDim, isCrossAttn: false);
             Proj(slab, BlockLayout.VAttn1Q_W, BlockLayout.VAttn1Q_B, vY, vQ, vTokens, b, Ltx2LoraTarget.VAttn1Q);
             Proj(slab, BlockLayout.VAttn1K_W, BlockLayout.VAttn1K_B, vY, vK, vTokens, b, Ltx2LoraTarget.VAttn1K);
             Proj(slab, BlockLayout.VAttn1V_W, BlockLayout.VAttn1V_B, vY, vV, vTokens, b, Ltx2LoraTarget.VAttn1V);
@@ -1365,7 +1457,7 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
             Ltx2RoPE.ApplyHeadBandSplitRoPECpu(vK, _vRopeCos, _vRopeSin, vTokens, vHeads, vHeadDim);
             AttentionCpu(vQ, vK, vV, vAttn, vHeads, vHeadDim, vTokens, vTokens, vScale);
             Proj(slab, BlockLayout.VAttn1O_W, BlockLayout.VAttn1O_B, vAttn, vY, vTokens, b, Ltx2LoraTarget.VAttn1O);
-            ResidualGatedCpu(vX, vY, vMod.AsSpan(2 * vDim, vDim), vTokens, vDim);
+            ResidualGatedVideo(vY, 2 * vDim, isCrossAttn: false);
 
             // 1b. Audio Self-Attention
             AdaLnCpu(aX, aY, aMod.AsSpan(0, aDim), aMod.AsSpan(aDim, aDim), aFrames, aDim, Config.NormEps);
@@ -1411,7 +1503,7 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
             }
 
             // 3. Bidirectional Audio <-> Video Cross-Modal Attention with [5, dim] scale/shift/gate
-            AdaLnCpu(vX, vY, vCaMod.AsSpan(vDim, vDim), vCaMod.AsSpan(0, vDim), vTokens, vDim, Config.NormEps);
+            AdaLnVideo(vDim, 0, isCrossAttn: true);
             AdaLnCpu(aX, aY, aCaMod.AsSpan(aDim, aDim), aCaMod.AsSpan(0, aDim), aFrames, aDim, Config.NormEps);
             Proj(slab, BlockLayout.A2VQ_W, BlockLayout.A2VQ_B, vY, cmVQ, vTokens, b, Ltx2LoraTarget.A2VQ);
             Proj(slab, BlockLayout.A2VK_W, BlockLayout.A2VK_B, aY, cmAK, aFrames, b, Ltx2LoraTarget.A2VK);
@@ -1423,7 +1515,7 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
             AttentionCpu(cmVQ, cmAK, cmAV, cmVAttn, aHeads, aHeadDim, vTokens, aFrames, aScale);
             Proj(slab, BlockLayout.A2VO_W, BlockLayout.A2VO_B, cmVAttn, vQ, vTokens, b, Ltx2LoraTarget.A2VO);
 
-            AdaLnCpu(vX, vY, vCaMod.AsSpan(3 * vDim, vDim), vCaMod.AsSpan(2 * vDim, vDim), vTokens, vDim, Config.NormEps);
+            AdaLnVideo(3 * vDim, 2 * vDim, isCrossAttn: true);
             AdaLnCpu(aX, aY, aCaMod.AsSpan(3 * aDim, aDim), aCaMod.AsSpan(2 * aDim, aDim), aFrames, aDim, Config.NormEps);
             Proj(slab, BlockLayout.V2AQ_W, BlockLayout.V2AQ_B, aY, cmAQ, aFrames, b, Ltx2LoraTarget.V2AQ);
             Proj(slab, BlockLayout.V2AK_W, BlockLayout.V2AK_B, vY, cmVK, vTokens, b, Ltx2LoraTarget.V2AK);
@@ -1435,15 +1527,15 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
             AttentionCpu(cmAQ, cmVK, cmVV, cmAAttn, aHeads, aHeadDim, aFrames, vTokens, aScale);
             Proj(slab, BlockLayout.V2AO_W, BlockLayout.V2AO_B, cmAAttn, aQ, aFrames, b, Ltx2LoraTarget.V2AO);
 
-            ResidualGatedCpu(vX, vQ, vCaMod.AsSpan(4 * vDim, vDim), vTokens, vDim);
+            ResidualGatedVideo(vQ, 4 * vDim, isCrossAttn: true);
             ResidualGatedCpu(aX, aQ, aCaMod.AsSpan(4 * aDim, aDim), aFrames, aDim);
 
             // 4a. Video FFN
-            AdaLnCpu(vX, vY, vMod.AsSpan(3 * vDim, vDim), vMod.AsSpan(4 * vDim, vDim), vTokens, vDim, Config.NormEps);
+            AdaLnVideo(3 * vDim, 4 * vDim, isCrossAttn: false);
             Proj(slab, BlockLayout.VFf0_W, BlockLayout.VFf0_B, vY, vFfn, vTokens, b, Ltx2LoraTarget.VFf0);
             GeluApproxInPlaceCpu(vFfn);
             Proj(slab, BlockLayout.VFf2_W, BlockLayout.VFf2_B, vFfn, vY, vTokens, b, Ltx2LoraTarget.VFf2);
-            ResidualGatedCpu(vX, vY, vMod.AsSpan(5 * vDim, vDim), vTokens, vDim);
+            ResidualGatedVideo(vY, 5 * vDim, isCrossAttn: false);
 
             // 4b. Audio FFN
             AdaLnCpu(aX, aY, aMod.AsSpan(3 * aDim, aDim), aMod.AsSpan(4 * aDim, aDim), aFrames, aDim, Config.NormEps);

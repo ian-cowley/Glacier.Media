@@ -624,36 +624,48 @@ public sealed unsafe class Ltx2RealAudioVaeVocoder : IDisposable
             {
                 MediaGpuRuntime gpu = _gpu!;
                 var entry = GetOrUploadGpuWeight(key, wF32, bias, rows, cols, transposeFromInOutK, inC, outC, k);
-                nuint xBytes = checked((nuint)((long)batch * cols * sizeof(float)));
-                nuint yBytes = checked((nuint)((long)batch * rows * sizeof(float)));
-                if (_dColCap < xBytes)
+                // Chunk along batch <= 32768 so quantize_q8_1_batch gridDimY stays strictly below
+                // CUDA/HIP maxGridSize.y (65535) even for 10s–60s+ HiFi-GAN waveforms, and cap peak VRAM.
+                const int MaxBatchChunk = 32768;
+                int chunkBatch = Math.Min(batch, MaxBatchChunk);
+                nuint xChunkBytes = checked((nuint)((long)chunkBatch * cols * sizeof(float)));
+                nuint yChunkBytes = checked((nuint)((long)chunkBatch * rows * sizeof(float)));
+                if (_dColCap < xChunkBytes)
                 {
                     if (_dCol != IntPtr.Zero) gpu.FreeDevice(_dCol);
-                    _dCol = gpu.AllocateDevice(xBytes);
-                    _dColCap = xBytes;
+                    _dCol = gpu.AllocateDevice(xChunkBytes);
+                    _dColCap = xChunkBytes;
                 }
-                if (_dYCap < yBytes)
+                if (_dYCap < yChunkBytes)
                 {
                     if (_dY != IntPtr.Zero) gpu.FreeDevice(_dY);
-                    _dY = gpu.AllocateDevice(yBytes);
-                    _dYCap = yBytes;
+                    _dY = gpu.AllocateDevice(yChunkBytes);
+                    _dYCap = yChunkBytes;
                 }
                 UpdatePeak();
                 fixed (float* px = hostCol) fixed (float* py = hostY)
                 {
-                    if (_ownsStream)
+                    for (int b0 = 0; b0 < batch; b0 += MaxBatchChunk)
                     {
-                        gpu.Driver.Check(gpu.Driver.MemcpyHtoDAsync(_dCol, (IntPtr)px, xBytes, _stream), "HtoD(audio col)");
-                        gpu.LaunchMatMulBatch(entry.Type, entry.DW, entry.DB, _dCol, _dY, cols, rows, batch, stream: _stream, allowMmaQ8: entry.Type == GgufType.Q8_0, allowWmma: false);
-                        gpu.Driver.Check(gpu.Driver.MemcpyDtoHAsync((IntPtr)py, _dY, yBytes, _stream), "DtoH(audio y)");
-                        gpu.Driver.Check(gpu.Driver.StreamSynchronize(_stream), "Sync(audio gemm)");
-                    }
-                    else
-                    {
-                        gpu.CopyToDevice(_dCol, (IntPtr)px, xBytes);
-                        gpu.LaunchMatMulBatch(entry.Type, entry.DW, entry.DB, _dCol, _dY, cols, rows, batch, allowMmaQ8: entry.Type == GgufType.Q8_0, allowWmma: false);
-                        gpu.Driver.Synchronize();
-                        gpu.CopyToHost((IntPtr)py, _dY, yBytes);
+                        int cur = Math.Min(MaxBatchChunk, batch - b0);
+                        nuint curXBytes = checked((nuint)((long)cur * cols * sizeof(float)));
+                        nuint curYBytes = checked((nuint)((long)cur * rows * sizeof(float)));
+                        float* pCurX = px + (long)b0 * cols;
+                        float* pCurY = py + (long)b0 * rows;
+                        if (_ownsStream)
+                        {
+                            gpu.Driver.Check(gpu.Driver.MemcpyHtoDAsync(_dCol, (IntPtr)pCurX, curXBytes, _stream), "HtoD(audio col)");
+                            gpu.LaunchMatMulBatch(entry.Type, entry.DW, entry.DB, _dCol, _dY, cols, rows, cur, stream: _stream, allowMmaQ8: entry.Type == GgufType.Q8_0, allowWmma: false);
+                            gpu.Driver.Check(gpu.Driver.MemcpyDtoHAsync((IntPtr)pCurY, _dY, curYBytes, _stream), "DtoH(audio y)");
+                            gpu.Driver.Check(gpu.Driver.StreamSynchronize(_stream), "Sync(audio gemm)");
+                        }
+                        else
+                        {
+                            gpu.CopyToDevice(_dCol, (IntPtr)pCurX, curXBytes);
+                            gpu.LaunchMatMulBatch(entry.Type, entry.DW, entry.DB, _dCol, _dY, cols, rows, cur, allowMmaQ8: entry.Type == GgufType.Q8_0, allowWmma: false);
+                            gpu.Driver.Synchronize();
+                            gpu.CopyToHost((IntPtr)pCurY, _dY, curYBytes);
+                        }
                     }
                 }
                 return;
