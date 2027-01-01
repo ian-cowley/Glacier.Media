@@ -44,6 +44,18 @@ public sealed record Ltx2GenerationOptions
     /// <summary>Relative L1 residual drift threshold for Dual-Stream First-Block Cache.</summary>
     public float FirstBlockCacheThreshold { get; init; } = 0.05f;
 
+    /// <summary>Optional runtime <c>.safetensors</c> LoRA path hot-swapped onto quantized base weights without re-quantizing.</summary>
+    public string? LoraPath { get; init; }
+
+    /// <summary>Additive multiplier applied to <see cref="LoraPath"/> (default <c>1.0</c>).</summary>
+    public float LoraStrength { get; init; } = 1.0f;
+
+    /// <summary>Target chunk duration in seconds for multi-chunk long-clip generation (<c>5–10 s</c> via I2V continuation).</summary>
+    public float ChunkDurationSec { get; init; } = 2.0f;
+
+    /// <summary>Raised-cosine stereo audio overlap-add crossfade duration (ms) between long-clip chunks.</summary>
+    public int AudioCrossfadeMs { get; init; } = 60;
+
     public static Ltx2GenerationOptions Default { get; } = new();
 }
 
@@ -351,6 +363,19 @@ public sealed class Ltx2GenerationPipeline : IDisposable
         var opts = options ?? Ltx2GenerationOptions.Default;
         var totalSw = Stopwatch.StartNew();
 
+        // Optional runtime LoRA hot-swap (cached by path so repeated calls pay 0 ms disk I/O)
+        if (!string.IsNullOrWhiteSpace(opts.LoraPath))
+        {
+            if (DiT.ActiveLora == null || !string.Equals(DiT.ActiveLora.SourcePath, opts.LoraPath, StringComparison.Ordinal))
+                DiT.SetLora(Ltx2LoraWeights.LoadFromSafetensors(opts.LoraPath), opts.LoraStrength);
+            else
+                DiT.SetLora(DiT.ActiveLora, opts.LoraStrength);
+        }
+        else if (DiT.ActiveLora != null && DiT.ActiveLora.SourcePath != null)
+        {
+            DiT.ClearLora();
+        }
+
         int width = Ltx2Scheduler.ClampDimension(opts.Width, minVal: 64, maxVal: 1920, alignment: 32);
         int height = Ltx2Scheduler.ClampDimension(opts.Height, minVal: 64, maxVal: 1088, alignment: 32);
         int numFrames = Ltx2Scheduler.ClampNumFrames(opts.DurationSec, opts.Fps, opts.MaxFrames);
@@ -572,6 +597,160 @@ public sealed class Ltx2GenerationPipeline : IDisposable
             audioPcm,
             outSampleRate,
             outChannels);
+    }
+
+    /// <summary>
+    /// Generates a seamless <c>5–10 s</c> (<c>121+</c> frame) joint audio+video clip by chaining overlapping
+    /// <c>~2.0 s</c> (<c>49f</c>) chunks via last-frame I2V conditioning and raised-cosine stereo audio overlap-add
+    /// crossfading, avoiding quadratic DiT self-attention OOM on <c>12 GB</c> GPUs.
+    /// </summary>
+    public VideoGenerationResult GenerateLongVideo(
+        string prompt,
+        Ltx2GenerationOptions? options = null,
+        CancellationToken cancellationToken = default,
+        IProgress<(int Chunk, int TotalChunks)>? progress = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(prompt);
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        var opts = options ?? Ltx2GenerationOptions.Default;
+        int fps = Math.Max(1, opts.Fps);
+        float targetDuration = Math.Max(0.25f, opts.DurationSec);
+        int chunkMaxFrames = Math.Max(9, opts.MaxFrames);
+        int targetTotalFrames = Math.Max(1, (int)MathF.Round(targetDuration * fps) + 1);
+        float chunkDur = Math.Clamp(opts.ChunkDurationSec, 0.5f, 4.0f);
+        int chunkFrames = Ltx2Scheduler.ClampNumFrames(chunkDur, fps, chunkMaxFrames);
+
+        if (targetTotalFrames <= chunkFrames)
+            return Generate(prompt, opts);
+
+        var totalSw = Stopwatch.StartNew();
+        int stepFrames = Math.Max(1, chunkFrames - 1); // 1-frame I2V anchor overlap
+        int totalChunks = (targetTotalFrames - 1 + stepFrames - 1) / stepFrames;
+
+        var stitchedFrames = new List<byte[]>(targetTotalFrames);
+        float[]? stitchedAudio = null;
+        int audioSampleRate = _realAudioVocoder?.SampleRate ?? AudioVocoder.SampleRate;
+        int audioChannels = _realAudioVocoder?.Channels ?? AudioVocoder.Channels;
+        int crossfadeFramesPerCh = Math.Max(0, (int)((long)Math.Clamp(opts.AudioCrossfadeMs, 0, 500) * audioSampleRate / 1000L));
+        int outW = opts.Upscale2x ? opts.Width * 2 : opts.Width;
+        int outH = opts.Upscale2x ? opts.Height * 2 : opts.Height;
+
+        byte[]? prevLastRgb = opts.FirstFrameRgb;
+        int prevW = opts.FirstFrameWidth;
+        int prevH = opts.FirstFrameHeight;
+
+        for (int ci = 0; ci < totalChunks; ci++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            progress?.Report((ci + 1, totalChunks));
+
+            var chunkOpts = opts with
+            {
+                DurationSec = (chunkFrames - 1) / (float)fps,
+                MaxFrames = chunkMaxFrames,
+                Seed = unchecked(opts.Seed + ci),
+                FirstFrameRgb = prevLastRgb,
+                FirstFrameWidth = prevW,
+                FirstFrameHeight = prevH,
+                LastFrameRgb = ci == totalChunks - 1 ? opts.LastFrameRgb : null,
+                LastFrameWidth = ci == totalChunks - 1 ? opts.LastFrameWidth : 0,
+                LastFrameHeight = ci == totalChunks - 1 ? opts.LastFrameHeight : 0,
+            };
+
+            VideoGenerationResult seg = Generate(prompt, chunkOpts);
+            outW = seg.Width;
+            outH = seg.Height;
+            audioSampleRate = seg.AudioSampleRate;
+            audioChannels = seg.AudioChannels;
+
+            int startIdx = ci == 0 ? 0 : 1; // Drop duplicated I2V anchor frame on continuation chunks
+            for (int fi = startIdx; fi < seg.Frames.Count && stitchedFrames.Count < targetTotalFrames; fi++)
+                stitchedFrames.Add(seg.Frames[fi]);
+
+            if (seg.Frames.Count > 0)
+            {
+                prevLastRgb = seg.Frames[^1];
+                prevW = seg.Width;
+                prevH = seg.Height;
+            }
+
+            if (seg.AudioSamples != null && seg.AudioSamples.Length > 0)
+            {
+                stitchedAudio = stitchedAudio == null
+                    ? (float[])seg.AudioSamples.Clone()
+                    : CrossfadeAppendAudio(stitchedAudio, seg.AudioSamples, crossfadeFramesPerCh, audioChannels);
+            }
+        }
+
+        // Trim audio to match stitched video duration cleanly
+        if (stitchedAudio != null)
+        {
+            long desiredSamples = (long)MathF.Round((stitchedFrames.Count / (float)fps) * audioSampleRate) * audioChannels;
+            if (desiredSamples > 0 && stitchedAudio.Length > desiredSamples)
+                Array.Resize(ref stitchedAudio, (int)desiredSamples);
+        }
+
+        return new VideoGenerationResult(
+            stitchedFrames,
+            outW,
+            outH,
+            fps,
+            totalSw.ElapsedMilliseconds,
+            prompt,
+            CameraMotion.Static,
+            stitchedAudio ?? [],
+            audioSampleRate,
+            audioChannels);
+    }
+
+    /// <summary>Async wrapper around <see cref="GenerateLongVideo"/>.</summary>
+    public System.Threading.Tasks.Task<VideoGenerationResult> GenerateLongVideoAsync(
+        string prompt,
+        Ltx2GenerationOptions? options = null,
+        CancellationToken cancellationToken = default,
+        IProgress<(int Chunk, int TotalChunks)>? progress = null) =>
+        System.Threading.Tasks.Task.Run(() => GenerateLongVideo(prompt, options, cancellationToken, progress), cancellationToken);
+
+    /// <summary>
+    /// Raised-cosine overlap-add crossfade for interleaved stereo/mono PCM chunks.
+    /// </summary>
+    public static float[] CrossfadeAppendAudio(float[] first, float[] second, int crossfadeFramesPerChannel, int channels)
+    {
+        ArgumentNullException.ThrowIfNull(first);
+        ArgumentNullException.ThrowIfNull(second);
+        int ch = Math.Max(1, channels);
+        int firstFrames = first.Length / ch;
+        int secondFrames = second.Length / ch;
+        int fade = Math.Clamp(crossfadeFramesPerChannel, 0, Math.Min(firstFrames, secondFrames));
+        if (fade == 0)
+        {
+            var cat = new float[first.Length + second.Length];
+            Array.Copy(first, 0, cat, 0, first.Length);
+            Array.Copy(second, 0, cat, first.Length, second.Length);
+            return cat;
+        }
+
+        int fadeSamples = fade * ch;
+        int outLen = first.Length + second.Length - fadeSamples;
+        var outPcm = new float[outLen];
+        int headLen = first.Length - fadeSamples;
+        Array.Copy(first, 0, outPcm, 0, headLen);
+
+        for (int i = 0; i < fade; i++)
+        {
+            float t = (i + 0.5f) / fade;
+            // Raised-cosine equal-power-ish smooth transition: w1 + w2 == 1.0
+            float w2 = 0.5f - 0.5f * MathF.Cos(MathF.PI * t);
+            float w1 = 1f - w2;
+            int fOff = headLen + i * ch;
+            int sOff = i * ch;
+            for (int c = 0; c < ch; c++)
+                outPcm[fOff + c] = first[fOff + c] * w1 + second[sOff + c] * w2;
+        }
+
+        Array.Copy(second, fadeSamples, outPcm, first.Length, second.Length - fadeSamples);
+        return outPcm;
     }
 
     private Ltx2RealVideoVaeEncoder? EnsureImageEncoder()

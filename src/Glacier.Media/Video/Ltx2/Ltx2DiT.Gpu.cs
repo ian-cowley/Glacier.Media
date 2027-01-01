@@ -24,8 +24,8 @@ public sealed unsafe partial class Ltx2DiT
         public int UploadedVTxtTok, UploadedATxtTok;
         public bool VTxtPreQuantized, ATxtPreQuantized;
 
-        public IntPtr DVX, DVY, DVQ, DVK, DVV, DVAttn, DVFfn, DVTxt;
-        public IntPtr DAX, DAY, DAQ, DAK, DAV, DAAttn, DAFfn, DATxt;
+        public IntPtr DVX, DVY, DVQ, DVK, DVV, DVAttn, DVFfn, DVTxt, DVTxtK, DVTxtV;
+        public IntPtr DAX, DAY, DAQ, DAK, DAV, DAAttn, DAFfn, DATxt, DATxtK, DATxtV;
         public IntPtr DVYQ, DVYDS, DVFfnQ, DVFfnDS, DAYQ, DAYDS, DAFfnQ, DAFfnDS, DVTxtQ, DVTxtDS, DATxtQ, DATxtDS;
         public IntPtr DCmVQ, DCmAK, DCmAV, DCmVAttn, DCmAQ, DCmVK, DCmVV, DCmAAttn;
         public IntPtr DOnesV, DOnesA, DModPacked, DVModShifted, DAModShifted, DVCaMod, DACaMod;
@@ -113,24 +113,28 @@ public sealed unsafe partial class Ltx2DiT
 
             if (vTxtTokens > VTxtCap)
             {
-                FreePtr(ref DVTxt); FreePtr(ref DVTxtQ); FreePtr(ref DVTxtDS);
+                FreePtr(ref DVTxt); FreePtr(ref DVTxtQ); FreePtr(ref DVTxtDS); FreePtr(ref DVTxtK); FreePtr(ref DVTxtV);
                 VTxtCap = vTxtTokens;
                 UploadedVTxtRef = null; UploadedVTxtTok = 0; VTxtPreQuantized = false;
                 int nTok = Math.Max(1, vTxtTokens);
                 DVTxt = AllocF32(nTok * cfg.CrossAttentionDim);
                 DVTxtQ = _gpu.AllocateDevice((nuint)((long)nTok * cfg.CrossAttentionDim));
                 DVTxtDS = _gpu.AllocateDevice((nuint)((long)nTok * ((cfg.CrossAttentionDim + 31) >> 5) * 8L));
+                DVTxtK = AllocF32(nTok * vDim);
+                DVTxtV = AllocF32(nTok * vDim);
             }
 
             if (aTxtTokens > ATxtCap)
             {
-                FreePtr(ref DATxt); FreePtr(ref DATxtQ); FreePtr(ref DATxtDS);
+                FreePtr(ref DATxt); FreePtr(ref DATxtQ); FreePtr(ref DATxtDS); FreePtr(ref DATxtK); FreePtr(ref DATxtV);
                 ATxtCap = aTxtTokens;
                 UploadedATxtRef = null; UploadedATxtTok = 0; ATxtPreQuantized = false;
                 int nTok = Math.Max(1, aTxtTokens);
                 DATxt = AllocF32(nTok * cfg.AudioCrossAttentionDim);
                 DATxtQ = _gpu.AllocateDevice((nuint)((long)nTok * cfg.AudioCrossAttentionDim));
                 DATxtDS = _gpu.AllocateDevice((nuint)((long)nTok * ((cfg.AudioCrossAttentionDim + 31) >> 5) * 8L));
+                DATxtK = AllocF32(nTok * aDim);
+                DATxtV = AllocF32(nTok * aDim);
             }
         }
 
@@ -230,8 +234,8 @@ public sealed unsafe partial class Ltx2DiT
         {
             DestroyGraphs();
             FreeVideo(); FreeAudio();
-            FreePtr(ref DVTxt); FreePtr(ref DVTxtQ); FreePtr(ref DVTxtDS);
-            FreePtr(ref DATxt); FreePtr(ref DATxtQ); FreePtr(ref DATxtDS);
+            FreePtr(ref DVTxt); FreePtr(ref DVTxtQ); FreePtr(ref DVTxtDS); FreePtr(ref DVTxtK); FreePtr(ref DVTxtV);
+            FreePtr(ref DATxt); FreePtr(ref DATxtQ); FreePtr(ref DATxtDS); FreePtr(ref DATxtK); FreePtr(ref DATxtV);
             FreePtr(ref DOnesV); FreePtr(ref DOnesA);
             FreePtr(ref DModPacked);
             DVModShifted = DAModShifted = DVCaMod = DACaMod = IntPtr.Zero;
@@ -563,7 +567,9 @@ public sealed unsafe partial class Ltx2DiT
         }
 
         int residentCount = Math.Min(streamer.ResidentBlockCount, Config.NumLayers);
-        bool useGraphs = IsCudaGraphEnabled || IsHipGraphEnabled;
+        Ltx2LoraWeights? activeLora = MathF.Abs(_activeLoraStrength) > 1e-8f ? _activeLora : null;
+        bool useGraphs = activeLora == null && (IsCudaGraphEnabled || IsHipGraphEnabled);
+        float[]? loraHostX = null, loraHostY = null;
         if (useGraphs)
         {
             IntPtr slot0 = residentCount < Config.NumLayers ? streamer.GetDeviceSlotPointer(0) : IntPtr.Zero;
@@ -626,17 +632,42 @@ public sealed unsafe partial class Ltx2DiT
                             wType is GgufType.Q4_K or GgufType.Q5_K or GgufType.Q6_K or GgufType.Q8_0;
         _ = canFusedResV;
 
-        void EnqueueBlockKernels(IntPtr dSlab, IntPtr stream)
+        void EnqueueBlockKernels(int blockIndex, IntPtr dSlab, IntPtr stream)
         {
             nint vSB = vDim * sizeof(float), aSB = aDim * sizeof(float);
             IntPtr Ptr(Ltx2SlabTensorSlice s) => dSlab + s.Offset;
+            bool hasLora = activeLora != null && activeLora.HasAnyForLayer(blockIndex);
+            bool blkFusedV = canFusedV && !hasLora;
+            bool blkFusedA = canFusedA && !hasLora;
+            bool blkMmaQ8ResV = canMmaQ8ResV && !hasLora;
+            bool blkMmaQ8ResA = canMmaQ8ResA && !hasLora;
+
+            void ApplyLora(Ltx2LoraTarget target, IntPtr dX, IntPtr dY, int m)
+            {
+                if (!hasLora || !activeLora!.TryGet(blockIndex, target, out var pair))
+                    return;
+                gpu.Driver.StreamSynchronize(stream);
+                int xLen = checked(m * pair.Cols);
+                int yLen = checked(m * pair.Rows);
+                int scratchLen = checked(m * pair.Rank);
+                if (loraHostX == null || loraHostX.Length < xLen) loraHostX = new float[xLen];
+                if (loraHostY == null || loraHostY.Length < yLen) loraHostY = new float[yLen];
+                if (_loraScratch == null || _loraScratch.Length < scratchLen) _loraScratch = new float[scratchLen];
+                fixed (float* px = loraHostX) fixed (float* py = loraHostY)
+                {
+                    gpu.CopyToHost((IntPtr)px, dX, (nuint)((long)xLen * sizeof(float)));
+                    gpu.CopyToHost((IntPtr)py, dY, (nuint)((long)yLen * sizeof(float)));
+                    pair.ApplyDelta(loraHostX.AsSpan(0, xLen), loraHostY.AsSpan(0, yLen), m, _activeLoraStrength, _loraScratch);
+                    gpu.CopyToDevice(dY, (IntPtr)py, (nuint)((long)yLen * sizeof(float)));
+                }
+            }
 
             // 1a. Video Self-Attention
-            bool vq = TryLaunchAdaLnQ8_1(gpu, stream, ws.DVX, ws.DVYQ, ws.DVYDS, ws.DVModShifted, ws.DVModShifted + vSB, vTokens, vDim, canFusedV);
+            bool vq = TryLaunchAdaLnQ8_1(gpu, stream, ws.DVX, ws.DVYQ, ws.DVYDS, ws.DVModShifted, ws.DVModShifted + vSB, vTokens, vDim, blkFusedV);
             if (!vq)
             {
                 LaunchAdaLn(gpu, stream, ws.DVX, ws.DVY, ws.DVModShifted, ws.DVModShifted + vSB, vTokens, vDim);
-                vq = gpu.TryQuantizeInputQ8_1(ws.DVY, ws.DVYQ, ws.DVYDS, vDim, vTokens, stream);
+                vq = !hasLora && gpu.TryQuantizeInputQ8_1(ws.DVY, ws.DVYQ, ws.DVYDS, vDim, vTokens, stream);
             }
             if (vq)
             {
@@ -649,19 +680,23 @@ public sealed unsafe partial class Ltx2DiT
                 gpu.LaunchMatMulBatch(wType, Ptr(BlockLayout.VAttn1Q_W), Ptr(BlockLayout.VAttn1Q_B), ws.DVY, ws.DVQ, BlockLayout.VAttn1Q_W.Cols, BlockLayout.VAttn1Q_W.Rows, vTokens, stream: stream);
                 gpu.LaunchMatMulBatch(wType, Ptr(BlockLayout.VAttn1K_W), Ptr(BlockLayout.VAttn1K_B), ws.DVY, ws.DVK, BlockLayout.VAttn1K_W.Cols, BlockLayout.VAttn1K_W.Rows, vTokens, stream: stream);
                 gpu.LaunchMatMulBatch(wType, Ptr(BlockLayout.VAttn1V_W), Ptr(BlockLayout.VAttn1V_B), ws.DVY, ws.DVV, BlockLayout.VAttn1V_W.Cols, BlockLayout.VAttn1V_W.Rows, vTokens, stream: stream);
+                ApplyLora(Ltx2LoraTarget.VAttn1Q, ws.DVY, ws.DVQ, vTokens);
+                ApplyLora(Ltx2LoraTarget.VAttn1K, ws.DVY, ws.DVK, vTokens);
+                ApplyLora(Ltx2LoraTarget.VAttn1V, ws.DVY, ws.DVV, vTokens);
             }
             LaunchRmsNormRopeSplit(gpu, stream, ws.DVQ, Ptr(BlockLayout.VAttn1NormQ), ws.DVRopeCos, ws.DVRopeSin, vQkHost, _vRopeCos, _vRopeSin, vTokens, vHeads, vHeadDim, Config.NormEps);
             LaunchRmsNormRopeSplit(gpu, stream, ws.DVK, Ptr(BlockLayout.VAttn1NormK), ws.DVRopeCos, ws.DVRopeSin, vQkHost, _vRopeCos, _vRopeSin, vTokens, vHeads, vHeadDim, Config.NormEps);
             LaunchAttnBi(gpu, stream, ws, ws.DVQ, ws.DVK, ws.DVV, ws.DVAttn, vHeads, vHeadDim, vTokens, vScale, allowSage: useSageVideo);
             gpu.LaunchMatMulBatch(wType, Ptr(BlockLayout.VAttn1O_W), Ptr(BlockLayout.VAttn1O_B), ws.DVAttn, ws.DVY, BlockLayout.VAttn1O_W.Cols, BlockLayout.VAttn1O_W.Rows, vTokens, stream: stream);
+            ApplyLora(Ltx2LoraTarget.VAttn1O, ws.DVAttn, ws.DVY, vTokens);
             LaunchResidualGated(gpu, stream, ws.DVX, ws.DVY, ws.DVModShifted + 2 * vSB, vTokens * vDim, vDim);
 
             // 1b. Audio Self-Attention
-            bool aq = TryLaunchAdaLnQ8_1(gpu, stream, ws.DAX, ws.DAYQ, ws.DAYDS, ws.DAModShifted, ws.DAModShifted + aSB, aFrames, aDim, canFusedA);
+            bool aq = TryLaunchAdaLnQ8_1(gpu, stream, ws.DAX, ws.DAYQ, ws.DAYDS, ws.DAModShifted, ws.DAModShifted + aSB, aFrames, aDim, blkFusedA);
             if (!aq)
             {
                 LaunchAdaLn(gpu, stream, ws.DAX, ws.DAY, ws.DAModShifted, ws.DAModShifted + aSB, aFrames, aDim);
-                aq = gpu.TryQuantizeInputQ8_1(ws.DAY, ws.DAYQ, ws.DAYDS, aDim, aFrames, stream);
+                aq = !hasLora && gpu.TryQuantizeInputQ8_1(ws.DAY, ws.DAYQ, ws.DAYDS, aDim, aFrames, stream);
             }
             if (aq)
             {
@@ -674,17 +709,21 @@ public sealed unsafe partial class Ltx2DiT
                 gpu.LaunchMatMulBatch(wType, Ptr(BlockLayout.AAttn1Q_W), Ptr(BlockLayout.AAttn1Q_B), ws.DAY, ws.DAQ, BlockLayout.AAttn1Q_W.Cols, BlockLayout.AAttn1Q_W.Rows, aFrames, stream: stream);
                 gpu.LaunchMatMulBatch(wType, Ptr(BlockLayout.AAttn1K_W), Ptr(BlockLayout.AAttn1K_B), ws.DAY, ws.DAK, BlockLayout.AAttn1K_W.Cols, BlockLayout.AAttn1K_W.Rows, aFrames, stream: stream);
                 gpu.LaunchMatMulBatch(wType, Ptr(BlockLayout.AAttn1V_W), Ptr(BlockLayout.AAttn1V_B), ws.DAY, ws.DAV, BlockLayout.AAttn1V_W.Cols, BlockLayout.AAttn1V_W.Rows, aFrames, stream: stream);
+                ApplyLora(Ltx2LoraTarget.AAttn1Q, ws.DAY, ws.DAQ, aFrames);
+                ApplyLora(Ltx2LoraTarget.AAttn1K, ws.DAY, ws.DAK, aFrames);
+                ApplyLora(Ltx2LoraTarget.AAttn1V, ws.DAY, ws.DAV, aFrames);
             }
             LaunchRmsNormRopeSplit(gpu, stream, ws.DAQ, Ptr(BlockLayout.AAttn1NormQ), ws.DARopeCos, ws.DARopeSin, aQkHost, _aRopeCos, _aRopeSin, aFrames, aHeads, aHeadDim, Config.NormEps);
             LaunchRmsNormRopeSplit(gpu, stream, ws.DAK, Ptr(BlockLayout.AAttn1NormK), ws.DARopeCos, ws.DARopeSin, aQkHost, _aRopeCos, _aRopeSin, aFrames, aHeads, aHeadDim, Config.NormEps);
             LaunchAttnBi(gpu, stream, ws, ws.DAQ, ws.DAK, ws.DAV, ws.DAAttn, aHeads, aHeadDim, aFrames, aScale, allowSage: false);
             gpu.LaunchMatMulBatch(wType, Ptr(BlockLayout.AAttn1O_W), Ptr(BlockLayout.AAttn1O_B), ws.DAAttn, ws.DAY, BlockLayout.AAttn1O_W.Cols, BlockLayout.AAttn1O_W.Rows, aFrames, stream: stream);
+            ApplyLora(Ltx2LoraTarget.AAttn1O, ws.DAAttn, ws.DAY, aFrames);
             LaunchResidualGated(gpu, stream, ws.DAX, ws.DAY, ws.DAModShifted + 2 * aSB, aFrames * aDim, aDim);
 
             // 2a. Video Text Cross-Attention
             if (numVTxt > 0)
             {
-                if (TryLaunchRmsNormQ8_1(gpu, stream, ws.DVX, IntPtr.Zero, ws.DVYQ, ws.DVYDS, vTokens, vDim, Config.NormEps, canMmaQ8ResV))
+                if (TryLaunchRmsNormQ8_1(gpu, stream, ws.DVX, IntPtr.Zero, ws.DVYQ, ws.DVYDS, vTokens, vDim, Config.NormEps, blkMmaQ8ResV))
                 {
                     gpu.LaunchMatMulBatchPreQuantized(wType, Ptr(BlockLayout.VAttn2Q_W), Ptr(BlockLayout.VAttn2Q_B), ws.DVYQ, ws.DVYDS, ws.DVY, ws.DVQ, BlockLayout.VAttn2Q_W.Cols, BlockLayout.VAttn2Q_W.Rows, vTokens, stream: stream);
                 }
@@ -692,27 +731,31 @@ public sealed unsafe partial class Ltx2DiT
                 {
                     LaunchRmsNorm(gpu, stream, ws.DVX, ws.DOnesV, ws.DVY, vDim, vTokens, Config.NormEps);
                     gpu.LaunchMatMulBatch(wType, Ptr(BlockLayout.VAttn2Q_W), Ptr(BlockLayout.VAttn2Q_B), ws.DVY, ws.DVQ, BlockLayout.VAttn2Q_W.Cols, BlockLayout.VAttn2Q_W.Rows, vTokens, stream: stream);
+                    ApplyLora(Ltx2LoraTarget.VAttn2Q, ws.DVY, ws.DVQ, vTokens);
                 }
-                if (vTxtPreQ)
+                if (vTxtPreQ && !hasLora)
                 {
-                    gpu.LaunchMatMulBatchPreQuantized(wType, Ptr(BlockLayout.VAttn2K_W), Ptr(BlockLayout.VAttn2K_B), ws.DVTxtQ, ws.DVTxtDS, ws.DVTxt, ws.DVK, BlockLayout.VAttn2K_W.Cols, BlockLayout.VAttn2K_W.Rows, numVTxt, stream: stream);
-                    gpu.LaunchMatMulBatchPreQuantized(wType, Ptr(BlockLayout.VAttn2V_W), Ptr(BlockLayout.VAttn2V_B), ws.DVTxtQ, ws.DVTxtDS, ws.DVTxt, ws.DVV, BlockLayout.VAttn2V_W.Cols, BlockLayout.VAttn2V_W.Rows, numVTxt, stream: stream);
+                    gpu.LaunchMatMulBatchPreQuantized(wType, Ptr(BlockLayout.VAttn2K_W), Ptr(BlockLayout.VAttn2K_B), ws.DVTxtQ, ws.DVTxtDS, ws.DVTxt, ws.DVTxtK, BlockLayout.VAttn2K_W.Cols, BlockLayout.VAttn2K_W.Rows, numVTxt, stream: stream);
+                    gpu.LaunchMatMulBatchPreQuantized(wType, Ptr(BlockLayout.VAttn2V_W), Ptr(BlockLayout.VAttn2V_B), ws.DVTxtQ, ws.DVTxtDS, ws.DVTxt, ws.DVTxtV, BlockLayout.VAttn2V_W.Cols, BlockLayout.VAttn2V_W.Rows, numVTxt, stream: stream);
                 }
                 else
                 {
-                    gpu.LaunchMatMulBatch(wType, Ptr(BlockLayout.VAttn2K_W), Ptr(BlockLayout.VAttn2K_B), ws.DVTxt, ws.DVK, BlockLayout.VAttn2K_W.Cols, BlockLayout.VAttn2K_W.Rows, numVTxt, stream: stream);
-                    gpu.LaunchMatMulBatch(wType, Ptr(BlockLayout.VAttn2V_W), Ptr(BlockLayout.VAttn2V_B), ws.DVTxt, ws.DVV, BlockLayout.VAttn2V_W.Cols, BlockLayout.VAttn2V_W.Rows, numVTxt, stream: stream);
+                    gpu.LaunchMatMulBatch(wType, Ptr(BlockLayout.VAttn2K_W), Ptr(BlockLayout.VAttn2K_B), ws.DVTxt, ws.DVTxtK, BlockLayout.VAttn2K_W.Cols, BlockLayout.VAttn2K_W.Rows, numVTxt, stream: stream);
+                    gpu.LaunchMatMulBatch(wType, Ptr(BlockLayout.VAttn2V_W), Ptr(BlockLayout.VAttn2V_B), ws.DVTxt, ws.DVTxtV, BlockLayout.VAttn2V_W.Cols, BlockLayout.VAttn2V_W.Rows, numVTxt, stream: stream);
+                    ApplyLora(Ltx2LoraTarget.VAttn2K, ws.DVTxt, ws.DVTxtK, numVTxt);
+                    ApplyLora(Ltx2LoraTarget.VAttn2V, ws.DVTxt, ws.DVTxtV, numVTxt);
                 }
                 LaunchRmsNorm(gpu, stream, ws.DVQ, Ptr(BlockLayout.VAttn2NormQ), ws.DVQ, vDim, vTokens, Config.NormEps);
-                LaunchRmsNorm(gpu, stream, ws.DVK, Ptr(BlockLayout.VAttn2NormK), ws.DVK, vDim, numVTxt, Config.NormEps);
-                LaunchAttnCross(gpu, stream, ws.DVQ, ws.DVK, ws.DVV, ws.DVAttn, vHeads, vHeadDim, vTokens, numVTxt, vScale);
-                if (canMmaQ8ResV && gpu.TryQuantizeInputQ8_1(ws.DVAttn, ws.DVYQ, ws.DVYDS, vDim, vTokens, stream))
+                LaunchRmsNorm(gpu, stream, ws.DVTxtK, Ptr(BlockLayout.VAttn2NormK), ws.DVTxtK, vDim, numVTxt, Config.NormEps);
+                LaunchAttnCross(gpu, stream, ws.DVQ, ws.DVTxtK, ws.DVTxtV, ws.DVAttn, vHeads, vHeadDim, vTokens, numVTxt, vScale);
+                if (blkMmaQ8ResV && gpu.TryQuantizeInputQ8_1(ws.DVAttn, ws.DVYQ, ws.DVYDS, vDim, vTokens, stream))
                 {
                     gpu.LaunchMatMulBatchPreQuantized(wType, Ptr(BlockLayout.VAttn2O_W), Ptr(BlockLayout.VAttn2O_B), ws.DVYQ, ws.DVYDS, ws.DVAttn, IntPtr.Zero, BlockLayout.VAttn2O_W.Cols, BlockLayout.VAttn2O_W.Rows, vTokens, dResidual: ws.DVX, stream: stream);
                 }
                 else
                 {
                     gpu.LaunchMatMulBatch(wType, Ptr(BlockLayout.VAttn2O_W), Ptr(BlockLayout.VAttn2O_B), ws.DVAttn, ws.DVY, BlockLayout.VAttn2O_W.Cols, BlockLayout.VAttn2O_W.Rows, vTokens, stream: stream);
+                    ApplyLora(Ltx2LoraTarget.VAttn2O, ws.DVAttn, ws.DVY, vTokens);
                     LaunchVecAdd(gpu, stream, ws.DVX, ws.DVY, vTokens * vDim);
                 }
             }
@@ -720,7 +763,7 @@ public sealed unsafe partial class Ltx2DiT
             // 2b. Audio Text Cross-Attention
             if (numATxt > 0)
             {
-                if (TryLaunchRmsNormQ8_1(gpu, stream, ws.DAX, IntPtr.Zero, ws.DAYQ, ws.DAYDS, aFrames, aDim, Config.NormEps, canMmaQ8ResA))
+                if (TryLaunchRmsNormQ8_1(gpu, stream, ws.DAX, IntPtr.Zero, ws.DAYQ, ws.DAYDS, aFrames, aDim, Config.NormEps, blkMmaQ8ResA))
                 {
                     gpu.LaunchMatMulBatchPreQuantized(wType, Ptr(BlockLayout.AAttn2Q_W), Ptr(BlockLayout.AAttn2Q_B), ws.DAYQ, ws.DAYDS, ws.DAY, ws.DAQ, BlockLayout.AAttn2Q_W.Cols, BlockLayout.AAttn2Q_W.Rows, aFrames, stream: stream);
                 }
@@ -728,33 +771,37 @@ public sealed unsafe partial class Ltx2DiT
                 {
                     LaunchRmsNorm(gpu, stream, ws.DAX, ws.DOnesA, ws.DAY, aDim, aFrames, Config.NormEps);
                     gpu.LaunchMatMulBatch(wType, Ptr(BlockLayout.AAttn2Q_W), Ptr(BlockLayout.AAttn2Q_B), ws.DAY, ws.DAQ, BlockLayout.AAttn2Q_W.Cols, BlockLayout.AAttn2Q_W.Rows, aFrames, stream: stream);
+                    ApplyLora(Ltx2LoraTarget.AAttn2Q, ws.DAY, ws.DAQ, aFrames);
                 }
-                if (aTxtPreQ)
+                if (aTxtPreQ && !hasLora)
                 {
-                    gpu.LaunchMatMulBatchPreQuantized(wType, Ptr(BlockLayout.AAttn2K_W), Ptr(BlockLayout.AAttn2K_B), ws.DATxtQ, ws.DATxtDS, ws.DATxt, ws.DAK, BlockLayout.AAttn2K_W.Cols, BlockLayout.AAttn2K_W.Rows, numATxt, stream: stream);
-                    gpu.LaunchMatMulBatchPreQuantized(wType, Ptr(BlockLayout.AAttn2V_W), Ptr(BlockLayout.AAttn2V_B), ws.DATxtQ, ws.DATxtDS, ws.DATxt, ws.DAV, BlockLayout.AAttn2V_W.Cols, BlockLayout.AAttn2V_W.Rows, numATxt, stream: stream);
+                    gpu.LaunchMatMulBatchPreQuantized(wType, Ptr(BlockLayout.AAttn2K_W), Ptr(BlockLayout.AAttn2K_B), ws.DATxtQ, ws.DATxtDS, ws.DATxt, ws.DATxtK, BlockLayout.AAttn2K_W.Cols, BlockLayout.AAttn2K_W.Rows, numATxt, stream: stream);
+                    gpu.LaunchMatMulBatchPreQuantized(wType, Ptr(BlockLayout.AAttn2V_W), Ptr(BlockLayout.AAttn2V_B), ws.DATxtQ, ws.DATxtDS, ws.DATxt, ws.DATxtV, BlockLayout.AAttn2V_W.Cols, BlockLayout.AAttn2V_W.Rows, numATxt, stream: stream);
                 }
                 else
                 {
-                    gpu.LaunchMatMulBatch(wType, Ptr(BlockLayout.AAttn2K_W), Ptr(BlockLayout.AAttn2K_B), ws.DATxt, ws.DAK, BlockLayout.AAttn2K_W.Cols, BlockLayout.AAttn2K_W.Rows, numATxt, stream: stream);
-                    gpu.LaunchMatMulBatch(wType, Ptr(BlockLayout.AAttn2V_W), Ptr(BlockLayout.AAttn2V_B), ws.DATxt, ws.DAV, BlockLayout.AAttn2V_W.Cols, BlockLayout.AAttn2V_W.Rows, numATxt, stream: stream);
+                    gpu.LaunchMatMulBatch(wType, Ptr(BlockLayout.AAttn2K_W), Ptr(BlockLayout.AAttn2K_B), ws.DATxt, ws.DATxtK, BlockLayout.AAttn2K_W.Cols, BlockLayout.AAttn2K_W.Rows, numATxt, stream: stream);
+                    gpu.LaunchMatMulBatch(wType, Ptr(BlockLayout.AAttn2V_W), Ptr(BlockLayout.AAttn2V_B), ws.DATxt, ws.DATxtV, BlockLayout.AAttn2V_W.Cols, BlockLayout.AAttn2V_W.Rows, numATxt, stream: stream);
+                    ApplyLora(Ltx2LoraTarget.AAttn2K, ws.DATxt, ws.DATxtK, numATxt);
+                    ApplyLora(Ltx2LoraTarget.AAttn2V, ws.DATxt, ws.DATxtV, numATxt);
                 }
                 LaunchRmsNorm(gpu, stream, ws.DAQ, Ptr(BlockLayout.AAttn2NormQ), ws.DAQ, aDim, aFrames, Config.NormEps);
-                LaunchRmsNorm(gpu, stream, ws.DAK, Ptr(BlockLayout.AAttn2NormK), ws.DAK, aDim, numATxt, Config.NormEps);
-                LaunchAttnCross(gpu, stream, ws.DAQ, ws.DAK, ws.DAV, ws.DAAttn, aHeads, aHeadDim, aFrames, numATxt, aScale);
-                if (canMmaQ8ResA && gpu.TryQuantizeInputQ8_1(ws.DAAttn, ws.DAYQ, ws.DAYDS, aDim, aFrames, stream))
+                LaunchRmsNorm(gpu, stream, ws.DATxtK, Ptr(BlockLayout.AAttn2NormK), ws.DATxtK, aDim, numATxt, Config.NormEps);
+                LaunchAttnCross(gpu, stream, ws.DAQ, ws.DATxtK, ws.DATxtV, ws.DAAttn, aHeads, aHeadDim, aFrames, numATxt, aScale);
+                if (blkMmaQ8ResA && gpu.TryQuantizeInputQ8_1(ws.DAAttn, ws.DAYQ, ws.DAYDS, aDim, aFrames, stream))
                 {
                     gpu.LaunchMatMulBatchPreQuantized(wType, Ptr(BlockLayout.AAttn2O_W), Ptr(BlockLayout.AAttn2O_B), ws.DAYQ, ws.DAYDS, ws.DAAttn, IntPtr.Zero, BlockLayout.AAttn2O_W.Cols, BlockLayout.AAttn2O_W.Rows, aFrames, dResidual: ws.DAX, stream: stream);
                 }
                 else
                 {
                     gpu.LaunchMatMulBatch(wType, Ptr(BlockLayout.AAttn2O_W), Ptr(BlockLayout.AAttn2O_B), ws.DAAttn, ws.DAY, BlockLayout.AAttn2O_W.Cols, BlockLayout.AAttn2O_W.Rows, aFrames, stream: stream);
+                    ApplyLora(Ltx2LoraTarget.AAttn2O, ws.DAAttn, ws.DAY, aFrames);
                     LaunchVecAdd(gpu, stream, ws.DAX, ws.DAY, aFrames * aDim);
                 }
             }
 
             // 3. Bidirectional Audio <-> Video Cross-Modal Attention
-            bool a2vVQ = TryLaunchAdaLnQ8_1(gpu, stream, ws.DVX, ws.DVYQ, ws.DVYDS, ws.DVCaMod + vSB, ws.DVCaMod, vTokens, vDim, canMmaQ8ResV);
+            bool a2vVQ = TryLaunchAdaLnQ8_1(gpu, stream, ws.DVX, ws.DVYQ, ws.DVYDS, ws.DVCaMod + vSB, ws.DVCaMod, vTokens, vDim, blkMmaQ8ResV);
             if (a2vVQ)
             {
                 gpu.LaunchMatMulBatchPreQuantized(wType, Ptr(BlockLayout.A2VQ_W), Ptr(BlockLayout.A2VQ_B), ws.DVYQ, ws.DVYDS, ws.DVY, ws.DCmVQ, BlockLayout.A2VQ_W.Cols, BlockLayout.A2VQ_W.Rows, vTokens, stream: stream);
@@ -763,12 +810,13 @@ public sealed unsafe partial class Ltx2DiT
             {
                 LaunchAdaLn(gpu, stream, ws.DVX, ws.DVY, ws.DVCaMod + vSB, ws.DVCaMod, vTokens, vDim);
                 gpu.LaunchMatMulBatch(wType, Ptr(BlockLayout.A2VQ_W), Ptr(BlockLayout.A2VQ_B), ws.DVY, ws.DCmVQ, BlockLayout.A2VQ_W.Cols, BlockLayout.A2VQ_W.Rows, vTokens, stream: stream);
+                ApplyLora(Ltx2LoraTarget.A2VQ, ws.DVY, ws.DCmVQ, vTokens);
             }
-            bool a2vQ = TryLaunchAdaLnQ8_1(gpu, stream, ws.DAX, ws.DAYQ, ws.DAYDS, ws.DACaMod + aSB, ws.DACaMod, aFrames, aDim, canMmaQ8ResA);
+            bool a2vQ = TryLaunchAdaLnQ8_1(gpu, stream, ws.DAX, ws.DAYQ, ws.DAYDS, ws.DACaMod + aSB, ws.DACaMod, aFrames, aDim, blkMmaQ8ResA);
             if (!a2vQ)
             {
                 LaunchAdaLn(gpu, stream, ws.DAX, ws.DAY, ws.DACaMod + aSB, ws.DACaMod, aFrames, aDim);
-                a2vQ = gpu.TryQuantizeInputQ8_1(ws.DAY, ws.DAYQ, ws.DAYDS, aDim, aFrames, stream);
+                a2vQ = !hasLora && gpu.TryQuantizeInputQ8_1(ws.DAY, ws.DAYQ, ws.DAYDS, aDim, aFrames, stream);
             }
             if (a2vQ)
             {
@@ -779,13 +827,16 @@ public sealed unsafe partial class Ltx2DiT
             {
                 gpu.LaunchMatMulBatch(wType, Ptr(BlockLayout.A2VK_W), Ptr(BlockLayout.A2VK_B), ws.DAY, ws.DCmAK, BlockLayout.A2VK_W.Cols, BlockLayout.A2VK_W.Rows, aFrames, stream: stream);
                 gpu.LaunchMatMulBatch(wType, Ptr(BlockLayout.A2VV_W), Ptr(BlockLayout.A2VV_B), ws.DAY, ws.DCmAV, BlockLayout.A2VV_W.Cols, BlockLayout.A2VV_W.Rows, aFrames, stream: stream);
+                ApplyLora(Ltx2LoraTarget.A2VK, ws.DAY, ws.DCmAK, aFrames);
+                ApplyLora(Ltx2LoraTarget.A2VV, ws.DAY, ws.DCmAV, aFrames);
             }
             LaunchRmsNormRopeSplit(gpu, stream, ws.DCmVQ, Ptr(BlockLayout.A2VNormQ), ws.DVCaRopeCos, ws.DVCaRopeSin, aQkHost, _vCaRopeCos, _vCaRopeSin, vTokens, aHeads, aHeadDim, Config.NormEps);
             LaunchRmsNormRopeSplit(gpu, stream, ws.DCmAK, Ptr(BlockLayout.A2VNormK), ws.DARopeCos, ws.DARopeSin, aQkHost, _aRopeCos, _aRopeSin, aFrames, aHeads, aHeadDim, Config.NormEps);
             LaunchAttnCross(gpu, stream, ws.DCmVQ, ws.DCmAK, ws.DCmAV, ws.DCmVAttn, aHeads, aHeadDim, vTokens, aFrames, aScale);
             gpu.LaunchMatMulBatch(wType, Ptr(BlockLayout.A2VO_W), Ptr(BlockLayout.A2VO_B), ws.DCmVAttn, ws.DVQ, BlockLayout.A2VO_W.Cols, BlockLayout.A2VO_W.Rows, vTokens, stream: stream);
+            ApplyLora(Ltx2LoraTarget.A2VO, ws.DCmVAttn, ws.DVQ, vTokens);
 
-            bool v2aAQ = TryLaunchAdaLnQ8_1(gpu, stream, ws.DAX, ws.DAYQ, ws.DAYDS, ws.DACaMod + 3 * aSB, ws.DACaMod + 2 * aSB, aFrames, aDim, canMmaQ8ResA);
+            bool v2aAQ = TryLaunchAdaLnQ8_1(gpu, stream, ws.DAX, ws.DAYQ, ws.DAYDS, ws.DACaMod + 3 * aSB, ws.DACaMod + 2 * aSB, aFrames, aDim, blkMmaQ8ResA);
             if (v2aAQ)
             {
                 gpu.LaunchMatMulBatchPreQuantized(wType, Ptr(BlockLayout.V2AQ_W), Ptr(BlockLayout.V2AQ_B), ws.DAYQ, ws.DAYDS, ws.DAY, ws.DCmAQ, BlockLayout.V2AQ_W.Cols, BlockLayout.V2AQ_W.Rows, aFrames, stream: stream);
@@ -794,12 +845,13 @@ public sealed unsafe partial class Ltx2DiT
             {
                 LaunchAdaLn(gpu, stream, ws.DAX, ws.DAY, ws.DACaMod + 3 * aSB, ws.DACaMod + 2 * aSB, aFrames, aDim);
                 gpu.LaunchMatMulBatch(wType, Ptr(BlockLayout.V2AQ_W), Ptr(BlockLayout.V2AQ_B), ws.DAY, ws.DCmAQ, BlockLayout.V2AQ_W.Cols, BlockLayout.V2AQ_W.Rows, aFrames, stream: stream);
+                ApplyLora(Ltx2LoraTarget.V2AQ, ws.DAY, ws.DCmAQ, aFrames);
             }
-            bool v2aQ = TryLaunchAdaLnQ8_1(gpu, stream, ws.DVX, ws.DVYQ, ws.DVYDS, ws.DVCaMod + 3 * vSB, ws.DVCaMod + 2 * vSB, vTokens, vDim, canMmaQ8ResV);
+            bool v2aQ = TryLaunchAdaLnQ8_1(gpu, stream, ws.DVX, ws.DVYQ, ws.DVYDS, ws.DVCaMod + 3 * vSB, ws.DVCaMod + 2 * vSB, vTokens, vDim, blkMmaQ8ResV);
             if (!v2aQ)
             {
                 LaunchAdaLn(gpu, stream, ws.DVX, ws.DVY, ws.DVCaMod + 3 * vSB, ws.DVCaMod + 2 * vSB, vTokens, vDim);
-                v2aQ = gpu.TryQuantizeInputQ8_1(ws.DVY, ws.DVYQ, ws.DVYDS, vDim, vTokens, stream);
+                v2aQ = !hasLora && gpu.TryQuantizeInputQ8_1(ws.DVY, ws.DVYQ, ws.DVYDS, vDim, vTokens, stream);
             }
             if (v2aQ)
             {
@@ -810,17 +862,20 @@ public sealed unsafe partial class Ltx2DiT
             {
                 gpu.LaunchMatMulBatch(wType, Ptr(BlockLayout.V2AK_W), Ptr(BlockLayout.V2AK_B), ws.DVY, ws.DCmVK, BlockLayout.V2AK_W.Cols, BlockLayout.V2AK_W.Rows, vTokens, stream: stream);
                 gpu.LaunchMatMulBatch(wType, Ptr(BlockLayout.V2AV_W), Ptr(BlockLayout.V2AV_B), ws.DVY, ws.DCmVV, BlockLayout.V2AV_W.Cols, BlockLayout.V2AV_W.Rows, vTokens, stream: stream);
+                ApplyLora(Ltx2LoraTarget.V2AK, ws.DVY, ws.DCmVK, vTokens);
+                ApplyLora(Ltx2LoraTarget.V2AV, ws.DVY, ws.DCmVV, vTokens);
             }
             LaunchRmsNormRopeSplit(gpu, stream, ws.DCmAQ, Ptr(BlockLayout.V2ANormQ), ws.DARopeCos, ws.DARopeSin, aQkHost, _aRopeCos, _aRopeSin, aFrames, aHeads, aHeadDim, Config.NormEps);
             LaunchRmsNormRopeSplit(gpu, stream, ws.DCmVK, Ptr(BlockLayout.V2ANormK), ws.DVCaRopeCos, ws.DVCaRopeSin, aQkHost, _vCaRopeCos, _vCaRopeSin, vTokens, aHeads, aHeadDim, Config.NormEps);
             LaunchAttnCross(gpu, stream, ws.DCmAQ, ws.DCmVK, ws.DCmVV, ws.DCmAAttn, aHeads, aHeadDim, aFrames, vTokens, aScale);
             gpu.LaunchMatMulBatch(wType, Ptr(BlockLayout.V2AO_W), Ptr(BlockLayout.V2AO_B), ws.DCmAAttn, ws.DAQ, BlockLayout.V2AO_W.Cols, BlockLayout.V2AO_W.Rows, aFrames, stream: stream);
+            ApplyLora(Ltx2LoraTarget.V2AO, ws.DCmAAttn, ws.DAQ, aFrames);
 
             LaunchResidualGated(gpu, stream, ws.DVX, ws.DVQ, ws.DVCaMod + 4 * vSB, vTokens * vDim, vDim);
             LaunchResidualGated(gpu, stream, ws.DAX, ws.DAQ, ws.DACaMod + 4 * aSB, aFrames * aDim, aDim);
 
             // 4a. Video FFN
-            if (TryLaunchAdaLnQ8_1(gpu, stream, ws.DVX, ws.DVYQ, ws.DVYDS, ws.DVModShifted + 3 * vSB, ws.DVModShifted + 4 * vSB, vTokens, vDim, canFusedV))
+            if (TryLaunchAdaLnQ8_1(gpu, stream, ws.DVX, ws.DVYQ, ws.DVYDS, ws.DVModShifted + 3 * vSB, ws.DVModShifted + 4 * vSB, vTokens, vDim, blkFusedV))
             {
                 gpu.LaunchMatMulBatchPreQuantized(wType, Ptr(BlockLayout.VFf0_W), Ptr(BlockLayout.VFf0_B), ws.DVYQ, ws.DVYDS, ws.DVY, ws.DVFfn, BlockLayout.VFf0_W.Cols, BlockLayout.VFf0_W.Rows, vTokens, stream: stream);
             }
@@ -828,8 +883,9 @@ public sealed unsafe partial class Ltx2DiT
             {
                 LaunchAdaLn(gpu, stream, ws.DVX, ws.DVY, ws.DVModShifted + 3 * vSB, ws.DVModShifted + 4 * vSB, vTokens, vDim);
                 gpu.LaunchMatMulBatch(wType, Ptr(BlockLayout.VFf0_W), Ptr(BlockLayout.VFf0_B), ws.DVY, ws.DVFfn, BlockLayout.VFf0_W.Cols, BlockLayout.VFf0_W.Rows, vTokens, stream: stream);
+                ApplyLora(Ltx2LoraTarget.VFf0, ws.DVY, ws.DVFfn, vTokens);
             }
-            if (TryLaunchGeluQ8_1(gpu, stream, ws.DVFfn, ws.DVFfnQ, ws.DVFfnDS, vTokens, Config.VideoFfnDim, canFusedV))
+            if (TryLaunchGeluQ8_1(gpu, stream, ws.DVFfn, ws.DVFfnQ, ws.DVFfnDS, vTokens, Config.VideoFfnDim, blkFusedV))
             {
                 gpu.LaunchMatMulBatchPreQuantized(wType, Ptr(BlockLayout.VFf2_W), Ptr(BlockLayout.VFf2_B), ws.DVFfnQ, ws.DVFfnDS, ws.DVFfn, ws.DVY, BlockLayout.VFf2_W.Cols, BlockLayout.VFf2_W.Rows, vTokens, stream: stream);
             }
@@ -837,11 +893,12 @@ public sealed unsafe partial class Ltx2DiT
             {
                 LaunchGelu(gpu, stream, ws.DVFfn, vTokens * Config.VideoFfnDim);
                 gpu.LaunchMatMulBatch(wType, Ptr(BlockLayout.VFf2_W), Ptr(BlockLayout.VFf2_B), ws.DVFfn, ws.DVY, BlockLayout.VFf2_W.Cols, BlockLayout.VFf2_W.Rows, vTokens, stream: stream);
+                ApplyLora(Ltx2LoraTarget.VFf2, ws.DVFfn, ws.DVY, vTokens);
             }
             LaunchResidualGated(gpu, stream, ws.DVX, ws.DVY, ws.DVModShifted + 5 * vSB, vTokens * vDim, vDim);
 
             // 4b. Audio FFN
-            if (TryLaunchAdaLnQ8_1(gpu, stream, ws.DAX, ws.DAYQ, ws.DAYDS, ws.DAModShifted + 3 * aSB, ws.DAModShifted + 4 * aSB, aFrames, aDim, canFusedA))
+            if (TryLaunchAdaLnQ8_1(gpu, stream, ws.DAX, ws.DAYQ, ws.DAYDS, ws.DAModShifted + 3 * aSB, ws.DAModShifted + 4 * aSB, aFrames, aDim, blkFusedA))
             {
                 gpu.LaunchMatMulBatchPreQuantized(wType, Ptr(BlockLayout.AFf0_W), Ptr(BlockLayout.AFf0_B), ws.DAYQ, ws.DAYDS, ws.DAY, ws.DAFfn, BlockLayout.AFf0_W.Cols, BlockLayout.AFf0_W.Rows, aFrames, stream: stream);
             }
@@ -849,8 +906,9 @@ public sealed unsafe partial class Ltx2DiT
             {
                 LaunchAdaLn(gpu, stream, ws.DAX, ws.DAY, ws.DAModShifted + 3 * aSB, ws.DAModShifted + 4 * aSB, aFrames, aDim);
                 gpu.LaunchMatMulBatch(wType, Ptr(BlockLayout.AFf0_W), Ptr(BlockLayout.AFf0_B), ws.DAY, ws.DAFfn, BlockLayout.AFf0_W.Cols, BlockLayout.AFf0_W.Rows, aFrames, stream: stream);
+                ApplyLora(Ltx2LoraTarget.AFf0, ws.DAY, ws.DAFfn, aFrames);
             }
-            if (TryLaunchGeluQ8_1(gpu, stream, ws.DAFfn, ws.DAFfnQ, ws.DAFfnDS, aFrames, Config.AudioFfnDim, canFusedA))
+            if (TryLaunchGeluQ8_1(gpu, stream, ws.DAFfn, ws.DAFfnQ, ws.DAFfnDS, aFrames, Config.AudioFfnDim, blkFusedA))
             {
                 gpu.LaunchMatMulBatchPreQuantized(wType, Ptr(BlockLayout.AFf2_W), Ptr(BlockLayout.AFf2_B), ws.DAFfnQ, ws.DAFfnDS, ws.DAFfn, ws.DAY, BlockLayout.AFf2_W.Cols, BlockLayout.AFf2_W.Rows, aFrames, stream: stream);
             }
@@ -858,6 +916,7 @@ public sealed unsafe partial class Ltx2DiT
             {
                 LaunchGelu(gpu, stream, ws.DAFfn, aFrames * Config.AudioFfnDim);
                 gpu.LaunchMatMulBatch(wType, Ptr(BlockLayout.AFf2_W), Ptr(BlockLayout.AFf2_B), ws.DAFfn, ws.DAY, BlockLayout.AFf2_W.Cols, BlockLayout.AFf2_W.Rows, aFrames, stream: stream);
+                ApplyLora(Ltx2LoraTarget.AFf2, ws.DAFfn, ws.DAY, aFrames);
             }
             LaunchResidualGated(gpu, stream, ws.DAX, ws.DAY, ws.DAModShifted + 5 * aSB, aFrames * aDim, aDim);
         }
@@ -934,7 +993,7 @@ public sealed unsafe partial class Ltx2DiT
                     {
                         try
                         {
-                            EnqueueBlockKernels(dSlab, stream);
+                            EnqueueBlockKernels(blockIndex, dSlab, stream);
                         }
                         catch
                         {
@@ -964,7 +1023,7 @@ public sealed unsafe partial class Ltx2DiT
                 }
             }
 
-            EnqueueBlockKernels(dSlab, stream);
+            EnqueueBlockKernels(blockIndex, dSlab, stream);
         };
 
         if (_fbEnabled && Config.NumLayers >= 2)
