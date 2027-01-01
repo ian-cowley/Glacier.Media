@@ -71,7 +71,43 @@ public sealed record Ltx2GenerationOptions
     /// <summary>Optional explicit seed for Stage-2 refinement noise (defaults to <c>Seed + 1000</c>).</summary>
     public int? Stage2Seed { get; init; }
 
+    /// <summary>Optional interleaved float PCM waveform for <c>t_audio = 0.0</c> Audio-to-Video (A2V) conditioning.</summary>
+    public float[]? AudioConditioningPcm { get; init; }
+
+    /// <summary>Sample rate (Hz) of <see cref="AudioConditioningPcm"/> (e.g. <c>16000</c>, <c>24000</c>, <c>48000</c>).</summary>
+    public int AudioConditioningSampleRate { get; init; }
+
+    /// <summary>Channel count of <see cref="AudioConditioningPcm"/> (<c>1</c> = mono, <c>2</c> = interleaved stereo).</summary>
+    public int AudioConditioningChannels { get; init; }
+
+    /// <summary>
+    /// Audio conditioning strength in <c>[0, 1]</c>. At <c>&gt;= 0.999</c>, pins encoded audio latents cleanly
+    /// at <c>t_audio = 0.0</c> with <c>denoise_mask_audio = 0</c> across both Stage 1 and Stage 2.
+    /// </summary>
+    public float AudioConditioningStrength { get; init; } = 1.0f;
+
     public static Ltx2GenerationOptions Default { get; } = new();
+}
+
+/// <summary>
+/// A single shot specification for multi-shot turn-taking / scripted video generation via
+/// <see cref="Ltx2GenerationPipeline.GenerateScriptedVideo"/>.
+/// </summary>
+public sealed record Ltx2ShotSegment
+{
+    public required string Prompt { get; init; }
+    public float DurationSec { get; init; } = 2.0f;
+    public int? MaxFrames { get; init; }
+    public int? Seed { get; init; }
+    public string? NegativePrompt { get; init; }
+    public float? GuidanceScale { get; init; }
+    public float[]? AudioConditioningPcm { get; init; }
+    public int AudioConditioningSampleRate { get; init; }
+    public int AudioConditioningChannels { get; init; }
+    public float AudioConditioningStrength { get; init; } = 1.0f;
+    public byte[]? LastFrameRgb { get; init; }
+    public int LastFrameWidth { get; init; }
+    public int LastFrameHeight { get; init; }
 }
 
 /// <summary>
@@ -191,6 +227,7 @@ public sealed class Ltx2GenerationPipeline : IDisposable
 
     public double LastUpscaleMilliseconds { get; private set; }
     public double LastStage2Milliseconds { get; private set; }
+    public double LastAudioEncodeMilliseconds { get; private set; }
 
     private readonly Ltx2Gemma3TextEncoder? _gemma3;
     private readonly Ltx2TextConnectors? _connectors;
@@ -200,7 +237,9 @@ public sealed class Ltx2GenerationPipeline : IDisposable
     private readonly float[]? _vaeLatentsMean;
     private readonly float[]? _vaeLatentsStd;
     private Ltx2RealVideoVaeEncoder? _realVideoVaeEncoder;
+    private Ltx2RealAudioVaeEncoder? _realAudioVaeEncoder;
     private readonly string? _vaeDirForLazyEncoder;
+    private readonly string? _modelDirForLazyAudioEncoder;
     private readonly MediaDevicePreference _encoderDevicePreference;
     private readonly bool _ownsDiT;
     private bool _disposed;
@@ -222,7 +261,8 @@ public sealed class Ltx2GenerationPipeline : IDisposable
         MediaDevicePreference encoderDevicePreference = MediaDevicePreference.Auto,
         Ltx2SpatialLatentUpscaler? realUpscaler = null,
         float[]? vaeLatentsMean = null,
-        float[]? vaeLatentsStd = null)
+        float[]? vaeLatentsStd = null,
+        string? modelDirForLazyAudioEncoder = null)
     {
         ArgumentNullException.ThrowIfNull(config);
         ArgumentNullException.ThrowIfNull(dit);
@@ -243,6 +283,7 @@ public sealed class Ltx2GenerationPipeline : IDisposable
         _realUpscaler = realUpscaler;
         _vaeLatentsMean = vaeLatentsMean;
         _vaeLatentsStd = vaeLatentsStd;
+        _modelDirForLazyAudioEncoder = modelDirForLazyAudioEncoder;
     }
 
     /// <summary>
@@ -376,7 +417,8 @@ public sealed class Ltx2GenerationPipeline : IDisposable
             cfg, dit, promptCacheSize: promptCacheSize, ownsDiT: true,
             gemma3: gemma3, connectors: connectors, realVideoVae: realVae, realAudioVocoder: realAudio,
             vaeDirForLazyEncoder: lazyVaeDir, encoderDevicePreference: devicePreference,
-            realUpscaler: realUpscaler, vaeLatentsMean: vaeLatentsMean, vaeLatentsStd: vaeLatentsStd);
+            realUpscaler: realUpscaler, vaeLatentsMean: vaeLatentsMean, vaeLatentsStd: vaeLatentsStd,
+            modelDirForLazyAudioEncoder: Directory.Exists(Path.Combine(modelDir, "audio_vae")) ? modelDir : null);
     }
 
     /// <summary>
@@ -510,6 +552,30 @@ public sealed class Ltx2GenerationPipeline : IDisposable
         float[]? vVelUncond = doCfg ? new float[vLatents.Length] : null;
         float[]? aVelUncond = doCfg ? new float[aLatents.Length] : null;
 
+        // Optional Audio-to-Video (A2V) conditioning: encode PCM into normalized audio latents
+        // and pin at t_audio = 0.0 (denoise_mask_audio = 0) when strength >= 0.999.
+        float aCondStrength = Math.Clamp(opts.AudioConditioningStrength, 0f, 1f);
+        float[]? audioCond = null;
+        LastAudioEncodeMilliseconds = 0.0;
+        if (opts.AudioConditioningPcm is { Length: > 0 } && aCondStrength > 0f)
+        {
+            if (opts.AudioConditioningSampleRate <= 0)
+                throw new ArgumentOutOfRangeException(nameof(options), "AudioConditioningSampleRate must be positive when AudioConditioningPcm is provided.");
+            if (opts.AudioConditioningChannels <= 0)
+                throw new ArgumentOutOfRangeException(nameof(options), "AudioConditioningChannels must be positive when AudioConditioningPcm is provided.");
+
+            var aEncSw = Stopwatch.StartNew();
+            audioCond = EncodeAudioConditioning(
+                opts.AudioConditioningPcm,
+                opts.AudioConditioningSampleRate,
+                opts.AudioConditioningChannels,
+                aFrames,
+                Config.Transformer.AudioInChannels);
+            LastAudioEncodeMilliseconds = aEncSw.Elapsed.TotalMilliseconds;
+        }
+        bool exactCleanAudio = audioCond != null && aCondStrength >= 0.999f;
+        float[]? audioEps = (audioCond != null && !exactCleanAudio) ? (float[])aLatents.Clone() : null;
+
         // Official LTX-2 per-token t=0.0 conditioning: when condStrength >= 0.999, keep conditioned
         // frames 100% CLEAN from Step 0 onward with AdaLN timestep t=0.0 and zero Euler update
         // (denoise_mask = 0). Partial strength (< 0.999) uses Repaint decay fallback.
@@ -534,11 +600,16 @@ public sealed class Ltx2GenerationPipeline : IDisposable
         else if (lastCond != null && vFrames > 1)
             ApplyKeyframeConditioning(vLatents, vFrames - 1, lastCond, lastEps!, frameLatFloats, condStrength, sigmas[0], stepIdx: -1, totalSteps);
 
+        if (exactCleanAudio)
+            Array.Copy(audioCond!, 0, aLatents, 0, Math.Min(audioCond!.Length, aLatents.Length));
+        else if (audioCond != null)
+            ApplyKeyframeConditioning(aLatents, 0, audioCond, audioEps!, aLatents.Length, aCondStrength, sigmas[0], stepIdx: -1, totalSteps);
+
         // 3. Flow-matching Euler denoising loop
         var denoiseSw = Stopwatch.StartNew();
         DiT.BeginDenoisingSchedule(
             totalSteps,
-            enableFirstBlockCache: doCfg ? false : (opts.EnableFirstBlockCache ? true : null),
+            enableFirstBlockCache: (doCfg || exactCleanAudio) ? false : (opts.EnableFirstBlockCache ? true : null),
             threshold: opts.FirstBlockCacheThreshold);
         for (int s = 0; s < totalSteps; s++)
         {
@@ -550,10 +621,12 @@ public sealed class Ltx2GenerationPipeline : IDisposable
                 vCtxNeg, negTxtTokens, aCtxNeg, negTxtTokens,
                 opts.GuidanceScale, opts.CfgRescale,
                 vVel, aVel, vVelUncond, aVelUncond,
-                condPrefixFrames, condSuffixFrames);
+                condPrefixFrames, condSuffixFrames,
+                condAudioClean: exactCleanAudio);
 
             Ltx2Scheduler.EulerStep(vLatents, vVel, sigmas[s], sigmas[s + 1]);
-            Ltx2Scheduler.EulerStep(aLatents, aVel, sigmas[s], sigmas[s + 1]);
+            if (!exactCleanAudio)
+                Ltx2Scheduler.EulerStep(aLatents, aVel, sigmas[s], sigmas[s + 1]); // denoise_mask_audio = 0 when exact A2V active
 
             if (exactCleanPrefix)
                 CopyFrame(firstCond!, vLatents, 0, frameLatFloats); // denoise_mask = 0
@@ -564,6 +637,9 @@ public sealed class Ltx2GenerationPipeline : IDisposable
                 CopyFrame(lastCond!, vLatents, vFrames - 1, frameLatFloats); // denoise_mask = 0
             else if (lastCond != null && vFrames > 1)
                 ApplyKeyframeConditioning(vLatents, vFrames - 1, lastCond, lastEps!, frameLatFloats, condStrength, sigmas[s + 1], s, totalSteps);
+
+            if (audioCond != null && !exactCleanAudio)
+                ApplyKeyframeConditioning(aLatents, 0, audioCond, audioEps!, aLatents.Length, aCondStrength, sigmas[s + 1], s, totalSteps);
         }
         LastDenoiseMilliseconds = denoiseSw.Elapsed.TotalMilliseconds;
 
@@ -639,8 +715,21 @@ public sealed class Ltx2GenerationPipeline : IDisposable
             float oneMinusS0 = 1f - s0;
             for (int i = 0; i < finalVLatents.Length; i++)
                 finalVLatents[i] = oneMinusS0 * finalVLatents[i] + s0 * vNoise[i];
-            for (int i = 0; i < aLatents.Length; i++)
-                aLatents[i] = oneMinusS0 * aLatents[i] + s0 * aNoise[i];
+            if (exactCleanAudio)
+            {
+                Array.Copy(audioCond!, 0, aLatents, 0, Math.Min(audioCond!.Length, aLatents.Length));
+            }
+            else if (audioCond != null)
+            {
+                for (int i = 0; i < aLatents.Length; i++)
+                    aLatents[i] = oneMinusS0 * aLatents[i] + s0 * aNoise[i];
+                ApplyKeyframeConditioning(aLatents, 0, audioCond, aNoise, aLatents.Length, aCondStrength, s0, stepIdx: -1, s2Steps);
+            }
+            else
+            {
+                for (int i = 0; i < aLatents.Length; i++)
+                    aLatents[i] = oneMinusS0 * aLatents[i] + s0 * aNoise[i];
+            }
 
             float[]? s2FirstCond = null, s2LastCond = null;
             if ((opts.FirstFrameRgb != null || opts.LastFrameRgb != null) && condStrength >= 0.999f)
@@ -684,13 +773,17 @@ public sealed class Ltx2GenerationPipeline : IDisposable
                     vCtxNeg, negTxtTokens, aCtxNeg, negTxtTokens,
                     opts.GuidanceScale, opts.CfgRescale,
                     s2VVel, s2AVel, s2VVelUncond, s2AVelUncond,
-                    s2Pref, s2Suff);
+                    s2Pref, s2Suff,
+                    condAudioClean: exactCleanAudio);
 
                 Ltx2Scheduler.EulerStep(finalVLatents, s2VVel, s2Sigmas[s], s2Sigmas[s + 1]);
-                Ltx2Scheduler.EulerStep(aLatents, s2AVel, s2Sigmas[s], s2Sigmas[s + 1]);
+                if (!exactCleanAudio)
+                    Ltx2Scheduler.EulerStep(aLatents, s2AVel, s2Sigmas[s], s2Sigmas[s + 1]); // denoise_mask_audio = 0 when exact A2V active
 
                 if (s2FirstCond != null) CopyFrame(s2FirstCond, finalVLatents, 0, s2FrameFloats);
                 if (s2LastCond != null) CopyFrame(s2LastCond, finalVLatents, vFrames - 1, s2FrameFloats);
+                if (audioCond != null && !exactCleanAudio)
+                    ApplyKeyframeConditioning(aLatents, 0, audioCond, aNoise, aLatents.Length, aCondStrength, s2Sigmas[s + 1], s, s2Steps);
             }
             LastStage2Milliseconds = s2Sw.Elapsed.TotalMilliseconds;
         }
@@ -873,6 +966,127 @@ public sealed class Ltx2GenerationPipeline : IDisposable
         System.Threading.Tasks.Task.Run(() => GenerateLongVideo(prompt, options, cancellationToken, progress), cancellationToken);
 
     /// <summary>
+    /// Generates a multi-shot scripted video (e.g. two-actor turn-taking dialogue) where each
+    /// <see cref="Ltx2ShotSegment"/> specifies its own prompt, duration, seed, and optional A2V audio slice.
+    /// Chained seamlessly via exact <c>t = 0.0</c> last-frame I2V anchoring and raised-cosine audio crossfading.
+    /// </summary>
+    public VideoGenerationResult GenerateScriptedVideo(
+        IReadOnlyList<Ltx2ShotSegment> shots,
+        Ltx2GenerationOptions? baseOptions = null,
+        CancellationToken cancellationToken = default,
+        IProgress<(int Shot, int TotalShots)>? progress = null)
+    {
+        ArgumentNullException.ThrowIfNull(shots);
+        if (shots.Count == 0)
+            throw new ArgumentException("At least one shot segment is required.", nameof(shots));
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        var opts = baseOptions ?? Ltx2GenerationOptions.Default;
+        int fps = Math.Max(1, opts.Fps);
+        var totalSw = Stopwatch.StartNew();
+
+        var stitchedFrames = new List<byte[]>();
+        float[]? stitchedAudio = null;
+        int audioSampleRate = _realAudioVocoder?.SampleRate ?? AudioVocoder.SampleRate;
+        int audioChannels = _realAudioVocoder?.Channels ?? AudioVocoder.Channels;
+        int crossfadeFramesPerCh = Math.Max(0, (int)((long)Math.Clamp(opts.AudioCrossfadeMs, 0, 500) * audioSampleRate / 1000L));
+        int outW = opts.Upscale2x ? opts.Width * 2 : opts.Width;
+        int outH = opts.Upscale2x ? opts.Height * 2 : opts.Height;
+
+        byte[]? prevLastRgb = opts.FirstFrameRgb;
+        int prevW = opts.FirstFrameWidth;
+        int prevH = opts.FirstFrameHeight;
+        var promptParts = new List<string>(shots.Count);
+
+        for (int ci = 0; ci < shots.Count; ci++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Ltx2ShotSegment shot = shots[ci] ?? throw new ArgumentException($"Shot segment at index {ci} is null.", nameof(shots));
+            if (string.IsNullOrWhiteSpace(shot.Prompt))
+                throw new ArgumentException($"Shot segment at index {ci} must have a non-empty prompt.", nameof(shots));
+
+            progress?.Report((ci + 1, shots.Count));
+            promptParts.Add(shot.Prompt);
+
+            int maxF = Math.Max(9, shot.MaxFrames ?? opts.MaxFrames);
+            int shotFrames = Ltx2Scheduler.ClampNumFrames(Math.Max(0.1f, shot.DurationSec), fps, maxF);
+            bool hasShotLast = shot.LastFrameRgb != null;
+            bool isLast = ci == shots.Count - 1;
+
+            var shotOpts = opts with
+            {
+                DurationSec = (shotFrames - 1) / (float)fps,
+                MaxFrames = maxF,
+                Seed = shot.Seed ?? unchecked(opts.Seed + ci),
+                NegativePrompt = shot.NegativePrompt ?? opts.NegativePrompt,
+                GuidanceScale = shot.GuidanceScale ?? opts.GuidanceScale,
+                ConditioningStrength = ci == 0 ? opts.ConditioningStrength : 1.0f,
+                FirstFrameRgb = prevLastRgb,
+                FirstFrameWidth = prevW,
+                FirstFrameHeight = prevH,
+                LastFrameRgb = hasShotLast ? shot.LastFrameRgb : (isLast ? opts.LastFrameRgb : null),
+                LastFrameWidth = hasShotLast ? shot.LastFrameWidth : (isLast ? opts.LastFrameWidth : 0),
+                LastFrameHeight = hasShotLast ? shot.LastFrameHeight : (isLast ? opts.LastFrameHeight : 0),
+                AudioConditioningPcm = shot.AudioConditioningPcm,
+                AudioConditioningSampleRate = shot.AudioConditioningPcm != null ? shot.AudioConditioningSampleRate : 0,
+                AudioConditioningChannels = shot.AudioConditioningPcm != null ? shot.AudioConditioningChannels : 0,
+                AudioConditioningStrength = shot.AudioConditioningStrength,
+            };
+
+            VideoGenerationResult seg = Generate(shot.Prompt, shotOpts);
+            outW = seg.Width;
+            outH = seg.Height;
+            audioSampleRate = seg.AudioSampleRate;
+            audioChannels = seg.AudioChannels;
+
+            int startIdx = ci == 0 ? 0 : 1; // Drop duplicated I2V anchor frame
+            for (int fi = startIdx; fi < seg.Frames.Count; fi++)
+                stitchedFrames.Add(seg.Frames[fi]);
+
+            if (seg.Frames.Count > 0)
+            {
+                prevLastRgb = seg.Frames[^1];
+                prevW = seg.Width;
+                prevH = seg.Height;
+            }
+
+            if (seg.AudioSamples != null && seg.AudioSamples.Length > 0)
+            {
+                stitchedAudio = stitchedAudio == null
+                    ? (float[])seg.AudioSamples.Clone()
+                    : CrossfadeAppendAudio(stitchedAudio, seg.AudioSamples, crossfadeFramesPerCh, audioChannels);
+            }
+        }
+
+        if (stitchedAudio != null)
+        {
+            long desiredSamples = (long)MathF.Round((stitchedFrames.Count / (float)fps) * audioSampleRate) * audioChannels;
+            if (desiredSamples > 0 && stitchedAudio.Length > desiredSamples)
+                Array.Resize(ref stitchedAudio, (int)desiredSamples);
+        }
+
+        return new VideoGenerationResult(
+            stitchedFrames,
+            outW,
+            outH,
+            fps,
+            totalSw.ElapsedMilliseconds,
+            string.Join(" | ", promptParts),
+            CameraMotion.Static,
+            stitchedAudio ?? [],
+            audioSampleRate,
+            audioChannels);
+    }
+
+    /// <summary>Async wrapper around <see cref="GenerateScriptedVideo"/>.</summary>
+    public System.Threading.Tasks.Task<VideoGenerationResult> GenerateScriptedVideoAsync(
+        IReadOnlyList<Ltx2ShotSegment> shots,
+        Ltx2GenerationOptions? baseOptions = null,
+        CancellationToken cancellationToken = default,
+        IProgress<(int Shot, int TotalShots)>? progress = null) =>
+        System.Threading.Tasks.Task.Run(() => GenerateScriptedVideo(shots, baseOptions, cancellationToken, progress), cancellationToken);
+
+    /// <summary>
     /// Raised-cosine overlap-add crossfade for interleaved stereo/mono PCM chunks.
     /// </summary>
     public static float[] CrossfadeAppendAudio(float[] first, float[] second, int crossfadeFramesPerChannel, int channels)
@@ -950,18 +1164,19 @@ public sealed class Ltx2GenerationPipeline : IDisposable
         float guidanceScale, float cfgRescale,
         Span<float> vVelOut, Span<float> aVelOut,
         float[]? vVelUncond, float[]? aVelUncond,
-        int condPrefixFrames, int condSuffixFrames)
+        int condPrefixFrames, int condSuffixFrames,
+        bool condAudioClean = false)
     {
         bool doCfg = guidanceScale > 1.01f && vVelUncond != null && aVelUncond != null && vCtxNeg.Length > 0;
         if (!doCfg)
         {
-            DiT.PredictVelocity(vLatents, vFrames, vH, vW, aLatents, aFrames, sigma, vCtx, vTxtTok, aCtx, aTxtTok, vVelOut, aVelOut, condPrefixFrames, condSuffixFrames);
+            DiT.PredictVelocity(vLatents, vFrames, vH, vW, aLatents, aFrames, sigma, vCtx, vTxtTok, aCtx, aTxtTok, vVelOut, aVelOut, condPrefixFrames, condSuffixFrames, condAudioClean);
             return;
         }
 
         // Unconditioned pass first, then conditioned pass, combining v = u + cfg * (c - u)
-        DiT.PredictVelocity(vLatents, vFrames, vH, vW, aLatents, aFrames, sigma, vCtxNeg, vNegTok, aCtxNeg, aNegTok, vVelUncond!, aVelUncond!, condPrefixFrames, condSuffixFrames);
-        DiT.PredictVelocity(vLatents, vFrames, vH, vW, aLatents, aFrames, sigma, vCtx, vTxtTok, aCtx, aTxtTok, vVelOut, aVelOut, condPrefixFrames, condSuffixFrames);
+        DiT.PredictVelocity(vLatents, vFrames, vH, vW, aLatents, aFrames, sigma, vCtxNeg, vNegTok, aCtxNeg, aNegTok, vVelUncond!, aVelUncond!, condPrefixFrames, condSuffixFrames, condAudioClean);
+        DiT.PredictVelocity(vLatents, vFrames, vH, vW, aLatents, aFrames, sigma, vCtx, vTxtTok, aCtx, aTxtTok, vVelOut, aVelOut, condPrefixFrames, condSuffixFrames, condAudioClean);
         CombineCfg(vVelOut, vVelUncond!, guidanceScale, cfgRescale);
         CombineCfg(aVelOut, aVelUncond!, guidanceScale, cfgRescale);
     }
@@ -991,6 +1206,71 @@ public sealed class Ltx2GenerationPipeline : IDisposable
         float mix = Math.Clamp(cfgRescale, 0f, 1f);
         for (int i = 0; i < n; i++)
             condOut[i] = condOut[i] * (1f - mix) + (condOut[i] * scale) * mix;
+    }
+
+    private float[] EncodeAudioConditioning(
+        ReadOnlySpan<float> interleavedPcm,
+        int sampleRate,
+        int channels,
+        int targetAudioLatentFrames,
+        int audioLatentChannels)
+    {
+        Ltx2RealAudioVaeEncoder? enc = EnsureAudioEncoder();
+        if (enc != null)
+            return enc.EncodeAudio(interleavedPcm, sampleRate, channels, targetAudioLatentFrames);
+
+        if (!string.IsNullOrWhiteSpace(_modelDirForLazyAudioEncoder) && _realAudioVocoder != null)
+            throw new InvalidOperationException($"Failed to load Ltx2RealAudioVaeEncoder from '{_modelDirForLazyAudioEncoder}'.");
+
+        return EncodeSyntheticAudioLatents(interleavedPcm, sampleRate, channels, targetAudioLatentFrames, audioLatentChannels);
+    }
+
+    private Ltx2RealAudioVaeEncoder? EnsureAudioEncoder()
+    {
+        if (_realAudioVaeEncoder != null) return _realAudioVaeEncoder;
+        if (string.IsNullOrWhiteSpace(_modelDirForLazyAudioEncoder)) return null;
+        _realAudioVaeEncoder = Ltx2RealAudioVaeEncoder.TryLoad(_modelDirForLazyAudioEncoder, _encoderDevicePreference);
+        return _realAudioVaeEncoder;
+    }
+
+    private static float[] EncodeSyntheticAudioLatents(
+        ReadOnlySpan<float> interleavedPcm,
+        int sampleRate,
+        int channels,
+        int targetAudioLatentFrames,
+        int audioLatentChannels)
+    {
+        var outLat = new float[checked(targetAudioLatentFrames * audioLatentChannels)];
+        int ch = Math.Max(1, channels);
+        int totalFrames = interleavedPcm.Length / ch;
+        if (totalFrames <= 0 || targetAudioLatentFrames <= 0 || audioLatentChannels <= 0)
+            return outLat;
+
+        _ = sampleRate;
+        for (int t = 0; t < targetAudioLatentFrames; t++)
+        {
+            int s0 = (int)((long)t * totalFrames / targetAudioLatentFrames);
+            int s1 = Math.Max(s0 + 1, (int)((long)(t + 1) * totalFrames / targetAudioLatentFrames));
+            s1 = Math.Min(s1, totalFrames);
+            double sum = 0.0, sumSq = 0.0;
+            int cnt = 0;
+            for (int i = s0; i < s1; i++)
+            {
+                for (int c = 0; c < ch; c++)
+                {
+                    float v = interleavedPcm[i * ch + c];
+                    sum += v;
+                    sumSq += (double)v * v;
+                    cnt++;
+                }
+            }
+            float mean = cnt > 0 ? (float)(sum / cnt) : 0f;
+            float rms = cnt > 0 ? (float)Math.Sqrt(sumSq / cnt) : 0f;
+            int rowOff = t * audioLatentChannels;
+            for (int k = 0; k < audioLatentChannels; k++)
+                outLat[rowOff + k] = (k & 1) == 0 ? mean : rms;
+        }
+        return outLat;
     }
 
     private Ltx2RealVideoVaeEncoder? EnsureImageEncoder()
@@ -1145,6 +1425,7 @@ public sealed class Ltx2GenerationPipeline : IDisposable
         _connectors?.Dispose();
         _realVideoVae?.Dispose();
         _realVideoVaeEncoder?.Dispose();
+        _realAudioVaeEncoder?.Dispose();
         _realAudioVocoder?.Dispose();
         _realUpscaler?.Dispose();
         if (_ownsDiT)

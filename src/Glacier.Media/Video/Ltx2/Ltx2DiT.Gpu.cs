@@ -485,7 +485,8 @@ public sealed unsafe partial class Ltx2DiT
         float[] vCaSs, float[] vCaGate,
         float[] aCaSs, float[] aCaGate,
         int prefTok = 0, int suffTok = 0,
-        float[]? vTembClean = null, float[]? vCaSsClean = null, float[]? vCaGateClean = null)
+        float[]? vTembClean = null, float[]? vCaSsClean = null, float[]? vCaGateClean = null,
+        bool condAudioClean = false)
     {
         bool hasCond = (prefTok > 0 || suffTok > 0) && vTembClean != null && vCaSsClean != null && vCaGateClean != null;
         int midTok = vTokens - prefTok - suffTok;
@@ -1155,7 +1156,7 @@ public sealed unsafe partial class Ltx2DiT
             EnqueueBlockKernels(blockIndex, dSlab, stream);
         };
 
-        if (_fbEnabled && !hasCond && Config.NumLayers >= 2)
+        if (_fbEnabled && !hasCond && !condAudioClean && Config.NumLayers >= 2)
         {
             PrepareFirstBlockCacheForStep(vTokens, aFrames, vTxt, numVTxt, aTxt, numATxt);
             nuint vBytes = (nuint)(vTokens * vDim * sizeof(float));
