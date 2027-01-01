@@ -56,6 +56,21 @@ public sealed record Ltx2GenerationOptions
     /// <summary>Raised-cosine stereo audio overlap-add crossfade duration (ms) between long-clip chunks.</summary>
     public int AudioCrossfadeMs { get; init; } = 60;
 
+    /// <summary>Optional negative prompt encoded when <see cref="GuidanceScale"/> &gt; 1.01 for true 2-pass CFG.</summary>
+    public string? NegativePrompt { get; init; }
+
+    /// <summary>Optional variance-preserving CFG rescale factor in <c>[0, 1]</c> to prevent oversaturation (0 = disabled).</summary>
+    public float CfgRescale { get; init; } = 0.0f;
+
+    /// <summary>Runs official Lightricks Stage-2 3-step high-resolution latent refinement after <see cref="Upscale2x"/>.</summary>
+    public bool EnableStage2Refinement { get; init; } = false;
+
+    /// <summary>Scales the canonical Stage-2 sigma trajectory (<c>[0.909375, 0.725, 0.421875, 0.0]</c>) in <c>(0, 1]</c>.</summary>
+    public float Stage2Strength { get; init; } = 1.0f;
+
+    /// <summary>Optional explicit seed for Stage-2 refinement noise (defaults to <c>Seed + 1000</c>).</summary>
+    public int? Stage2Seed { get; init; }
+
     public static Ltx2GenerationOptions Default { get; } = new();
 }
 
@@ -170,7 +185,12 @@ public sealed class Ltx2GenerationPipeline : IDisposable
     public string AudioVocoderBackend => _realAudioVocoder?.ActiveBackend ?? "None";
     public bool IsUpscalerGpuAccelerated => _realUpscaler?.IsGpuAccelerated ?? false;
     public string UpscalerBackend => _realUpscaler?.ActiveBackend ?? "None";
+    /// <summary>Default negative prompt used when <see cref="Ltx2GenerationOptions.GuidanceScale"/> &gt; 1.01 and none is provided.</summary>
+    public const string DefaultNegativePrompt =
+        "blurry faces, distorted anatomy, extra limbs, extra people, low quality, artifacts, noise, text, watermark";
+
     public double LastUpscaleMilliseconds { get; private set; }
+    public double LastStage2Milliseconds { get; private set; }
 
     private readonly Ltx2Gemma3TextEncoder? _gemma3;
     private readonly Ltx2TextConnectors? _connectors;
@@ -240,6 +260,24 @@ public sealed class Ltx2GenerationPipeline : IDisposable
         string? slabCachePath = null,
         bool loadRealTextAndDecoders = true,
         string? gemmaCachePath = null)
+        => LoadFromDirectory(
+            modelDir, precision, distilledLoraPath, devicePreference, promptCacheSize,
+            slabCachePath, loadRealTextAndDecoders, gemmaCachePath, fuseDistilledLora: true);
+
+    /// <summary>
+    /// Overload of <c>LoadFromDirectory</c> allowing <paramref name="fuseDistilledLora"/> = <see langword="false"/>
+    /// to load un-distilled base 19B Dev weights for multi-step CFG generation.
+    /// </summary>
+    public static Ltx2GenerationPipeline LoadFromDirectory(
+        string modelDir,
+        Ltx2WeightPrecision precision,
+        string? distilledLoraPath,
+        MediaDevicePreference devicePreference,
+        int promptCacheSize,
+        string? slabCachePath,
+        bool loadRealTextAndDecoders,
+        string? gemmaCachePath,
+        bool fuseDistilledLora)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(modelDir);
         if (!Directory.Exists(modelDir))
@@ -258,11 +296,15 @@ public sealed class Ltx2GenerationPipeline : IDisposable
         else
         {
             string? resolvedLora = distilledLoraPath;
-            if (string.IsNullOrWhiteSpace(resolvedLora))
+            if (fuseDistilledLora && string.IsNullOrWhiteSpace(resolvedLora))
             {
                 string autoLora = Path.Combine(modelDir, "ltx-2-19b-distilled-lora-384.safetensors");
                 if (File.Exists(autoLora))
                     resolvedLora = autoLora;
+            }
+            else if (!fuseDistilledLora)
+            {
+                resolvedLora = null;
             }
 
             using var store = ShardedSafetensorsStore.Open(txDir);
@@ -396,40 +438,26 @@ public sealed class Ltx2GenerationPipeline : IDisposable
         bool doCfg = opts.GuidanceScale > 1.01f;
         int txtTokens = Math.Max(1, opts.PromptTokenCount);
 
-        // 1. Prompt conditioning encode (cached in bounded LRU)
+        // 1. Prompt conditioning encode (cached in bounded LRU; optional negative prompt for true 2-pass CFG)
         float[] vCtx, aCtx;
-        if (PromptCache.TryGet(prompt, doCfg, out vCtx, out aCtx))
+        bool cacheHit;
+        double gemmaMs, connMs, encMs;
+        (vCtx, aCtx, txtTokens, cacheHit, gemmaMs, connMs, encMs) = EncodeOrFetchPrompt(prompt, txtTokens, doCfg: false);
+        LastPromptCacheHit = cacheHit;
+        LastGemmaEncodeMilliseconds = gemmaMs;
+        LastConnectorsMilliseconds = connMs;
+        LastEncodeMilliseconds = encMs;
+
+        float[]? vCtxNeg = null, aCtxNeg = null;
+        int negTxtTokens = txtTokens;
+        if (doCfg)
         {
-            LastPromptCacheHit = true;
-            LastEncodeMilliseconds = 0.0;
-            LastGemmaEncodeMilliseconds = 0.0;
-            LastConnectorsMilliseconds = 0.0;
-            txtTokens = vCtx.Length / Math.Max(1, Config.Transformer.CaptionChannels);
-        }
-        else
-        {
-            var encSw = Stopwatch.StartNew();
-            if (_gemma3 != null && _connectors != null)
-            {
-                int seqLen = Math.Max(128, ((txtTokens + 127) / 128) * 128);
-                var gemmaSw = Stopwatch.StartNew();
-                var (hiddenStates, attnMask) = _gemma3.Encode(prompt, seqLen);
-                LastGemmaEncodeMilliseconds = gemmaSw.Elapsed.TotalMilliseconds;
-                var connSw = Stopwatch.StartNew();
-                (vCtx, aCtx) = _connectors.Forward(hiddenStates, seqLen, attnMask, leftPadded: true);
-                LastConnectorsMilliseconds = connSw.Elapsed.TotalMilliseconds;
-                txtTokens = seqLen;
-            }
-            else
-            {
-                vCtx = EncodeDeterministicPrompt(prompt, txtTokens, Config.Transformer.CaptionChannels, salt: 11);
-                aCtx = EncodeDeterministicPrompt(prompt, txtTokens, Config.Transformer.CaptionChannels, salt: 29);
-                LastGemmaEncodeMilliseconds = 0.0;
-                LastConnectorsMilliseconds = 0.0;
-            }
-            PromptCache.Put(prompt, doCfg, vCtx, aCtx);
-            LastPromptCacheHit = false;
-            LastEncodeMilliseconds = encSw.Elapsed.TotalMilliseconds;
+            string negPrompt = string.IsNullOrWhiteSpace(opts.NegativePrompt) ? DefaultNegativePrompt : opts.NegativePrompt!;
+            double nGemmaMs, nConnMs, nEncMs;
+            (vCtxNeg, aCtxNeg, negTxtTokens, _, nGemmaMs, nConnMs, nEncMs) = EncodeOrFetchPrompt(negPrompt, Math.Max(1, opts.PromptTokenCount), doCfg: false);
+            LastGemmaEncodeMilliseconds += nGemmaMs;
+            LastConnectorsMilliseconds += nConnMs;
+            LastEncodeMilliseconds += nEncMs;
         }
 
         // 2. Initialize joint video + audio Gaussian latents (+ optional I2V / FLF2V keyframe encoding)
@@ -479,6 +507,8 @@ public sealed class Ltx2GenerationPipeline : IDisposable
         var aLatents = SampleGaussian(rng, checked(aFrames * Config.Transformer.AudioInChannels));
         var vVel = new float[vLatents.Length];
         var aVel = new float[aLatents.Length];
+        float[]? vVelUncond = doCfg ? new float[vLatents.Length] : null;
+        float[]? aVelUncond = doCfg ? new float[aLatents.Length] : null;
 
         // Official LTX-2 per-token t=0.0 conditioning: when condStrength >= 0.999, keep conditioned
         // frames 100% CLEAN from Step 0 onward with AdaLN timestep t=0.0 and zero Euler update
@@ -508,17 +538,18 @@ public sealed class Ltx2GenerationPipeline : IDisposable
         var denoiseSw = Stopwatch.StartNew();
         DiT.BeginDenoisingSchedule(
             totalSteps,
-            enableFirstBlockCache: opts.EnableFirstBlockCache ? true : null,
+            enableFirstBlockCache: doCfg ? false : (opts.EnableFirstBlockCache ? true : null),
             threshold: opts.FirstBlockCacheThreshold);
         for (int s = 0; s < totalSteps; s++)
         {
-            DiT.PredictVelocity(
+            PredictGuidedVelocity(
                 vLatents, vFrames, vH, vW,
                 aLatents, aFrames,
                 sigmas[s],
-                vCtx, txtTokens,
-                aCtx, txtTokens,
-                vVel, aVel,
+                vCtx, txtTokens, aCtx, txtTokens,
+                vCtxNeg, negTxtTokens, aCtxNeg, negTxtTokens,
+                opts.GuidanceScale, opts.CfgRescale,
+                vVel, aVel, vVelUncond, aVelUncond,
                 condPrefixFrames, condSuffixFrames);
 
             Ltx2Scheduler.EulerStep(vLatents, vVel, sigmas[s], sigmas[s + 1]);
@@ -589,6 +620,79 @@ public sealed class Ltx2GenerationPipeline : IDisposable
             decVW = vW * 2;
             outW = width * 2;
             outH = height * 2;
+        }
+
+        // 4b. Official Lightricks Stage-2 high-resolution latent refinement (3 distilled steps @ 2x spatial latent grid)
+        LastStage2Milliseconds = 0.0;
+        if (opts.EnableStage2Refinement && opts.Upscale2x)
+        {
+            var s2Sw = Stopwatch.StartNew();
+            int latCh = Config.Transformer.InChannels;
+            int s2FrameFloats = checked(decVH * decVW * latCh);
+            float[] s2Sigmas = Ltx2Scheduler.BuildStage2Sigmas(opts.Stage2Strength);
+            int s2Steps = s2Sigmas.Length - 1;
+            float s0 = s2Sigmas[0];
+
+            var s2Rng = new Random(opts.Stage2Seed ?? unchecked(opts.Seed + 1000));
+            float[] vNoise = SampleGaussian(s2Rng, finalVLatents.Length);
+            float[] aNoise = SampleGaussian(s2Rng, aLatents.Length);
+            float oneMinusS0 = 1f - s0;
+            for (int i = 0; i < finalVLatents.Length; i++)
+                finalVLatents[i] = oneMinusS0 * finalVLatents[i] + s0 * vNoise[i];
+            for (int i = 0; i < aLatents.Length; i++)
+                aLatents[i] = oneMinusS0 * aLatents[i] + s0 * aNoise[i];
+
+            float[]? s2FirstCond = null, s2LastCond = null;
+            if ((opts.FirstFrameRgb != null || opts.LastFrameRgb != null) && condStrength >= 0.999f)
+            {
+                Ltx2RealVideoVaeEncoder? enc = EnsureImageEncoder();
+                if (opts.FirstFrameRgb != null)
+                {
+                    byte[] rgbHd = ResizeRgb24Bilinear(opts.FirstFrameRgb, opts.FirstFrameWidth, opts.FirstFrameHeight, outW, outH);
+                    s2FirstCond = enc != null
+                        ? enc.EncodeImage(rgbHd, outW, outH).LatentTHWC
+                        : EncodeSyntheticKeyframe(rgbHd, outW, outH, decVH, decVW, latCh);
+                }
+                if (opts.LastFrameRgb != null && vFrames > 1)
+                {
+                    byte[] rgbHd = ResizeRgb24Bilinear(opts.LastFrameRgb, opts.LastFrameWidth, opts.LastFrameHeight, outW, outH);
+                    s2LastCond = enc != null
+                        ? enc.EncodeImage(rgbHd, outW, outH).LatentTHWC
+                        : EncodeSyntheticKeyframe(rgbHd, outW, outH, decVH, decVW, latCh);
+                }
+            }
+
+            int s2Pref = s2FirstCond != null ? 1 : 0;
+            int s2Suff = s2LastCond != null ? 1 : 0;
+            if (s2FirstCond != null) CopyFrame(s2FirstCond, finalVLatents, 0, s2FrameFloats);
+            if (s2LastCond != null) CopyFrame(s2LastCond, finalVLatents, vFrames - 1, s2FrameFloats);
+
+            var s2VVel = new float[finalVLatents.Length];
+            var s2AVel = new float[aLatents.Length];
+            float[]? s2VVelUncond = doCfg ? new float[finalVLatents.Length] : null;
+            float[]? s2AVelUncond = doCfg ? new float[aLatents.Length] : null;
+
+            // Keep FBCache strictly OFF for the 3-step high-res Stage-2 refinement schedule
+            DiT.BeginDenoisingSchedule(s2Steps, enableFirstBlockCache: false, threshold: opts.FirstBlockCacheThreshold);
+            for (int s = 0; s < s2Steps; s++)
+            {
+                PredictGuidedVelocity(
+                    finalVLatents, vFrames, decVH, decVW,
+                    aLatents, aFrames,
+                    s2Sigmas[s],
+                    vCtx, txtTokens, aCtx, txtTokens,
+                    vCtxNeg, negTxtTokens, aCtxNeg, negTxtTokens,
+                    opts.GuidanceScale, opts.CfgRescale,
+                    s2VVel, s2AVel, s2VVelUncond, s2AVelUncond,
+                    s2Pref, s2Suff);
+
+                Ltx2Scheduler.EulerStep(finalVLatents, s2VVel, s2Sigmas[s], s2Sigmas[s + 1]);
+                Ltx2Scheduler.EulerStep(aLatents, s2AVel, s2Sigmas[s], s2Sigmas[s + 1]);
+
+                if (s2FirstCond != null) CopyFrame(s2FirstCond, finalVLatents, 0, s2FrameFloats);
+                if (s2LastCond != null) CopyFrame(s2LastCond, finalVLatents, vFrames - 1, s2FrameFloats);
+            }
+            LastStage2Milliseconds = s2Sw.Elapsed.TotalMilliseconds;
         }
 
         bool overlapDecode = _realVideoVae != null && _realAudioVocoder != null &&
@@ -807,6 +911,86 @@ public sealed class Ltx2GenerationPipeline : IDisposable
 
         Array.Copy(second, fadeSamples, outPcm, first.Length, second.Length - fadeSamples);
         return outPcm;
+    }
+
+    private (float[] VCtx, float[] ACtx, int SeqLen, bool CacheHit, double GemmaMs, double ConnMs, double TotalMs) EncodeOrFetchPrompt(
+        string prompt, int requestedTokens, bool doCfg)
+    {
+        if (PromptCache.TryGet(prompt, doCfg, out float[] vCtx, out float[] aCtx))
+            return (vCtx, aCtx, vCtx.Length / Math.Max(1, Config.Transformer.CaptionChannels), true, 0.0, 0.0, 0.0);
+
+        var encSw = Stopwatch.StartNew();
+        double gemmaMs = 0.0, connMs = 0.0;
+        int seqLen = Math.Max(1, requestedTokens);
+        if (_gemma3 != null && _connectors != null)
+        {
+            seqLen = Math.Max(128, ((requestedTokens + 127) / 128) * 128);
+            var gemmaSw = Stopwatch.StartNew();
+            var (hiddenStates, attnMask) = _gemma3.Encode(prompt, seqLen);
+            gemmaMs = gemmaSw.Elapsed.TotalMilliseconds;
+            var connSw = Stopwatch.StartNew();
+            (vCtx, aCtx) = _connectors.Forward(hiddenStates, seqLen, attnMask, leftPadded: true);
+            connMs = connSw.Elapsed.TotalMilliseconds;
+        }
+        else
+        {
+            vCtx = EncodeDeterministicPrompt(prompt, seqLen, Config.Transformer.CaptionChannels, salt: 11);
+            aCtx = EncodeDeterministicPrompt(prompt, seqLen, Config.Transformer.CaptionChannels, salt: 29);
+        }
+        PromptCache.Put(prompt, doCfg, vCtx, aCtx);
+        return (vCtx, aCtx, seqLen, false, gemmaMs, connMs, encSw.Elapsed.TotalMilliseconds);
+    }
+
+    private void PredictGuidedVelocity(
+        ReadOnlySpan<float> vLatents, int vFrames, int vH, int vW,
+        ReadOnlySpan<float> aLatents, int aFrames,
+        float sigma,
+        ReadOnlySpan<float> vCtx, int vTxtTok, ReadOnlySpan<float> aCtx, int aTxtTok,
+        ReadOnlySpan<float> vCtxNeg, int vNegTok, ReadOnlySpan<float> aCtxNeg, int aNegTok,
+        float guidanceScale, float cfgRescale,
+        Span<float> vVelOut, Span<float> aVelOut,
+        float[]? vVelUncond, float[]? aVelUncond,
+        int condPrefixFrames, int condSuffixFrames)
+    {
+        bool doCfg = guidanceScale > 1.01f && vVelUncond != null && aVelUncond != null && vCtxNeg.Length > 0;
+        if (!doCfg)
+        {
+            DiT.PredictVelocity(vLatents, vFrames, vH, vW, aLatents, aFrames, sigma, vCtx, vTxtTok, aCtx, aTxtTok, vVelOut, aVelOut, condPrefixFrames, condSuffixFrames);
+            return;
+        }
+
+        // Unconditioned pass first, then conditioned pass, combining v = u + cfg * (c - u)
+        DiT.PredictVelocity(vLatents, vFrames, vH, vW, aLatents, aFrames, sigma, vCtxNeg, vNegTok, aCtxNeg, aNegTok, vVelUncond!, aVelUncond!, condPrefixFrames, condSuffixFrames);
+        DiT.PredictVelocity(vLatents, vFrames, vH, vW, aLatents, aFrames, sigma, vCtx, vTxtTok, aCtx, aTxtTok, vVelOut, aVelOut, condPrefixFrames, condSuffixFrames);
+        CombineCfg(vVelOut, vVelUncond!, guidanceScale, cfgRescale);
+        CombineCfg(aVelOut, aVelUncond!, guidanceScale, cfgRescale);
+    }
+
+    private static void CombineCfg(Span<float> condOut, ReadOnlySpan<float> uncond, float guidanceScale, float cfgRescale)
+    {
+        int n = condOut.Length;
+        if (cfgRescale <= 0f)
+        {
+            for (int i = 0; i < n; i++)
+                condOut[i] = uncond[i] + guidanceScale * (condOut[i] - uncond[i]);
+            return;
+        }
+
+        double sumCond = 0, sumCondSq = 0, sumCfg = 0, sumCfgSq = 0;
+        for (int i = 0; i < n; i++)
+        {
+            float c = condOut[i];
+            float g = uncond[i] + guidanceScale * (c - uncond[i]);
+            condOut[i] = g;
+            sumCond += c; sumCondSq += (double)c * c;
+            sumCfg += g; sumCfgSq += (double)g * g;
+        }
+        double stdCond = Math.Sqrt(Math.Max(0.0, sumCondSq / Math.Max(1, n) - Math.Pow(sumCond / Math.Max(1, n), 2)));
+        double stdCfg = Math.Sqrt(Math.Max(1e-12, sumCfgSq / Math.Max(1, n) - Math.Pow(sumCfg / Math.Max(1, n), 2)));
+        float scale = (float)(stdCond / stdCfg);
+        float mix = Math.Clamp(cfgRescale, 0f, 1f);
+        for (int i = 0; i < n; i++)
+            condOut[i] = condOut[i] * (1f - mix) + (condOut[i] * scale) * mix;
     }
 
     private Ltx2RealVideoVaeEncoder? EnsureImageEncoder()

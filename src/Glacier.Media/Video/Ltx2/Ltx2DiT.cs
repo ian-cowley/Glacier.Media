@@ -379,13 +379,12 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
     private float[] _aRopeCos = [], _aRopeSin = [];
     private bool _ropeUploadedToGpu;
 
-    // Step-invariant projected caption cache (avoids recomputing ~11.4 GFLOPs/step across 8 Euler steps)
-    private float[]? _cachedVTxtSrc;
-    private int _cachedVTxtTok;
-    private float[]? _cachedVTxtOut;
-    private float[]? _cachedATxtSrc;
-    private int _cachedATxtTok;
-    private float[]? _cachedATxtOut;
+    // 2-slot step-invariant projected caption cache (avoids thrashing between uncond/cond in 2-pass CFG!)
+    private sealed record CaptionCacheSlot(float[] Src, int Tokens, float[] Out);
+    private readonly CaptionCacheSlot?[] _vTxtCache = new CaptionCacheSlot?[2];
+    private readonly CaptionCacheSlot?[] _aTxtCache = new CaptionCacheSlot?[2];
+    private int _vTxtCacheWriteIdx;
+    private int _aTxtCacheWriteIdx;
 
     // Dual-Stream First-Block Cache (FBCache) — strictly OFF by default on 8-step distilled schedules.
     private bool _fbEnabled;
@@ -984,10 +983,16 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
                 }
                 var bf16Span = new ReadOnlySpan<ushort>(ptr, count);
                 if (layout.Precision == Ltx2WeightPrecision.Q8_0)
+                {
                     Ltx2WeightQuantizer.QuantizeBf16ToQ8_0(bf16Span, slab.AsSpan(slice.Offset, slice.ByteLength), slice.Rows, slice.Cols);
-                else
+                    return;
+                }
+                if (layout.Precision == Ltx2WeightPrecision.Q4_0)
+                {
                     Ltx2WeightQuantizer.QuantizeBf16ToQ4_0(bf16Span, slab.AsSpan(slice.Offset, slice.ByteLength), slice.Rows, slice.Cols);
-                return;
+                    return;
+                }
+                // Q4_K (and any other non-Q8_0/Q4_0 precision) must NOT write Q4_0 bytes into a Q4_K slab!
             }
 
             var f32 = new float[count];
@@ -1191,18 +1196,27 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
         MatMulF32Cpu(_audioProjInW, _audioProjInB, audioLatents, aX, Config.AudioInChannels, aDim, aFrames);
         double projMs = projSw.Elapsed.TotalMilliseconds;
 
-        // Exact 2-layer GELU caption projections matching LTX2VideoTransformer3DModel (cached across steps!)
+        // Exact 2-layer GELU caption projections matching LTX2VideoTransformer3DModel (2-slot cache for 2-pass CFG!)
         float[] vTxt = [];
         if (numVideoTxtTokens > 0 && videoPromptContext.Length >= numVideoTxtTokens * Config.CaptionChannels)
         {
             int needed = numVideoTxtTokens * Config.CaptionChannels;
             ReadOnlySpan<float> srcSlice = videoPromptContext[..needed];
-            if (_cachedVTxtTok == numVideoTxtTokens &&
-                _cachedVTxtSrc != null &&
-                _cachedVTxtOut != null &&
-                MemoryMarshal.AsBytes(_cachedVTxtSrc.AsSpan()).SequenceEqual(MemoryMarshal.AsBytes(srcSlice)))
+            ReadOnlySpan<byte> srcBytes = MemoryMarshal.AsBytes(srcSlice);
+            CaptionCacheSlot? hit = null;
+            for (int ci = 0; ci < _vTxtCache.Length; ci++)
             {
-                vTxt = _cachedVTxtOut;
+                var slot = _vTxtCache[ci];
+                if (slot != null && slot.Tokens == numVideoTxtTokens &&
+                    MemoryMarshal.AsBytes(slot.Src.AsSpan()).SequenceEqual(srcBytes))
+                {
+                    hit = slot;
+                    break;
+                }
+            }
+            if (hit != null)
+            {
+                vTxt = hit.Out;
             }
             else
             {
@@ -1211,9 +1225,8 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
                 MatMulF32Cpu(_videoCaption1W, _videoCaption1B, srcSlice, h, Config.CaptionChannels, Config.CrossAttentionDim, numVideoTxtTokens);
                 GeluApproxInPlaceCpu(h);
                 MatMulF32Cpu(_videoCaption2W, _videoCaption2B, h, vTxt, Config.CrossAttentionDim, Config.CrossAttentionDim, numVideoTxtTokens);
-                _cachedVTxtSrc = srcSlice.ToArray();
-                _cachedVTxtTok = numVideoTxtTokens;
-                _cachedVTxtOut = vTxt;
+                _vTxtCache[_vTxtCacheWriteIdx] = new CaptionCacheSlot(srcSlice.ToArray(), numVideoTxtTokens, vTxt);
+                _vTxtCacheWriteIdx ^= 1;
             }
         }
 
@@ -1222,12 +1235,21 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
         {
             int needed = numAudioTxtTokens * Config.CaptionChannels;
             ReadOnlySpan<float> srcSlice = audioPromptContext[..needed];
-            if (_cachedATxtTok == numAudioTxtTokens &&
-                _cachedATxtSrc != null &&
-                _cachedATxtOut != null &&
-                MemoryMarshal.AsBytes(_cachedATxtSrc.AsSpan()).SequenceEqual(MemoryMarshal.AsBytes(srcSlice)))
+            ReadOnlySpan<byte> srcBytes = MemoryMarshal.AsBytes(srcSlice);
+            CaptionCacheSlot? hit = null;
+            for (int ci = 0; ci < _aTxtCache.Length; ci++)
             {
-                aTxt = _cachedATxtOut;
+                var slot = _aTxtCache[ci];
+                if (slot != null && slot.Tokens == numAudioTxtTokens &&
+                    MemoryMarshal.AsBytes(slot.Src.AsSpan()).SequenceEqual(srcBytes))
+                {
+                    hit = slot;
+                    break;
+                }
+            }
+            if (hit != null)
+            {
+                aTxt = hit.Out;
             }
             else
             {
@@ -1236,9 +1258,8 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
                 MatMulF32Cpu(_audioCaption1W, _audioCaption1B, srcSlice, h, Config.CaptionChannels, Config.AudioCrossAttentionDim, numAudioTxtTokens);
                 GeluApproxInPlaceCpu(h);
                 MatMulF32Cpu(_audioCaption2W, _audioCaption2B, h, aTxt, Config.AudioCrossAttentionDim, Config.AudioCrossAttentionDim, numAudioTxtTokens);
-                _cachedATxtSrc = srcSlice.ToArray();
-                _cachedATxtTok = numAudioTxtTokens;
-                _cachedATxtOut = aTxt;
+                _aTxtCache[_aTxtCacheWriteIdx] = new CaptionCacheSlot(srcSlice.ToArray(), numAudioTxtTokens, aTxt);
+                _aTxtCacheWriteIdx ^= 1;
             }
         }
 
@@ -1341,7 +1362,10 @@ public sealed unsafe partial class Ltx2DiT : IDisposable
             changed = true;
         }
         if (changed)
+        {
             _ropeUploadedToGpu = false;
+            _metalRopeUploaded = false;
+        }
     }
 
     private void ExecuteBlocksCpu(

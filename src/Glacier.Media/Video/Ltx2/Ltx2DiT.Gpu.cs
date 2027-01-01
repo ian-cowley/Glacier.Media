@@ -494,6 +494,17 @@ public sealed unsafe partial class Ltx2DiT
         GpuWorkspace ws = _gpuWs!;
         GgufType wType = Ltx2WeightQuantizer.ToGgufType(WeightPrecision);
 
+        // If workspace must grow (e.g. Stage-2 2x high-res latent refinement), release pinned resident blocks
+        // BEFORE reallocating larger activation/scratch buffers, then re-pin safely for the new live VRAM budget.
+        bool growingWorkspace = ws.VideoCap > 0 && (vTokens > ws.VideoCap || aFrames > ws.AudioCap);
+        if (growingWorkspace && _residencyAttempted)
+        {
+            ws.DestroyGraphs();
+            streamer.ReleaseResidentBlocks();
+            ws.ResidentModTables = null;
+            _residencyAttempted = false;
+        }
+
         ws.Ensure(vTokens, aFrames, numVTxt, numATxt, Config);
 
         int vDim = Config.VideoDim, aDim = Config.AudioDim;
