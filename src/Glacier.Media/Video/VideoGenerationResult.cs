@@ -59,12 +59,13 @@ public sealed class VideoGenerationResult
 
     /// <summary>
     /// Exports synchronized audio samples to a 16-bit PCM WAV file using pure-C# <see cref="WavWriter"/>.
+    /// Preserves interleaved multi-channel stereo layout without duplicating samples.
     /// </summary>
     public void SaveWav(string path)
     {
         if (!HasAudio)
             throw new InvalidOperationException("VideoGenerationResult does not contain audio samples.");
-        WavWriter.WritePcm16(path, AudioSamples!, AudioSampleRate, (short)AudioChannels);
+        WavWriter.WriteInterleavedPcm16(path, AudioSamples!, AudioSampleRate, (short)AudioChannels);
     }
 
     /// <summary>
