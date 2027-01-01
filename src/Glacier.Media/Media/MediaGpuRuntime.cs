@@ -433,7 +433,7 @@ public sealed unsafe class MediaGpuRuntime : IDisposable
         IntPtr stream = default)
     {
         ThrowIfDisposed();
-        if (batchSize < 16 || !_backend.IsMmaQ8Available || (nCols & 31) != 0 || dQ8Q == IntPtr.Zero || dQ8DS == IntPtr.Zero)
+        if (batchSize < 16 || batchSize > 65535 || !_backend.IsMmaQ8Available || (nCols & 31) != 0 || dQ8Q == IntPtr.Zero || dQ8DS == IntPtr.Zero)
             return false;
 
         int localK = nCols;
@@ -475,7 +475,7 @@ public sealed unsafe class MediaGpuRuntime : IDisposable
         if (batchSize <= 0 || nRows <= 0 || nCols <= 0)
             return;
 
-        if (batchSize >= 16 && _backend.IsMmaQ8Available && dQ8Q != IntPtr.Zero && dQ8DS != IntPtr.Zero)
+        if (batchSize >= 16 && batchSize <= 65535 && _backend.IsMmaQ8Available && dQ8Q != IntPtr.Zero && dQ8DS != IntPtr.Zero)
         {
             IntPtr fnMmaQ8 = weightType switch
             {
@@ -538,7 +538,8 @@ public sealed unsafe class MediaGpuRuntime : IDisposable
             return;
 
         // 1. Hardware INT8 Matrix-Core GEMM (gemm_*_mma_q8) for large batches on Q4_K/Q5_K/Q6_K/Q8_0
-        if (allowMmaQ8 && batchSize >= 16 && _backend.IsMmaQ8Available)
+        // Note: quantize_q8_1_batch launches gridDimY = batchSize, which must stay <= CUDA/HIP maxGridSize.y (65535).
+        if (allowMmaQ8 && batchSize >= 16 && batchSize <= 65535 && _backend.IsMmaQ8Available)
         {
             IntPtr fnMmaQ8 = weightType switch
             {

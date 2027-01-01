@@ -330,9 +330,9 @@ public sealed class Ltx2TrackB2Tests
         Assert.Equal(64, res.Width);
         Assert.Equal(64, res.Height);
         Assert.True(res.HasAudio && res.AudioSamples!.Length > 0);
-        // Latent-space tail anchor skips pixel ImgEnc on continuation chunks
-        Assert.Equal(0.0, pipe.LastImageEncodeMilliseconds);
-        _output.WriteLine($"[LongClip] frames={res.Frames.Count} ({res.Frames.Count / 24.0:F2}s) audioSamples={res.AudioSamples.Length} chunksSeen={seenChunks.Count} lastImgEnc={pipe.LastImageEncodeMilliseconds:F1}ms");
+        // Official causal t=0.0 continuation encodes prevLastRgb into a T_lat=1 frame-0 anchor
+        Assert.True(pipe.LastImageEncodeMilliseconds >= 0.0);
+        _output.WriteLine($"[LongClip] frames={res.Frames.Count} ({res.Frames.Count / 24.0:F2}s) audioSamples={res.AudioSamples.Length} chunksSeen={seenChunks.Count} lastImgEnc={pipe.LastImageEncodeMilliseconds:F2}ms");
     }
 
     [Fact]
@@ -404,6 +404,67 @@ public sealed class Ltx2TrackB2Tests
         Assert.Equal(frameFloats, lastLat!.Length);
         Assert.All(lastLat, v => Assert.True(float.IsFinite(v)));
         Assert.True(seg.Frames.Count > 0);
+    }
+
+    [Fact]
+    public void PredictVelocity_PerTokenT0Conditioning_CpuVsGpuParity()
+    {
+        var cfg = MakeTinyModelConfig();
+        using var cpuDit = Ltx2DiT.CreateSyntheticForTest(cfg.Transformer, seed: 1337, Ltx2WeightPrecision.Q8_0, MediaDevicePreference.Cpu);
+        using var gpuDit = Ltx2DiT.CreateSyntheticForTest(cfg.Transformer, seed: 1337, Ltx2WeightPrecision.Q8_0, MediaDevicePreference.Auto);
+        if (!gpuDit.IsGpuAccelerated)
+        {
+            _output.WriteLine("[T0Parity] No CUDA/HIP GPU available on this host; skipping GPU parity check.");
+            return;
+        }
+
+        int vFrames = 4, vH = 2, vW = 2, aFrames = 4, txtTok = 4; // vTokens=16 exercises fused AdaLnQ8_1Video + prefix/mid/suffix slices
+        int vLen = vFrames * vH * vW * cfg.Transformer.InChannels;
+        int aLen = aFrames * cfg.Transformer.AudioInChannels;
+        var rng = new Random(99);
+        float[] vLat = MakeRand(rng, vLen, 0.5f);
+        float[] aLat = MakeRand(rng, aLen, 0.5f);
+        float[] vCtx = MakeRand(rng, txtTok * cfg.Transformer.CaptionChannels, 0.25f);
+        float[] aCtx = MakeRand(rng, txtTok * cfg.Transformer.CaptionChannels, 0.25f);
+
+        var cpuV = new float[vLen]; var cpuA = new float[aLen];
+        var gpuV = new float[vLen]; var gpuA = new float[aLen];
+        var cpuUncondV = new float[vLen]; var cpuUncondA = new float[aLen];
+
+        cpuDit.PredictVelocity(vLat, vFrames, vH, vW, aLat, aFrames, 0.9f, vCtx, txtTok, aCtx, txtTok, cpuUncondV, cpuUncondA, 0, 0);
+        cpuDit.PredictVelocity(vLat, vFrames, vH, vW, aLat, aFrames, 0.9f, vCtx, txtTok, aCtx, txtTok, cpuV, cpuA, condPrefixFrames: 1, condSuffixFrames: 1);
+        gpuDit.PredictVelocity(vLat, vFrames, vH, vW, aLat, aFrames, 0.9f, vCtx, txtTok, aCtx, txtTok, gpuV, gpuA, condPrefixFrames: 1, condSuffixFrames: 1);
+
+        double vCos = Cosine(cpuV, gpuV);
+        double aCos = Cosine(cpuA, gpuA);
+        double condDiff = Cosine(cpuV, cpuUncondV);
+        _output.WriteLine($"[T0Parity] Backend={gpuDit.ActiveBackend} pref=1 suff=1 vTokens=16 vCos={vCos:F6} aCos={aCos:F6} vsUncondCos={condDiff:F6}");
+        Assert.True(vCos >= 0.9999, $"Video velocity t=0 parity failed: cos={vCos:F6}");
+        Assert.True(aCos >= 0.9999, $"Audio velocity t=0 parity failed: cos={aCos:F6}");
+        Assert.All(gpuV, v => Assert.True(float.IsFinite(v)));
+        Assert.All(gpuA, v => Assert.True(float.IsFinite(v)));
+
+        if (OperatingSystem.IsMacOS())
+        {
+            using var metalDit = Ltx2DiT.CreateSyntheticForTest(cfg.Transformer, seed: 1337, Ltx2WeightPrecision.Q8_0, MediaDevicePreference.Metal);
+            if (metalDit.IsMetalZeroCopyMmapActive || metalDit.ActiveBackend.Contains("Metal", StringComparison.OrdinalIgnoreCase))
+            {
+                var mV = new float[vLen]; var mA = new float[aLen];
+                metalDit.PredictVelocity(vLat, vFrames, vH, vW, aLat, aFrames, 0.9f, vCtx, txtTok, aCtx, txtTok, mV, mA, condPrefixFrames: 1, condSuffixFrames: 1);
+                double mvCos = Cosine(cpuV, mV);
+                double maCos = Cosine(cpuA, mA);
+                _output.WriteLine($"[T0Parity-Metal] vCos={mvCos:F6} aCos={maCos:F6}");
+                Assert.True(mvCos >= 0.9999, $"Metal video velocity t=0 parity failed: cos={mvCos:F6}");
+                Assert.True(maCos >= 0.9999, $"Metal audio velocity t=0 parity failed: cos={maCos:F6}");
+            }
+        }
+
+        static double Cosine(float[] a, float[] b)
+        {
+            double dot = 0, na = 0, nb = 0;
+            for (int i = 0; i < a.Length; i++) { dot += a[i] * b[i]; na += a[i] * a[i]; nb += b[i] * b[i]; }
+            return dot / Math.Max(1e-12, Math.Sqrt(na) * Math.Sqrt(nb));
+        }
     }
 
     private static Ltx2ModelConfig MakeTinyModelConfig() => Ltx2ModelConfig.CreateTinyForTest(

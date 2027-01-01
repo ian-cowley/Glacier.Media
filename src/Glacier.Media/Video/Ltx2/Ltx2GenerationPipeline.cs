@@ -480,16 +480,28 @@ public sealed class Ltx2GenerationPipeline : IDisposable
         var vVel = new float[vLatents.Length];
         var aVel = new float[aLatents.Length];
 
-        // Keep fixed initial Gaussian noise for Repaint flow-matching conditioning trajectories
-        float[]? firstEps = firstCond != null ? ExtractFrame(vLatents, 0, frameLatFloats) : null;
-        float[]? lastEps = (lastCond != null && vFrames > 1) ? ExtractFrame(vLatents, vFrames - 1, frameLatFloats) : null;
+        // Official LTX-2 per-token t=0.0 conditioning: when condStrength >= 0.999, keep conditioned
+        // frames 100% CLEAN from Step 0 onward with AdaLN timestep t=0.0 and zero Euler update
+        // (denoise_mask = 0). Partial strength (< 0.999) uses Repaint decay fallback.
+        bool exactCleanPrefix = firstCond != null && condStrength >= 0.999f;
+        bool exactCleanSuffix = lastCond != null && vFrames > 1 && condStrength >= 0.999f;
+        int condPrefixFrames = exactCleanPrefix ? 1 : 0;
+        int condSuffixFrames = exactCleanSuffix ? 1 : 0;
+
+        float[]? firstEps = (firstCond != null && !exactCleanPrefix) ? ExtractFrame(vLatents, 0, frameLatFloats) : null;
+        float[]? lastEps = (lastCond != null && vFrames > 1 && !exactCleanSuffix) ? ExtractFrame(vLatents, vFrames - 1, frameLatFloats) : null;
 
         float[] sigmas = Ltx2Scheduler.BuildSigmas(opts.NumSteps, vFrames * vH * vW, Config.Scheduler, opts.UseDistilledSchedule);
         int totalSteps = sigmas.Length - 1;
 
-        if (firstCond != null)
+        if (exactCleanPrefix)
+            CopyFrame(firstCond!, vLatents, 0, frameLatFloats);
+        else if (firstCond != null)
             ApplyKeyframeConditioning(vLatents, 0, firstCond, firstEps!, frameLatFloats, condStrength, sigmas[0], stepIdx: -1, totalSteps);
-        if (lastCond != null && vFrames > 1)
+
+        if (exactCleanSuffix)
+            CopyFrame(lastCond!, vLatents, vFrames - 1, frameLatFloats);
+        else if (lastCond != null && vFrames > 1)
             ApplyKeyframeConditioning(vLatents, vFrames - 1, lastCond, lastEps!, frameLatFloats, condStrength, sigmas[0], stepIdx: -1, totalSteps);
 
         // 3. Flow-matching Euler denoising loop
@@ -506,14 +518,20 @@ public sealed class Ltx2GenerationPipeline : IDisposable
                 sigmas[s],
                 vCtx, txtTokens,
                 aCtx, txtTokens,
-                vVel, aVel);
+                vVel, aVel,
+                condPrefixFrames, condSuffixFrames);
 
             Ltx2Scheduler.EulerStep(vLatents, vVel, sigmas[s], sigmas[s + 1]);
             Ltx2Scheduler.EulerStep(aLatents, aVel, sigmas[s], sigmas[s + 1]);
 
-            if (firstCond != null)
+            if (exactCleanPrefix)
+                CopyFrame(firstCond!, vLatents, 0, frameLatFloats); // denoise_mask = 0
+            else if (firstCond != null)
                 ApplyKeyframeConditioning(vLatents, 0, firstCond, firstEps!, frameLatFloats, condStrength, sigmas[s + 1], s, totalSteps);
-            if (lastCond != null && vFrames > 1)
+
+            if (exactCleanSuffix)
+                CopyFrame(lastCond!, vLatents, vFrames - 1, frameLatFloats); // denoise_mask = 0
+            else if (lastCond != null && vFrames > 1)
                 ApplyKeyframeConditioning(vLatents, vFrames - 1, lastCond, lastEps!, frameLatFloats, condStrength, sigmas[s + 1], s, totalSteps);
         }
         LastDenoiseMilliseconds = denoiseSw.Elapsed.TotalMilliseconds;
@@ -673,31 +691,30 @@ public sealed class Ltx2GenerationPipeline : IDisposable
         byte[]? prevLastRgb = opts.FirstFrameRgb;
         int prevW = opts.FirstFrameWidth;
         int prevH = opts.FirstFrameHeight;
-        float[]? prevLatentFrame = null;
 
         for (int ci = 0; ci < totalChunks; ci++)
         {
             cancellationToken.ThrowIfCancellationRequested();
             progress?.Report((ci + 1, totalChunks));
 
+            // Continuation chunks anchor strictly from the previous chunk's exact final RGB frame
+            // via single-frame causal VAE EncodeImage (T_lat=1 matches LTX-2 frame-0 receptive field!)
+            // with official t=0.0 clean conditioning (ConditioningStrength = 1.0, denoise_mask = 0).
             var chunkOpts = opts with
             {
                 DurationSec = (chunkFrames - 1) / (float)fps,
                 MaxFrames = chunkMaxFrames,
                 Seed = unchecked(opts.Seed + ci),
-                FirstFrameRgb = prevLatentFrame != null ? null : prevLastRgb,
-                FirstFrameWidth = prevLatentFrame != null ? 0 : prevW,
-                FirstFrameHeight = prevLatentFrame != null ? 0 : prevH,
+                ConditioningStrength = ci == 0 ? opts.ConditioningStrength : 1.0f,
+                FirstFrameRgb = prevLastRgb,
+                FirstFrameWidth = prevW,
+                FirstFrameHeight = prevH,
                 LastFrameRgb = ci == totalChunks - 1 ? opts.LastFrameRgb : null,
                 LastFrameWidth = ci == totalChunks - 1 ? opts.LastFrameWidth : 0,
                 LastFrameHeight = ci == totalChunks - 1 ? opts.LastFrameHeight : 0,
             };
 
-            VideoGenerationResult seg = GenerateCore(
-                prompt,
-                chunkOpts,
-                prevLatentFrame,
-                out float[]? nextLastLatent);
+            VideoGenerationResult seg = Generate(prompt, chunkOpts);
             outW = seg.Width;
             outH = seg.Height;
             audioSampleRate = seg.AudioSampleRate;
@@ -713,8 +730,6 @@ public sealed class Ltx2GenerationPipeline : IDisposable
                 prevW = seg.Width;
                 prevH = seg.Height;
             }
-            if (nextLastLatent != null)
-                prevLatentFrame = nextLastLatent;
 
             if (seg.AudioSamples != null && seg.AudioSamples.Length > 0)
             {
@@ -800,6 +815,12 @@ public sealed class Ltx2GenerationPipeline : IDisposable
         if (string.IsNullOrWhiteSpace(_vaeDirForLazyEncoder) || !Directory.Exists(_vaeDirForLazyEncoder)) return null;
         _realVideoVaeEncoder = Ltx2RealVideoVaeEncoder.LoadFromDirectory(_vaeDirForLazyEncoder, Config.VideoVae, _encoderDevicePreference);
         return _realVideoVaeEncoder;
+    }
+
+    private static void CopyFrame(float[] condFrame, float[] latents, int frameIndex, int frameFloats)
+    {
+        int len = Math.Min(frameFloats, condFrame.Length);
+        Array.Copy(condFrame, 0, latents, frameIndex * frameFloats, len);
     }
 
     private static float[] ExtractFrame(float[] latents, int frameIndex, int frameFloats)

@@ -34,6 +34,7 @@ public sealed unsafe partial class Ltx2DiT
         public MetalBufferSlice CmVQ, CmAK, CmAV, CmVAttn, CmAQ, CmVK, CmVV, CmAAttn;
         public MetalBufferSlice OnesV, OnesA, VMod0, VMod1, AMod0, AMod1, VCaMod0, VCaMod1, ACaMod0, ACaMod1;
         public MetalBufferSlice VModAll, AModAll, VCaModAll, ACaModAll;
+        public MetalBufferSlice VModClean0, VModClean1, VCaModClean0, VCaModClean1, VModCleanAll, VCaModCleanAll;
         public MetalBufferSlice VRopeCos, VRopeSin, VCaRopeCos, VCaRopeSin, ARopeCos, ARopeSin;
 
         public MetalWorkspace(MetalContext ctx, nuint slabBytes, MetalBufferSlice mmapSlabs = default, ulong mmapAlignedBase = 0)
@@ -162,6 +163,7 @@ public sealed unsafe partial class Ltx2DiT
             Free(ref VMod0); Free(ref VMod1); Free(ref AMod0); Free(ref AMod1);
             Free(ref VCaMod0); Free(ref VCaMod1); Free(ref ACaMod0); Free(ref ACaMod1);
             Free(ref VModAll); Free(ref AModAll); Free(ref VCaModAll); Free(ref ACaModAll);
+            Free(ref VModClean0); Free(ref VModClean1); Free(ref VCaModClean0); Free(ref VCaModClean1); Free(ref VModCleanAll); Free(ref VCaModCleanAll);
             Free(ref Slab0); Free(ref Slab1);
             Free(ref MmapSlabs);
         }
@@ -229,8 +231,12 @@ public sealed unsafe partial class Ltx2DiT
         float[] aTxt, int numATxt,
         float[] vTemb, float[] aTemb,
         float[] vCaSs, float[] vCaGate,
-        float[] aCaSs, float[] aCaGate)
+        float[] aCaSs, float[] aCaGate,
+        int prefTok = 0, int suffTok = 0,
+        float[]? vTembClean = null, float[]? vCaSsClean = null, float[]? vCaGateClean = null)
     {
+        bool hasCond = (prefTok > 0 || suffTok > 0) && vTembClean != null && vCaSsClean != null && vCaGateClean != null;
+        int midTok = vTokens - prefTok - suffTok;
         MetalContext ctx = _metalCtx!;
         MetalInferenceKernels inf = _metalInf!;
         Ltx2MetalKernels ltx = _metalLtx!;
@@ -243,6 +249,22 @@ public sealed unsafe partial class Ltx2DiT
         int vHeads = Config.NumAttentionHeads, vHeadDim = Config.AttentionHeadDim;
         int aHeads = Config.AudioNumAttentionHeads, aHeadDim = Config.AudioAttentionHeadDim;
         float vScale = 1f / MathF.Sqrt(vHeadDim), aScale = 1f / MathF.Sqrt(aHeadDim);
+
+        if (hasCond)
+        {
+            if (ws.UsesZeroCopyMmap && ws.VModCleanAll.IsEmpty)
+            {
+                ws.VModCleanAll = ctx.AllocateSlice((nuint)checked((long)Config.NumLayers * 6 * vDim * sizeof(float)));
+                ws.VCaModCleanAll = ctx.AllocateSlice((nuint)checked((long)Config.NumLayers * 5 * vDim * sizeof(float)));
+            }
+            else if (!ws.UsesZeroCopyMmap && ws.VModClean0.IsEmpty)
+            {
+                ws.VModClean0 = ctx.AllocateSlice((nuint)checked((long)6 * vDim * sizeof(float)));
+                ws.VModClean1 = ctx.AllocateSlice((nuint)checked((long)6 * vDim * sizeof(float)));
+                ws.VCaModClean0 = ctx.AllocateSlice((nuint)checked((long)5 * vDim * sizeof(float)));
+                ws.VCaModClean1 = ctx.AllocateSlice((nuint)checked((long)5 * vDim * sizeof(float)));
+            }
+        }
 
         if (!_metalRopeUploaded)
         {
@@ -285,12 +307,24 @@ public sealed unsafe partial class Ltx2DiT
             for (int i = 0; i < aDim; i++) aCaSpan[4 * aDim + i] = aCaTbl[4 * aDim + i] + aCaGate[i];
         }
 
+        void FillCleanMod(int b, MetalBufferSlice dstVModC, MetalBufferSlice dstVCaModC)
+        {
+            ReadOnlySpan<byte> slab = GetPackedBlockSpan(b);
+            ReadOnlySpan<float> vTbl = SliceF32(slab, BlockLayout.VScaleShift);
+            ReadOnlySpan<float> vCaTbl = SliceF32(slab, BlockLayout.VA2VScaleShift);
+            var vModSpan = new Span<float>((void*)dstVModC.ContentsPtr, 6 * vDim);
+            var vCaSpan = new Span<float>((void*)dstVCaModC.ContentsPtr, 5 * vDim);
+            for (int i = 0; i < 6 * vDim; i++) vModSpan[i] = vTbl[i] + vTembClean![i];
+            for (int i = 0; i < 4 * vDim; i++) vCaSpan[i] = vCaTbl[i] + vCaSsClean![i];
+            for (int i = 0; i < vDim; i++) vCaSpan[4 * vDim + i] = vCaTbl[4 * vDim + i] + vCaGateClean![i];
+        }
+
         int colMask = wType == GgufType.Q4_K ? 255 : 31;
         bool forceFp32Gemm = string.Equals(Environment.GetEnvironmentVariable("GLACIER_METAL_FP32_GEMM"), "1", StringComparison.Ordinal);
         bool useMppHalf = inf.HasMppMatMul && !forceFp32Gemm && wType is GgufType.Q4_K or GgufType.Q8_0;
         Ltx2LoraWeights? activeLora = MathF.Abs(_activeLoraStrength) > 1e-8f ? _activeLora : null;
 
-        void EncodeBlock(int layerIdx, MetalBufferSlice curSlab, MetalBufferSlice curVMod, MetalBufferSlice curAMod, MetalBufferSlice curVCaMod, MetalBufferSlice curACaMod)
+        void EncodeBlock(int layerIdx, MetalBufferSlice curSlab, MetalBufferSlice curVMod, MetalBufferSlice curAMod, MetalBufferSlice curVCaMod, MetalBufferSlice curACaMod, MetalBufferSlice curVModClean = default, MetalBufferSlice curVCaModClean = default)
         {
             MetalBufferSlice Slice(Ltx2SlabTensorSlice s) => curSlab.SubSlice((nuint)s.Offset, (nuint)s.ByteLength);
             bool hasLora = activeLora != null && activeLora.HasAnyForLayer(layerIdx);
@@ -325,9 +359,59 @@ public sealed unsafe partial class Ltx2DiT
                 }
             }
 
+            void AdaLnVideoM(bool useHalf, bool isCrossAttn, nuint shiftOff, nuint scaleOff)
+            {
+                MetalBufferSlice noisy = isCrossAttn ? curVCaMod : curVMod;
+                MetalBufferSlice clean = isCrossAttn ? curVCaModClean : curVModClean;
+                if (!hasCond)
+                {
+                    if (useHalf) ltx.AdaLnToHalf(ws.VX, ws.VYH, noisy.SubSlice(shiftOff, vSB), noisy.SubSlice(scaleOff, vSB), vTokens, vDim);
+                    else ltx.AdaLn(ws.VX, ws.VY, noisy.SubSlice(shiftOff, vSB), noisy.SubSlice(scaleOff, vSB), vTokens, vDim);
+                    return;
+                }
+                nuint f32TokBytes = (nuint)vDim * sizeof(float);
+                nuint f16TokBytes = (nuint)vDim * sizeof(ushort);
+                if (prefTok > 0)
+                {
+                    if (useHalf) ltx.AdaLnToHalf(ws.VX.SubSlice(0, (nuint)prefTok * f32TokBytes), ws.VYH.SubSlice(0, (nuint)prefTok * f16TokBytes), clean.SubSlice(shiftOff, vSB), clean.SubSlice(scaleOff, vSB), prefTok, vDim);
+                    else ltx.AdaLn(ws.VX.SubSlice(0, (nuint)prefTok * f32TokBytes), ws.VY.SubSlice(0, (nuint)prefTok * f32TokBytes), clean.SubSlice(shiftOff, vSB), clean.SubSlice(scaleOff, vSB), prefTok, vDim);
+                }
+                if (midTok > 0)
+                {
+                    if (useHalf) ltx.AdaLnToHalf(ws.VX.SubSlice((nuint)prefTok * f32TokBytes, (nuint)midTok * f32TokBytes), ws.VYH.SubSlice((nuint)prefTok * f16TokBytes, (nuint)midTok * f16TokBytes), noisy.SubSlice(shiftOff, vSB), noisy.SubSlice(scaleOff, vSB), midTok, vDim);
+                    else ltx.AdaLn(ws.VX.SubSlice((nuint)prefTok * f32TokBytes, (nuint)midTok * f32TokBytes), ws.VY.SubSlice((nuint)prefTok * f32TokBytes, (nuint)midTok * f32TokBytes), noisy.SubSlice(shiftOff, vSB), noisy.SubSlice(scaleOff, vSB), midTok, vDim);
+                }
+                if (suffTok > 0)
+                {
+                    nuint off = (nuint)(prefTok + midTok);
+                    if (useHalf) ltx.AdaLnToHalf(ws.VX.SubSlice(off * f32TokBytes, (nuint)suffTok * f32TokBytes), ws.VYH.SubSlice(off * f16TokBytes, (nuint)suffTok * f16TokBytes), clean.SubSlice(shiftOff, vSB), clean.SubSlice(scaleOff, vSB), suffTok, vDim);
+                    else ltx.AdaLn(ws.VX.SubSlice(off * f32TokBytes, (nuint)suffTok * f32TokBytes), ws.VY.SubSlice(off * f32TokBytes, (nuint)suffTok * f32TokBytes), clean.SubSlice(shiftOff, vSB), clean.SubSlice(scaleOff, vSB), suffTok, vDim);
+                }
+            }
+
+            void ResidualGatedVideoM(MetalBufferSlice update, bool isCrossAttn, nuint gateOff)
+            {
+                MetalBufferSlice noisy = isCrossAttn ? curVCaMod : curVMod;
+                MetalBufferSlice clean = isCrossAttn ? curVCaModClean : curVModClean;
+                if (!hasCond)
+                {
+                    ltx.ResidualGated(ws.VX, update, noisy.SubSlice(gateOff, vSB), vTokens * vDim, vDim);
+                    return;
+                }
+                nuint f32TokBytes = (nuint)vDim * sizeof(float);
+                if (prefTok > 0)
+                    ltx.ResidualGated(ws.VX.SubSlice(0, (nuint)prefTok * f32TokBytes), update.SubSlice(0, (nuint)prefTok * f32TokBytes), clean.SubSlice(gateOff, vSB), prefTok * vDim, vDim);
+                if (midTok > 0)
+                    ltx.ResidualGated(ws.VX.SubSlice((nuint)prefTok * f32TokBytes, (nuint)midTok * f32TokBytes), update.SubSlice((nuint)prefTok * f32TokBytes, (nuint)midTok * f32TokBytes), noisy.SubSlice(gateOff, vSB), midTok * vDim, vDim);
+                if (suffTok > 0)
+                {
+                    nuint off = (nuint)(prefTok + midTok);
+                    ltx.ResidualGated(ws.VX.SubSlice(off * f32TokBytes, (nuint)suffTok * f32TokBytes), update.SubSlice(off * f32TokBytes, (nuint)suffTok * f32TokBytes), clean.SubSlice(gateOff, vSB), suffTok * vDim, vDim);
+                }
+            }
+
             // 1a. Video Self-Attention
-            if (useHalfV) ltx.AdaLnToHalf(ws.VX, ws.VYH, curVMod.SubSlice(0, vSB), curVMod.SubSlice(vSB, vSB), vTokens, vDim);
-            else ltx.AdaLn(ws.VX, ws.VY, curVMod.SubSlice(0, vSB), curVMod.SubSlice(vSB, vSB), vTokens, vDim);
+            AdaLnVideoM(useHalfV, isCrossAttn: false, 0, vSB);
             Linear(BlockLayout.VAttn1Q_W, BlockLayout.VAttn1Q_B, ws.VY, ws.VYH, ws.VQ, vTokens, Ltx2LoraTarget.VAttn1Q, useHalfV);
             Linear(BlockLayout.VAttn1K_W, BlockLayout.VAttn1K_B, ws.VY, ws.VYH, ws.VK, vTokens, Ltx2LoraTarget.VAttn1K, useHalfV);
             Linear(BlockLayout.VAttn1V_W, BlockLayout.VAttn1V_B, ws.VY, ws.VYH, ws.VV, vTokens, Ltx2LoraTarget.VAttn1V, useHalfV);
@@ -336,7 +420,7 @@ public sealed unsafe partial class Ltx2DiT
             ltx.AttentionFlash(ws.VQ, ws.VK, ws.VV, ws.VAttn, vHeads, vHeadDim, vTokens, vTokens, vScale);
             if (useHalfV) inf.FloatToHalf(ws.VAttn, ws.VAttnH, (uint)(vTokens * vDim));
             Linear(BlockLayout.VAttn1O_W, BlockLayout.VAttn1O_B, ws.VAttn, ws.VAttnH, ws.VY, vTokens, Ltx2LoraTarget.VAttn1O, useHalfV);
-            ltx.ResidualGated(ws.VX, ws.VY, curVMod.SubSlice(2 * vSB, vSB), vTokens * vDim, vDim);
+            ResidualGatedVideoM(ws.VY, isCrossAttn: false, 2 * vSB);
 
             // 1b. Audio Self-Attention
             if (useHalfA) ltx.AdaLnToHalf(ws.AX, ws.AYH, curAMod.SubSlice(0, aSB), curAMod.SubSlice(aSB, aSB), aFrames, aDim);
@@ -384,8 +468,7 @@ public sealed unsafe partial class Ltx2DiT
             }
 
             // 3. Bidirectional Audio <-> Video Cross-Modal Attention
-            if (useHalfV) ltx.AdaLnToHalf(ws.VX, ws.VYH, curVCaMod.SubSlice(vSB, vSB), curVCaMod.SubSlice(0, vSB), vTokens, vDim);
-            else ltx.AdaLn(ws.VX, ws.VY, curVCaMod.SubSlice(vSB, vSB), curVCaMod.SubSlice(0, vSB), vTokens, vDim);
+            AdaLnVideoM(useHalfV, isCrossAttn: true, vSB, 0);
             if (useHalfA) ltx.AdaLnToHalf(ws.AX, ws.AYH, curACaMod.SubSlice(aSB, aSB), curACaMod.SubSlice(0, aSB), aFrames, aDim);
             else ltx.AdaLn(ws.AX, ws.AY, curACaMod.SubSlice(aSB, aSB), curACaMod.SubSlice(0, aSB), aFrames, aDim);
             Linear(BlockLayout.A2VQ_W, BlockLayout.A2VQ_B, ws.VY, ws.VYH, ws.CmVQ, vTokens, Ltx2LoraTarget.A2VQ, useHalfV);
@@ -397,8 +480,7 @@ public sealed unsafe partial class Ltx2DiT
             if (useHalfCmV) inf.FloatToHalf(ws.CmVAttn, ws.CmVAttnH, (uint)(vTokens * aDim));
             Linear(BlockLayout.A2VO_W, BlockLayout.A2VO_B, ws.CmVAttn, ws.CmVAttnH, ws.VQ, vTokens, Ltx2LoraTarget.A2VO, useHalfCmV);
 
-            if (useHalfV) ltx.AdaLnToHalf(ws.VX, ws.VYH, curVCaMod.SubSlice(3 * vSB, vSB), curVCaMod.SubSlice(2 * vSB, vSB), vTokens, vDim);
-            else ltx.AdaLn(ws.VX, ws.VY, curVCaMod.SubSlice(3 * vSB, vSB), curVCaMod.SubSlice(2 * vSB, vSB), vTokens, vDim);
+            AdaLnVideoM(useHalfV, isCrossAttn: true, 3 * vSB, 2 * vSB);
             if (useHalfA) ltx.AdaLnToHalf(ws.AX, ws.AYH, curACaMod.SubSlice(3 * aSB, aSB), curACaMod.SubSlice(2 * aSB, aSB), aFrames, aDim);
             else ltx.AdaLn(ws.AX, ws.AY, curACaMod.SubSlice(3 * aSB, aSB), curACaMod.SubSlice(2 * aSB, aSB), aFrames, aDim);
             Linear(BlockLayout.V2AQ_W, BlockLayout.V2AQ_B, ws.AY, ws.AYH, ws.CmAQ, aFrames, Ltx2LoraTarget.V2AQ, useHalfA);
@@ -410,17 +492,16 @@ public sealed unsafe partial class Ltx2DiT
             if (useHalfA) inf.FloatToHalf(ws.CmAAttn, ws.CmAAttnH, (uint)(aFrames * aDim));
             Linear(BlockLayout.V2AO_W, BlockLayout.V2AO_B, ws.CmAAttn, ws.CmAAttnH, ws.AQ, aFrames, Ltx2LoraTarget.V2AO, useHalfA);
 
-            ltx.ResidualGated(ws.VX, ws.VQ, curVCaMod.SubSlice(4 * vSB, vSB), vTokens * vDim, vDim);
+            ResidualGatedVideoM(ws.VQ, isCrossAttn: true, 4 * vSB);
             ltx.ResidualGated(ws.AX, ws.AQ, curACaMod.SubSlice(4 * aSB, aSB), aFrames * aDim, aDim);
 
             // 4a. Video FFN
-            if (useHalfV) ltx.AdaLnToHalf(ws.VX, ws.VYH, curVMod.SubSlice(3 * vSB, vSB), curVMod.SubSlice(4 * vSB, vSB), vTokens, vDim);
-            else ltx.AdaLn(ws.VX, ws.VY, curVMod.SubSlice(3 * vSB, vSB), curVMod.SubSlice(4 * vSB, vSB), vTokens, vDim);
+            AdaLnVideoM(useHalfV, isCrossAttn: false, 3 * vSB, 4 * vSB);
             Linear(BlockLayout.VFf0_W, BlockLayout.VFf0_B, ws.VY, ws.VYH, ws.VFfn, vTokens, Ltx2LoraTarget.VFf0, useHalfV);
             if (useHalfV) ltx.GeluToHalf(ws.VFfn, ws.VFfnH, vTokens * Config.VideoFfnDim);
             else ltx.Gelu(ws.VFfn, vTokens * Config.VideoFfnDim);
             Linear(BlockLayout.VFf2_W, BlockLayout.VFf2_B, ws.VFfn, ws.VFfnH, ws.VY, vTokens, Ltx2LoraTarget.VFf2, useHalfV);
-            ltx.ResidualGated(ws.VX, ws.VY, curVMod.SubSlice(5 * vSB, vSB), vTokens * vDim, vDim);
+            ResidualGatedVideoM(ws.VY, isCrossAttn: false, 5 * vSB);
 
             // 4b. Audio FFN
             if (useHalfA) ltx.AdaLnToHalf(ws.AX, ws.AYH, curAMod.SubSlice(3 * aSB, aSB), curAMod.SubSlice(4 * aSB, aSB), aFrames, aDim);
@@ -445,6 +526,11 @@ public sealed unsafe partial class Ltx2DiT
                     ws.AModAll.SubSlice((nuint)b * aModStride, aModStride),
                     ws.VCaModAll.SubSlice((nuint)b * vCaStride, vCaStride),
                     ws.ACaModAll.SubSlice((nuint)b * aCaStride, aCaStride));
+                if (hasCond)
+                    FillCleanMod(
+                        b,
+                        ws.VModCleanAll.SubSlice((nuint)b * vModStride, vModStride),
+                        ws.VCaModCleanAll.SubSlice((nuint)b * vCaStride, vCaStride));
             }
 
             // Flush every 4 blocks for large 19B models so no single MTLCommandBuffer hits macOS
@@ -472,7 +558,9 @@ public sealed unsafe partial class Ltx2DiT
                             ws.VModAll.SubSlice((nuint)b * vModStride, vModStride),
                             ws.AModAll.SubSlice((nuint)b * aModStride, aModStride),
                             ws.VCaModAll.SubSlice((nuint)b * vCaStride, vCaStride),
-                            ws.ACaModAll.SubSlice((nuint)b * aCaStride, aCaStride));
+                            ws.ACaModAll.SubSlice((nuint)b * aCaStride, aCaStride),
+                            hasCond ? ws.VModCleanAll.SubSlice((nuint)b * vModStride, vModStride) : default,
+                            hasCond ? ws.VCaModCleanAll.SubSlice((nuint)b * vCaStride, vCaStride) : default);
                     }
                     ctx.EndBatchAndWait();
                 }
@@ -506,7 +594,11 @@ public sealed unsafe partial class Ltx2DiT
 
                     ReadOnlySpan<byte> slab = GetPackedBlockSpan(b);
                     slab.CopyTo(new Span<byte>((void*)curSlab.ContentsPtr, slab.Length));
+                    MetalBufferSlice curVModClean = slot == 0 ? ws.VModClean0 : ws.VModClean1;
+                    MetalBufferSlice curVCaModClean = slot == 0 ? ws.VCaModClean0 : ws.VCaModClean1;
                     FillMod(b, curVMod, curAMod, curVCaMod, curACaMod);
+                    if (hasCond)
+                        FillCleanMod(b, curVModClean, curVCaModClean);
 
                     ctx.BeginBatch();
                     try
@@ -516,7 +608,9 @@ public sealed unsafe partial class Ltx2DiT
                             if (numVTxt > 0) inf.FloatToHalf(ws.VTxt, ws.VTxtH, (uint)vTxt.Length);
                             if (numATxt > 0) inf.FloatToHalf(ws.ATxt, ws.ATxtH, (uint)aTxt.Length);
                         }
-                        EncodeBlock(b, curSlab, curVMod, curAMod, curVCaMod, curACaMod);
+                        EncodeBlock(b, curSlab, curVMod, curAMod, curVCaMod, curACaMod,
+                            hasCond ? curVModClean : default,
+                            hasCond ? curVCaModClean : default);
                         IntPtr curCb = ctx.EndBatchAsync();
                         prevPrevCb = prevCb;
                         prevCb = curCb;
