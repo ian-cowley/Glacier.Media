@@ -2,6 +2,17 @@
 
 All notable changes to `Glacier.Media` are documented here.
 
+## v1.18.0 (2027-01-02)
+
+- **Standalone Wan 2.2 I2V A14B MoE Pipeline (`Wan22I2vPipeline`, `WanInfiniteTalkDiT`, `.Gpu`, `.Metal`, `Wan22I2vTests`):**
+  - Added dual-expert High-Noise -> Low-Noise MoE `Wan22I2vPipeline` (`BoundaryRatio = 0.900f`, `Shift = 5.0f`, `SamplingSteps = 4`, optional FLF2V `lastFrameRgb24`, strict per-expert disposal + `GC.Collect()`), `SaveLatentsPath` / `LoadLatentsPath` pre-VAE latent caching, and an explicit CUDA `65535` `gridDim.y` token-count guard (`ArgumentOutOfRangeException`).
+  - Added `OpenWanI2v` / `ForwardI2v`, `HasClipVision` / `HasAudioCrossAttn` guards across CPU, CUDA/HIP, and Apple Metal 4 (`SlotVRAM = 233.8 MB` standalone vs `332.7 MB` InfiniteTalk), plus `.lora_A` / `.lora_B` `.alpha/rank` scaling and full LightX2V diff support (`blocks.*.diff_m`, `head.diff_m`, `head.head.diff`, `patch_embedding.diff`).
+- **Aligned CinemaScope Spatial Tile Slicing (`SpatialTileBlender`, `Wan3DVaeDecoder.Gpu`, `MediaGpuRuntimeUpgradeTests`):**
+  - Added optional `alignMultiple = 1` to `SpatialTileBlender.ComputeTileSlices` and passed `alignMultiple: 4` in `Wan3DVaeDecoder.Gpu.DecodeVideoGpuTiled`, eliminating the odd-width tile deadlock on `1280x544` (`68x160` latent: `59x38 -> 60x40`, dropping 81f decode from `>12m` stall to `74.95 s` on Beast RTX 3060).
+- **Pure `.NET 10` Cinema Audio Suite (`CinemaAudioMixer`, `CinemaSoundscapeSynthesizer`, `CinemaAudioMixerTests`):**
+  - Added zero-dependency 48 kHz 4-bus stereo mixer (`Dialogue`, `Foley`, `Ambience`, `Score`) with J/L-cut timing, voice polish EQ/compressor, 4-line Hadamard FDN concrete room reverb, dialogue-triggered sidechain ducking, BS.1770 `-14 LUFS` loudness normalization, and `-1.0 dBTP` lookahead brickwall peak limiting.
+  - Added procedural coastal storm surf, rain-on-glass, Corridor C ballast/Rack 19 `+200 Hz` fan drift, mechanical Bay 4 foley (`EspressoDrip`, `RelayClack`, `HydraulicHiss`, `ServoMicroMove`, `WetDogShake`, `SubBassImpact`), and dark bowed-cello `B1 / B2–D3–F#3` score synthesis.
+
 ## v1.17.2 (2027-01-02)
 
 - **Apple Silicon Metal Backend for Wan 2.1 (`WanMetalKernels`, `WanInfiniteTalkDiT.Metal`, `WanAudioDiT.Metal`, `Wan3DVaeDecoder.Metal`, `Wan3DVaeEncoder.Metal`):**

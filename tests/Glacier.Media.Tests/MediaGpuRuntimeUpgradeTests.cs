@@ -73,6 +73,31 @@ public sealed unsafe class MediaGpuRuntimeUpgradeTests
     }
 
     [Fact]
+    public void SpatialTileBlender_AlignMultiple4_Covers1280x544WithAlignedPartitionOfUnity()
+    {
+        TileSlice[] ySlices = SpatialTileBlender.ComputeTileSlices(68, 64, 8, alignMultiple: 4);
+        TileSlice[] xSlices = SpatialTileBlender.ComputeTileSlices(160, 64, 8, alignMultiple: 4);
+
+        Assert.Equal(0, ySlices[0].Start);
+        Assert.Equal(68, ySlices[^1].End);
+        Assert.Equal(0, xSlices[0].Start);
+        Assert.Equal(160, xSlices[^1].End);
+
+        foreach (TileSlice s in ySlices)
+        {
+            Assert.Equal(0, s.Length % 4);
+            Assert.Equal(0, s.Start % 4);
+        }
+        foreach (TileSlice s in xSlices)
+        {
+            Assert.Equal(0, s.Length % 4);
+            Assert.Equal(0, s.Start % 4);
+        }
+        Assert.Equal(60, xSlices[0].Length);
+        Assert.Equal(40, ySlices[0].Length);
+    }
+
+    [Fact]
     public void SpatialTileBlender_2DConstantAndSmoothGradient_ReconstructsWithZeroSeamError()
     {
         const int canvasH = 104;

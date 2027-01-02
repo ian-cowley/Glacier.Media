@@ -927,8 +927,8 @@ public unsafe sealed partial class Wan3DVaeDecoder
         int finalW = latentW * 8;
         int canvasSpatial = finalH * finalW;
 
-        TileSlice[] ySlices = SpatialTileBlender.ComputeTileSlices(latentH, maxTileLatent, minOverlapLatent);
-        TileSlice[] xSlices = SpatialTileBlender.ComputeTileSlices(latentW, maxTileLatent, minOverlapLatent);
+        TileSlice[] ySlices = SpatialTileBlender.ComputeTileSlices(latentH, maxTileLatent, minOverlapLatent, alignMultiple: 4);
+        TileSlice[] xSlices = SpatialTileBlender.ComputeTileSlices(latentW, maxTileLatent, minOverlapLatent, alignMultiple: 4);
         int totalTiles = ySlices.Length * xSlices.Length;
 
         GlacierDiagnostics.LogInformation(

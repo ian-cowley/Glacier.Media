@@ -192,7 +192,7 @@ public sealed unsafe partial class WanInfiniteTalkDiT
             _mVTxt = ctx.AllocateSlice((nuint)((long)txtLen * Dim * sizeof(float)));
             _mCapTxt = txtLen;
         }
-        if (_mCapImg < imgLen)
+        if (imgLen > 0 && _mCapImg < imgLen)
         {
             FreeMetalSlice(ref _mImg, ctx); FreeMetalSlice(ref _mImgH, ctx);
             FreeMetalSlice(ref _mKImg, ctx); FreeMetalSlice(ref _mVImg, ctx);
@@ -202,7 +202,7 @@ public sealed unsafe partial class WanInfiniteTalkDiT
             _mVImg = ctx.AllocateSlice((nuint)((long)imgLen * Dim * sizeof(float)));
             _mCapImg = imgLen;
         }
-        if (_mCapAudioTok < totalAudioTokens)
+        if (totalAudioTokens > 0 && _mCapAudioTok < totalAudioTokens)
         {
             FreeMetalSlice(ref _mAudio, ctx); FreeMetalSlice(ref _mAudio16, ctx);
             FreeMetalSlice(ref _mAudioK, ctx); FreeMetalSlice(ref _mAudioV, ctx);
@@ -215,13 +215,13 @@ public sealed unsafe partial class WanInfiniteTalkDiT
             _mAudioV16 = ctx.AllocateSlice((nuint)((long)totalAudioTokens * Dim * sizeof(ushort)));
             _mCapAudioTok = totalAudioTokens;
         }
-        if (_mCapAudioPos < audioTokPerFrame)
+        if (audioTokPerFrame > 0 && _mCapAudioPos < audioTokPerFrame)
         {
             FreeMetalSlice(ref _mAudioPos, ctx);
             _mAudioPos = ctx.AllocateSlice((nuint)((long)audioTokPerFrame * sizeof(float)));
             _mCapAudioPos = audioTokPerFrame;
         }
-        if (_mCapRefMask < spatialTokens)
+        if (totalAudioTokens > 0 && _mCapRefMask < spatialTokens)
         {
             FreeMetalSlice(ref _mRefMasks, ctx); FreeMetalSlice(ref _mMaskInvSums, ctx);
             _mRefMasks = ctx.AllocateSlice((nuint)(3L * spatialTokens * sizeof(float)));
@@ -249,8 +249,8 @@ public sealed unsafe partial class WanInfiniteTalkDiT
             maxRank = Math.Max(maxRank, blk.CrossK.Lora?.Rank ?? 0);
             maxRank = Math.Max(maxRank, blk.CrossV.Lora?.Rank ?? 0);
             maxRank = Math.Max(maxRank, blk.CrossO.Lora?.Rank ?? 0);
-            maxRank = Math.Max(maxRank, blk.CrossKImg.Lora?.Rank ?? 0);
-            maxRank = Math.Max(maxRank, blk.CrossVImg.Lora?.Rank ?? 0);
+            maxRank = Math.Max(maxRank, blk.CrossKImg?.Lora?.Rank ?? 0);
+            maxRank = Math.Max(maxRank, blk.CrossVImg?.Lora?.Rank ?? 0);
             maxRank = Math.Max(maxRank, blk.Ffn0.Lora?.Rank ?? 0);
             maxRank = Math.Max(maxRank, blk.Ffn2.Lora?.Rank ?? 0);
         }
@@ -280,8 +280,8 @@ public sealed unsafe partial class WanInfiniteTalkDiT
     private float[] ExecuteBlocksMetal(
         float[] xTokens, float[] timeE0,
         float[] txtProj, int txtLen,
-        float[] imgProj, int imgLen,
-        float[] audioTokens, int audioTokPerFrame,
+        float[]? imgProj, int imgLen,
+        float[]? audioTokens, int audioTokPerFrame,
         int humanNum, float[]? refTargetMasks,
         int latentT, int spatialTokens)
     {
@@ -290,8 +290,10 @@ public sealed unsafe partial class WanInfiniteTalkDiT
         WanMetalKernels wan = _metalWan!;
 
         int totalTokens = latentT * spatialTokens;
-        int totalAudioTokens = latentT * audioTokPerFrame;
-        EnsureMetalActivations(totalTokens, spatialTokens, txtLen, imgLen, totalAudioTokens, audioTokPerFrame);
+        bool hasClip = Config.HasClipVision && imgProj != null && imgLen > 0;
+        bool hasAudio = Config.HasAudioCrossAttn && audioTokens != null && audioTokPerFrame > 0 && humanNum > 0;
+        int totalAudioTokens = hasAudio ? latentT * audioTokPerFrame : 0;
+        EnsureMetalActivations(totalTokens, spatialTokens, txtLen, hasClip ? imgLen : 0, totalAudioTokens, hasAudio ? audioTokPerFrame : 0);
         EnsureMetalResidentBlocks();
 
         if (!_metalRopeUploaded)
@@ -303,10 +305,12 @@ public sealed unsafe partial class WanInfiniteTalkDiT
 
         xTokens.AsSpan().CopyTo(new Span<float>((void*)_mX.ContentsPtr, xTokens.Length));
         txtProj.AsSpan().CopyTo(new Span<float>((void*)_mTxt.ContentsPtr, txtProj.Length));
-        imgProj.AsSpan().CopyTo(new Span<float>((void*)_mImg.ContentsPtr, imgProj.Length));
-        audioTokens.AsSpan().CopyTo(new Span<float>((void*)_mAudio.ContentsPtr, audioTokens.Length));
+        if (hasClip)
+            imgProj!.AsSpan().CopyTo(new Span<float>((void*)_mImg.ContentsPtr, imgProj!.Length));
+        if (hasAudio)
+            audioTokens!.AsSpan().CopyTo(new Span<float>((void*)_mAudio.ContentsPtr, audioTokens!.Length));
 
-        bool useLRoPE = humanNum == 2 && refTargetMasks != null;
+        bool useLRoPE = hasAudio && humanNum == 2 && refTargetMasks != null;
         if (useLRoPE)
         {
             var invSums = new float[4];
@@ -354,7 +358,7 @@ public sealed unsafe partial class WanInfiniteTalkDiT
                 MetalBufferSlice dUp = curSlab.SubSlice((nuint)luOff, (nuint)(l.Lora.UpF16.Length * sizeof(ushort)));
                 MetalBufferSlice mid = _mLoraMid.SubSlice(0, (nuint)((long)m * r * sizeof(float)));
                 inf.LinearGemm(GgufType.F16, dDown, xF32, ctx.DummySlice, mid, (uint)m, (uint)r, (uint)inC, hasBias: false, accumulate: false, scale: 1.0f, useFp16TensorCore: true);
-                inf.LinearGemm(GgufType.F16, dUp, mid, ctx.DummySlice, yF32, (uint)m, (uint)outC, (uint)r, hasBias: false, accumulate: true, scale: _loraScale, useFp16TensorCore: true);
+                inf.LinearGemm(GgufType.F16, dUp, mid, ctx.DummySlice, yF32, (uint)m, (uint)outC, (uint)r, hasBias: false, accumulate: true, scale: 1.0f, useFp16TensorCore: true);
             }
         }
 
@@ -372,7 +376,7 @@ public sealed unsafe partial class WanInfiniteTalkDiT
 
             // Fill time-dependent AdaLN modulation slice (first 6 * Dim floats)
             var modSpan = new Span<float>((void*)((byte*)curSlab.ContentsPtr + L.OffMod), 6 * Dim);
-            for (int i = 0; i < 6 * Dim; i++) modSpan[i] = blk.Modulation[i] + timeE0[i];
+            for (int i = 0; i < 6 * Dim; i++) modSpan[i] = blk.EffectiveModulation[i] + timeE0[i];
 
             MetalBufferSlice mShift0 = curSlab.SubSlice((nuint)L.OffMod, sliceF32);
             MetalBufferSlice mScale0 = curSlab.SubSlice((nuint)L.OffMod + sliceF32, sliceF32);
@@ -386,9 +390,9 @@ public sealed unsafe partial class WanInfiniteTalkDiT
             {
                 if (b == 0)
                 {
-                    wan.FloatToHalf(_mAudio, _mAudio16, totalAudioTokens * AudioOutDim);
+                    if (hasAudio) wan.FloatToHalf(_mAudio, _mAudio16, totalAudioTokens * AudioOutDim);
                     wan.FloatToHalf(_mTxt, _mTxtH, txtLen * Dim);
-                    wan.FloatToHalf(_mImg, _mImgH, imgLen * Dim);
+                    if (hasClip) wan.FloatToHalf(_mImg, _mImgH, imgLen * Dim);
                 }
 
                 // 1. Self-Attention
@@ -442,46 +446,52 @@ public sealed unsafe partial class WanInfiniteTalkDiT
                 wan.FloatToHalf(_mVTxt, _mV16, txtLen * Dim);
                 wan.AttentionCrossFlashF16(_mX16, _mK16, _mV16, _mY, NumHeads, HeadDim, totalTokens, txtLen, 1, scale);
 
-                bool canHalfImg = inf.HasMppMatMul && imgLen >= 16 && (Dim & 255) == 0;
-                MetalLinear(blk.CrossKImg, curSlab, L.OffCrossKImg_W, L.OffCrossKImg_B, L.OffCrossKImg_LD, L.OffCrossKImg_LU, _mImg, _mImgH, _mKImg, imgLen, Dim, Dim, canHalfImg);
-                MetalLinear(blk.CrossVImg, curSlab, L.OffCrossVImg_W, L.OffCrossVImg_B, L.OffCrossVImg_LD, L.OffCrossVImg_LU, _mImg, _mImgH, _mVImg, imgLen, Dim, Dim, canHalfImg);
-                wan.RmsNorm(_mKImg, curSlab.SubSlice((nuint)L.OffCrossNormKImg, sliceF32), imgLen, Dim);
-                wan.FloatToHalf(_mKImg, _mK16, imgLen * Dim);
-                wan.FloatToHalf(_mVImg, _mV16, imgLen * Dim);
-                wan.AttentionCrossFlashF16(_mX16, _mK16, _mV16, _mTmp, totalTokens == 0 ? 1 : NumHeads, HeadDim, totalTokens, imgLen, 1, scale);
-                wan.VecAdd(_mY, _mTmp, totalTokens * Dim);
+                if (hasClip && blk.CrossKImg != null && blk.CrossVImg != null)
+                {
+                    bool canHalfImg = inf.HasMppMatMul && imgLen >= 16 && (Dim & 255) == 0;
+                    MetalLinear(blk.CrossKImg, curSlab, L.OffCrossKImg_W, L.OffCrossKImg_B, L.OffCrossKImg_LD, L.OffCrossKImg_LU, _mImg, _mImgH, _mKImg, imgLen, Dim, Dim, canHalfImg);
+                    MetalLinear(blk.CrossVImg, curSlab, L.OffCrossVImg_W, L.OffCrossVImg_B, L.OffCrossVImg_LD, L.OffCrossVImg_LU, _mImg, _mImgH, _mVImg, imgLen, Dim, Dim, canHalfImg);
+                    wan.RmsNorm(_mKImg, curSlab.SubSlice((nuint)L.OffCrossNormKImg, sliceF32), imgLen, Dim);
+                    wan.FloatToHalf(_mKImg, _mK16, imgLen * Dim);
+                    wan.FloatToHalf(_mVImg, _mV16, imgLen * Dim);
+                    wan.AttentionCrossFlashF16(_mX16, _mK16, _mV16, _mTmp, totalTokens == 0 ? 1 : NumHeads, HeadDim, totalTokens, imgLen, 1, scale);
+                    wan.VecAdd(_mY, _mTmp, totalTokens * Dim);
+                }
 
                 wan.FloatToHalf(_mY, _mX16, totalTokens * Dim);
                 MetalLinear(blk.CrossO, curSlab, L.OffCrossO_W, L.OffCrossO_B, L.OffCrossO_LD, L.OffCrossO_LU, _mY, _mX16, _mTmp, totalTokens, Dim, Dim, canHalfDim);
                 wan.VecAdd(_mX, _mTmp, totalTokens * Dim);
 
                 // 3. InfiniteTalk SingleStreamMutiAttention (Audio + L-RoPE)
-                wan.LayerNormAffine(_mX, _mY, curSlab.SubSlice((nuint)L.OffNormXW, sliceF32), curSlab.SubSlice((nuint)L.OffNormXB, sliceF32), totalTokens, Dim);
-                wan.FloatToHalf(_mY, _mX16, totalTokens * Dim);
-                MetalLinear(blk.AudioQ, curSlab, L.OffAudioQ_W, L.OffAudioQ_B, -1, -1, _mY, _mX16, _mTmp, totalTokens, Dim, Dim, canHalfDim);
-
-                int halfKvBytes = blk.AudioKv.Weight.ByteLength / 2;
-                int halfBiasBytes = (blk.AudioKv.EffectiveBias.Length / 2) * sizeof(float);
-                bool kvHasBias = halfBiasBytes > 0;
-                MetalBufferSlice akW = curSlab.SubSlice((nuint)L.OffAudioK_W, (nuint)halfKvBytes);
-                MetalBufferSlice avW = curSlab.SubSlice((nuint)L.OffAudioV_W, (nuint)halfKvBytes);
-                MetalBufferSlice akB = kvHasBias ? curSlab.SubSlice((nuint)L.OffAudioK_B, (nuint)halfBiasBytes) : ctx.DummySlice;
-                MetalBufferSlice avB = kvHasBias ? curSlab.SubSlice((nuint)L.OffAudioV_B, (nuint)halfBiasBytes) : ctx.DummySlice;
-                inf.LinearGemm(blk.AudioKv.Weight.QuantType, akW, _mAudio, akB, _mAudioK, (uint)totalAudioTokens, (uint)Dim, (uint)AudioOutDim, kvHasBias, useFp16TensorCore: true);
-                inf.LinearGemm(blk.AudioKv.Weight.QuantType, avW, _mAudio, avB, _mAudioV, (uint)totalAudioTokens, (uint)Dim, (uint)AudioOutDim, kvHasBias, useFp16TensorCore: true);
-                if (useLRoPE)
+                if (hasAudio && blk.AudioQ != null && blk.AudioKv != null && blk.AudioProj != null)
                 {
-                    wan.Rope1DPositions(_mAudioK, _mAudioPos, totalAudioTokens, NumHeads, HeadDim, audioTokPerFrame, 10000.0f);
-                    wan.Rope1DPositions(_mTmp, _mVisualPos, totalTokens, NumHeads, HeadDim, totalTokens, 10000.0f);
-                }
-                wan.FloatToHalf(_mAudioK, _mAudioK16, totalAudioTokens * Dim);
-                wan.FloatToHalf(_mAudioV, _mAudioV16, totalAudioTokens * Dim);
-                wan.FloatToHalf(_mTmp, _mX16, totalTokens * Dim);
-                wan.AttentionCrossFlashF16(_mX16, _mAudioK16, _mAudioV16, _mY, NumHeads, HeadDim, spatialTokens, audioTokPerFrame, latentT, scale);
+                    wan.LayerNormAffine(_mX, _mY, curSlab.SubSlice((nuint)L.OffNormXW, sliceF32), curSlab.SubSlice((nuint)L.OffNormXB, sliceF32), totalTokens, Dim);
+                    wan.FloatToHalf(_mY, _mX16, totalTokens * Dim);
+                    MetalLinear(blk.AudioQ, curSlab, L.OffAudioQ_W, L.OffAudioQ_B, -1, -1, _mY, _mX16, _mTmp, totalTokens, Dim, Dim, canHalfDim);
 
-                wan.FloatToHalf(_mY, _mX16, totalTokens * Dim);
-                MetalLinear(blk.AudioProj, curSlab, L.OffAudioProj_W, L.OffAudioProj_B, -1, -1, _mY, _mX16, _mTmp, totalTokens, Dim, Dim, canHalfDim);
-                wan.VecAdd(_mX, _mTmp, totalTokens * Dim);
+                    int halfKvBytes = blk.AudioKv.Weight.ByteLength / 2;
+                    int halfBiasBytes = (blk.AudioKv.EffectiveBias.Length / 2) * sizeof(float);
+                    bool kvHasBias = halfBiasBytes > 0;
+                    MetalBufferSlice akW = curSlab.SubSlice((nuint)L.OffAudioK_W, (nuint)halfKvBytes);
+                    MetalBufferSlice avW = curSlab.SubSlice((nuint)L.OffAudioV_W, (nuint)halfKvBytes);
+                    MetalBufferSlice akB = kvHasBias ? curSlab.SubSlice((nuint)L.OffAudioK_B, (nuint)halfBiasBytes) : ctx.DummySlice;
+                    MetalBufferSlice avB = kvHasBias ? curSlab.SubSlice((nuint)L.OffAudioV_B, (nuint)halfBiasBytes) : ctx.DummySlice;
+                    inf.LinearGemm(blk.AudioKv.Weight.QuantType, akW, _mAudio, akB, _mAudioK, (uint)totalAudioTokens, (uint)Dim, (uint)AudioOutDim, kvHasBias, useFp16TensorCore: true);
+                    inf.LinearGemm(blk.AudioKv.Weight.QuantType, avW, _mAudio, avB, _mAudioV, (uint)totalAudioTokens, (uint)Dim, (uint)AudioOutDim, kvHasBias, useFp16TensorCore: true);
+                    if (useLRoPE)
+                    {
+                        wan.Rope1DPositions(_mAudioK, _mAudioPos, totalAudioTokens, NumHeads, HeadDim, audioTokPerFrame, 10000.0f);
+                        wan.Rope1DPositions(_mTmp, _mVisualPos, totalTokens, NumHeads, HeadDim, totalTokens, 10000.0f);
+                    }
+                    wan.FloatToHalf(_mAudioK, _mAudioK16, totalAudioTokens * Dim);
+                    wan.FloatToHalf(_mAudioV, _mAudioV16, totalAudioTokens * Dim);
+                    wan.FloatToHalf(_mTmp, _mX16, totalTokens * Dim);
+                    wan.AttentionCrossFlashF16(_mX16, _mAudioK16, _mAudioV16, _mY, NumHeads, HeadDim, spatialTokens, audioTokPerFrame, latentT, scale);
+
+                    wan.FloatToHalf(_mY, _mX16, totalTokens * Dim);
+                    MetalLinear(blk.AudioProj, curSlab, L.OffAudioProj_W, L.OffAudioProj_B, -1, -1, _mY, _mX16, _mTmp, totalTokens, Dim, Dim, canHalfDim);
+                    wan.VecAdd(_mX, _mTmp, totalTokens * Dim);
+                }
 
                 // 4. Token-Tiled FFN (4096 tokens/tile)
                 for (int t0 = 0; t0 < totalTokens; t0 += FfnTileTokens)

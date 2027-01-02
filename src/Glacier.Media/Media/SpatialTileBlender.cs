@@ -25,8 +25,10 @@ public static class SpatialTileBlender
     /// <summary>
     /// Computes overlapping 1D tile intervals covering <c>[0, totalLength)</c> with each tile
     /// bounded by <paramref name="maxTileLength"/> and adjacent overlaps at least <paramref name="minOverlap"/>.
+    /// When <paramref name="alignMultiple"/> &gt; 1, tile lengths and interior starts are aligned so
+    /// vectorized/MMA GPU kernels never observe odd or unaligned tile dimensions.
     /// </summary>
-    public static TileSlice[] ComputeTileSlices(int totalLength, int maxTileLength, int minOverlap)
+    public static TileSlice[] ComputeTileSlices(int totalLength, int maxTileLength, int minOverlap, int alignMultiple = 1)
     {
         if (totalLength <= 0)
             throw new ArgumentOutOfRangeException(nameof(totalLength));
@@ -34,6 +36,8 @@ public static class SpatialTileBlender
             throw new ArgumentOutOfRangeException(nameof(maxTileLength));
         if (minOverlap < 0)
             throw new ArgumentOutOfRangeException(nameof(minOverlap));
+        if (alignMultiple <= 0)
+            throw new ArgumentOutOfRangeException(nameof(alignMultiple));
 
         if (totalLength <= maxTileLength)
             return [new TileSlice(0, totalLength, 0, 0)];
@@ -47,6 +51,15 @@ public static class SpatialTileBlender
         int tileLen = Math.Min(
             maxTileLength,
             (int)MathF.Ceiling((float)(totalLength + (numTiles - 1) * clampedOverlap) / numTiles));
+        if (alignMultiple > 1 && totalLength >= alignMultiple)
+        {
+            int maxAligned = (maxTileLength / alignMultiple) * alignMultiple;
+            if (maxAligned >= alignMultiple)
+            {
+                int roundedUp = ((tileLen + alignMultiple - 1) / alignMultiple) * alignMultiple;
+                tileLen = Math.Min(maxAligned, roundedUp);
+            }
+        }
         tileLen = Math.Clamp(tileLen, 1, totalLength);
 
         int[] starts = new int[numTiles];
@@ -58,6 +71,11 @@ public static class SpatialTileBlender
             int start = (i == numTiles - 1)
                 ? totalLength - tileLen
                 : (int)Math.Round(i * stride, MidpointRounding.AwayFromZero);
+            if (alignMultiple > 1 && i > 0 && i < numTiles - 1 && (totalLength % alignMultiple) == 0)
+            {
+                start = (int)Math.Round((double)start / alignMultiple, MidpointRounding.AwayFromZero) * alignMultiple;
+                start = Math.Clamp(start, 0, Math.Max(0, totalLength - tileLen));
+            }
             start = Math.Clamp(start, 0, Math.Max(0, totalLength - 1));
             int len = Math.Min(tileLen, totalLength - start);
             starts[i] = start;
