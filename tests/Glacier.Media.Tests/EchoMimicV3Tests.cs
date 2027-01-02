@@ -424,7 +424,7 @@ public sealed class EchoMimicV3Tests
         Assert.True(cpu.TeaCacheSkipCount >= 4, $"Expected TeaCache to skip redundant steps after warmup, got {cpu.TeaCacheSkipCount}");
     }
 
-    private static void WriteSyntheticWanVaeSafetensors(string path, bool includeEncoder, bool includeDecoder)
+    internal static void WriteSyntheticWanVaeSafetensors(string path, bool includeEncoder, bool includeDecoder)
     {
         var rng = new Random(555);
         float[] Rand(int n, float s = 0.04f) { var a = new float[n]; for (int i = 0; i < n; i++) a[i] = (float)(rng.NextDouble() * 2 - 1) * s; return a; }

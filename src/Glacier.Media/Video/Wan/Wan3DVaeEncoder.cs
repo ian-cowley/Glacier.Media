@@ -218,6 +218,10 @@ public unsafe sealed partial class Wan3DVaeEncoder : IDisposable
         {
             return EncodePlanarVideoGpu(planarFrames, width, height, temporalLatentFrames, latentH, latentW);
         }
+        if (IsMetalAccelerated)
+        {
+            return EncodePlanarVideoMetal(planarFrames, width, height, temporalLatentFrames, latentH, latentW);
+        }
 
         int planarLen = checked(3 * height * width);
         int latentFrameFloats = LatentChannels * latentH * latentW;
@@ -936,6 +940,7 @@ public unsafe sealed partial class Wan3DVaeEncoder : IDisposable
         {
             _disposed = true;
             DisposeGpuResources();
+            DisposeMetal();
             _tensorCache.Clear();
             if (_ownsWeights)
             {

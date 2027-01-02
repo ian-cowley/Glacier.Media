@@ -516,18 +516,23 @@ internal sealed unsafe class Ltx2MetalKernels : IDisposable
                 l_i = l_i * alpha + l_tile;
                 m_i = m_new;
 
-                #pragma unroll
-                for (uint d = 0u; d < NT; ++d) {
-                    accO[d].thread_elements()[0] *= alphaH;
-                    accO[d].thread_elements()[1] *= alphaH;
-                }
-                #pragma unroll
-                for (uint j = 0u; j < NJ; ++j) {
+                bool skipPv = simd_all((m_tile < m_new - 14.0f) && (l_tile < 1e-3f));
+                if (!skipPv || alphaH != half(1.0h)) {
                     #pragma unroll
                     for (uint d = 0u; d < NT; ++d) {
-                        simdgroup_matrix<half, 8, 8> fragV;
-                        simdgroup_load(fragV, &sV[j * 8u * HD + d * 8u], HD);
-                        simdgroup_multiply_accumulate(accO[d], fragP[j], fragV, accO[d]);
+                        accO[d].thread_elements()[0] *= alphaH;
+                        accO[d].thread_elements()[1] *= alphaH;
+                    }
+                }
+                if (!skipPv) {
+                    #pragma unroll
+                    for (uint j = 0u; j < NJ; ++j) {
+                        #pragma unroll
+                        for (uint d = 0u; d < NT; ++d) {
+                            simdgroup_matrix<half, 8, 8> fragV;
+                            simdgroup_load(fragV, &sV[j * 8u * HD + d * 8u], HD);
+                            simdgroup_multiply_accumulate(accO[d], fragP[j], fragV, accO[d]);
+                        }
                     }
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);

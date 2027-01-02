@@ -2,6 +2,15 @@
 
 All notable changes to `Glacier.Media` are documented here.
 
+## v1.17.2 (2027-01-02)
+
+- **Apple Silicon Metal Backend for Wan 2.1 (`WanMetalKernels`, `WanInfiniteTalkDiT.Metal`, `WanAudioDiT.Metal`, `Wan3DVaeDecoder.Metal`, `Wan3DVaeEncoder.Metal`):**
+  - Added runtime-compiled MSL 3.1/4 suite (`<= 32 KiB` TG memory, zero Apple dylibs on Windows/Linux) with `simdgroup_matrix` FlashAttention-2, warp `PV-skip`, `SpargeAttn`, batched cross-attn, online-softmax `RefAttnMap` + `LRoPE`, fused `RMSNorm+RoPE3D`, `Wan3DVae` NHWC Conv3D tap, and asymmetric stride-2 Conv2D.
+  - Added memory-guarded, watchdog-safe Apple Metal execution across `InfiniteTalk` (UMA residency with `>= 2 GiB` margin, 1 block/command buffer), `EchoMimicV3` single/multi-speaker (1 block/command buffer), `Wan3DVaeDecoder` (tiled `64->32` fallback, exact 3x `Conv2d1x1` `time_conv`, per-stage batch commits), and `Wan3DVaeEncoder` (per-stage batch commits).
+- **LTX-2 Metal Safety & Attention Upgrades (`Ltx2DiT.Metal`, `Ltx2MetalKernels`):** Guarded `TryCreateBufferNoCopy` with `ctx.CanAllocate`, logged memory telemetry, capped HD (`vTokens >= 2048`) command buffers to 1 block (`<= 4` otherwise), and added simdgroup-uniform warp `PV-skip` to `run_flash_attn_exact_f16tc`.
+- Verified live on Apple M6 Metal 4 (`WanMetalParityTests 5/5` all `cos=1.000000`, `Wan3DVaeDecoder maxByteDiff=1`, `Ltx2ConnectorsAndAudioGpuTests 3/3`, `0` warnings) and Windows (`46/46` passed).
+- Aligned `Glacier.Inference` package dependency (`1.19.9` -> `1.19.10`).
+
 ## v1.17.1 (2027-01-02)
 
 - **`1.39x–1.45x` End-to-End `InfiniteTalk 14B` Speedup (`8.76 s`, `219f`, `832x480`):** RTX 4060 (`6-step, shift=7.0`) `35m 40s -> 25m 36s` (`vaeEnc 57.7 -> 32.4 s`, `dit 1,887.0 -> 1,363.5 s`, `vaeDec 159.3 -> 115.8 s`, `pcieWait=0 ms`); Beast RTX 3060 (`8-step, shift=5.0`) `51m 05s -> 35m 21s` (`vaeEnc 177.0 -> 31.9 s`, `dit 2,632.7 -> 1,943.0 s`, `vaeDec 218.3 -> 119.8 s`, `pcieWait=0 ms`).

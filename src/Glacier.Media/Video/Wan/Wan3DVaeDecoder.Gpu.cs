@@ -38,10 +38,10 @@ public unsafe sealed partial class Wan3DVaeDecoder
     private readonly Dictionary<string, IntPtr> _gpuConv2dTapF16 = new(StringComparer.Ordinal);
     private readonly Dictionary<string, (IntPtr W0, IntPtr W1, IntPtr W2)> _gpuDeinterleavedTapF16 = new(StringComparer.Ordinal);
 
-    public bool IsGpuAccelerated => _gpu != null;
+    public bool IsGpuAccelerated => _gpu != null || IsMetalAccelerated;
     public bool IsFp16TensorCoreEnabled => _gpu != null && UseFp16TensorCore;
-    public string? GpuDeviceName => _gpu?.DeviceName;
-    public string ActiveBackend => _gpu != null ? _gpu.ActiveBackend : "Cpu";
+    public string? GpuDeviceName => _gpu?.DeviceName ?? _metalCtx?.DeviceName;
+    public string ActiveBackend => _gpu != null ? _gpu.ActiveBackend : (IsMetalAccelerated ? "Metal" : "Cpu");
 
     /// <summary>
     /// Maximum latent spatial tile edge (in latent cells, 8 pixels/cell) for automatic GPU spatial-temporal
@@ -64,7 +64,10 @@ public unsafe sealed partial class Wan3DVaeDecoder
 
         MediaGpuRuntime? runtime = MediaGpuRuntime.TryAcquire(devicePreference);
         if (runtime == null)
+        {
+            TryInitMetal(devicePreference);
             return;
+        }
 
         try
         {

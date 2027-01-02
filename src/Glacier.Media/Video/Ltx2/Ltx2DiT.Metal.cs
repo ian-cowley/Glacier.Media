@@ -200,10 +200,15 @@ public sealed unsafe partial class Ltx2DiT
                 ulong alignedEnd = checked(endAddr + pageSize - 1UL) & mask;
                 ulong alignedLen = alignedEnd - alignedStart;
                 if (alignedLen <= ctx.MaxBufferLength &&
+                    ctx.CanAllocate((nuint)alignedLen, out string? noCopyDeny) &&
                     ctx.TryCreateBufferNoCopy((IntPtr)alignedStart, (nuint)alignedLen, out MetalBufferSlice mapped))
                 {
                     mmapSlabs = mapped;
                     mmapAlignedBase = alignedStart;
+                }
+                else
+                {
+                    GlacierDiagnostics.LogInformation($"[Ltx2DiT] Skipping zero-copy mmap slab ({alignedLen / (1024.0 * 1024.0):F1} MiB); using 2-slot streaming. ({ctx.GetMemoryTelemetrySummary()})");
                 }
             }
 
@@ -213,7 +218,7 @@ public sealed unsafe partial class Ltx2DiT
             _metalInf = inf;
             _metalLtx = ltx;
             _metalRopeUploaded = false;
-            GlacierDiagnostics.LogInformation($"[Ltx2DiT] Using Apple Metal UMA on {ctx.DeviceName} ({ctx.ArchString}, Metal4={ctx.SupportsMetal4}, ZeroCopyMmap={_metalZeroCopyMmap}).");
+            GlacierDiagnostics.LogInformation($"[Ltx2DiT] Using Apple Metal UMA on {ctx.DeviceName} ({ctx.ArchString}, Metal4={ctx.SupportsMetal4}, ZeroCopyMmap={_metalZeroCopyMmap}; {ctx.GetMemoryTelemetrySummary()}).");
         }
         catch (Exception ex)
         {
@@ -538,9 +543,11 @@ public sealed unsafe partial class Ltx2DiT
                         ws.VCaModCleanAll.SubSlice((nuint)b * vCaStride, vCaStride));
             }
 
-            // Flush every 4 blocks for large 19B models so no single MTLCommandBuffer hits macOS
-            // GPU watchdog timeouts while keeping command-buffer overhead negligible (~0.01%).
-            int blocksPerBatch = (Config.NumLayers >= 16 && BlockLayout.TotalBytes >= 16 * 1024 * 1024) ? 4 : Config.NumLayers;
+            // Flush 1 block at a time for HD (vTokens >= 2048), or <= 4 blocks otherwise, so no single
+            // MTLCommandBuffer trips the macOS GPU watchdog timer.
+            int blocksPerBatch = vTokens >= 2048
+                ? 1
+                : (Config.NumLayers >= 16 && BlockLayout.TotalBytes >= 16 * 1024 * 1024) ? 4 : Math.Min(4, Config.NumLayers);
             for (int b0 = 0; b0 < Config.NumLayers; b0 += blocksPerBatch)
             {
                 int bEnd = Math.Min(Config.NumLayers, b0 + blocksPerBatch);

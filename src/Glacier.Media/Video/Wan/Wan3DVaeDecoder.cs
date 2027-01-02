@@ -161,6 +161,17 @@ public unsafe sealed partial class Wan3DVaeDecoder : IDisposable
                 GlacierDiagnostics.LogWarning($"[Wan3DVaeDecoder] GPU decode failed [{ex.GetType().Name}]: {ex.Message}. Falling back to CPU SIMD.", ex);
             }
         }
+        else if (IsMetalAccelerated)
+        {
+            try
+            {
+                return DecodeVideoMetal(spatioTemporalLatents, temporalLatentFrames, targetFrames, latentH, latentW);
+            }
+            catch (Exception ex)
+            {
+                GlacierDiagnostics.LogWarning($"[Wan3DVaeDecoder] Metal decode failed [{ex.GetType().Name}]: {ex.Message}. Falling back to CPU SIMD.", ex);
+            }
+        }
 
         return DecodeVideoCpu(spatioTemporalLatents, temporalLatentFrames, targetFrames, latentH, latentW);
     }
@@ -691,6 +702,7 @@ public unsafe sealed partial class Wan3DVaeDecoder : IDisposable
         {
             _disposed = true;
             DisposeGpuResources();
+            DisposeMetal();
             _tensorCache.Clear();
             _weights.Dispose();
         }
