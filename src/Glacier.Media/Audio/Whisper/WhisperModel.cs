@@ -613,6 +613,95 @@ public sealed unsafe class WhisperModel : IDisposable
     }
 
     /// <summary>
+    /// Runs the Whisper audio encoder and returns every layer's hidden state matching Hugging Face
+    /// <c>WhisperEncoder(output_hidden_states=True).hidden_states</c>: index <c>0</c> is the post-positional-embedding
+    /// input, indices <c>1..EncoderLayers-1</c> follow each encoder block, and index <c>EncoderLayers</c> is the
+    /// final LayerNorm output (identical to <see cref="Encode"/>'s <see cref="WhisperEncoderOutput.HiddenStates"/>).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    public (float[][] HiddenStates, int EncLen) EncodeAllHiddenStates(ReadOnlySpan<float> melChannelFirst, int melFrames)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (melFrames <= 0)
+            throw new ArgumentOutOfRangeException(nameof(melFrames), "Mel frame count must be positive.");
+
+        int d = Config.DModel;
+        int nMels = Config.NumMelBins;
+        int encFfn = Config.EncoderFfnDim;
+        int heads = Config.EncoderAttentionHeads;
+        int headDim = Config.EncoderHeadDim;
+        float eps = Config.LayerNormEps;
+        float scale = 1.0f / MathF.Sqrt(headDim);
+
+        // 1. Conv1d stem: [nMels, melFrames] -> [d, melFrames] -> stride-2 -> [d, encLen]
+        using var c1Buf = AudioScratchPool.Rent(d * melFrames);
+        KittenTensorOps.Conv1D(melChannelFirst, _conv1W, _conv1B, c1Buf.Span, nMels, d, melFrames, kernelSize: 3, padding: 1, stride: 1);
+        SimdAudioMath.GeluInPlace(c1Buf.Span);
+
+        int rawEncLen = (melFrames + 2 - 3) / 2 + 1;
+        if (rawEncLen <= 0) rawEncLen = 1;
+        using var c2Buf = AudioScratchPool.Rent(d * rawEncLen);
+        KittenTensorOps.Conv1D(c1Buf.ReadOnlySpan, _conv2W, _conv2B, c2Buf.Span, d, d, melFrames, kernelSize: 3, padding: 1, stride: 2);
+        SimdAudioMath.GeluInPlace(c2Buf.Span);
+
+        int encLen = Math.Min(rawEncLen, Config.MaxSourcePositions);
+        float[] x = new float[encLen * d];
+        Span<float> c2Span = c2Buf.Span;
+
+        for (int t = 0; t < encLen; t++)
+        {
+            int rowBase = t * d;
+            for (int c = 0; c < d; c++)
+                x[rowBase + c] = c2Span[c * rawEncLen + t] + _encPosEmb[rowBase + c];
+        }
+
+        int numStates = _encLayers.Length + 1;
+        var states = new float[numStates][];
+        states[0] = (float[])x.Clone();
+
+        // 2. Encoder Transformer layers
+        using var normBuf = AudioScratchPool.Rent(encLen * d);
+        using var qBuf = AudioScratchPool.Rent(encLen * d);
+        using var kBuf = AudioScratchPool.Rent(encLen * d);
+        using var vBuf = AudioScratchPool.Rent(encLen * d);
+        using var ctxBuf = AudioScratchPool.Rent(encLen * d);
+        using var outBuf = AudioScratchPool.Rent(encLen * d);
+        using var ffnBuf = AudioScratchPool.Rent(encLen * encFfn);
+
+        for (int l = 0; l < _encLayers.Length; l++)
+        {
+            var blk = _encLayers[l];
+            KittenTensorOps.LayerNorm(x, blk.AttnLnW, blk.AttnLnB, normBuf.Span, encLen, d, eps);
+
+            blk.QProj.Forward(normBuf.ReadOnlySpan, qBuf.Span, encLen);
+            blk.KProj.Forward(normBuf.ReadOnlySpan, kBuf.Span, encLen);
+            blk.VProj.Forward(normBuf.ReadOnlySpan, vBuf.Span, encLen);
+
+            MultiHeadAttentionBatch(
+                qBuf.ReadOnlySpan, kBuf.ReadOnlySpan, vBuf.ReadOnlySpan, ctxBuf.Span,
+                qLen: encLen, kvLen: encLen, dModel: d, numHeads: heads, scale: scale, causal: false);
+
+            blk.OutProj.Forward(ctxBuf.ReadOnlySpan, outBuf.Span, encLen);
+            SimdAudioMath.AddInPlace(x, outBuf.ReadOnlySpan);
+
+            KittenTensorOps.LayerNorm(x, blk.MlpLnW, blk.MlpLnB, normBuf.Span, encLen, d, eps);
+            blk.Fc1.Forward(normBuf.ReadOnlySpan, ffnBuf.Span, encLen);
+            SimdAudioMath.GeluInPlace(ffnBuf.Span);
+            blk.Fc2.Forward(ffnBuf.ReadOnlySpan, outBuf.Span, encLen);
+            SimdAudioMath.AddInPlace(x, outBuf.ReadOnlySpan);
+
+            if (l < _encLayers.Length - 1)
+                states[l + 1] = (float[])x.Clone();
+        }
+
+        // 3. Final Encoder LayerNorm -> final hidden state matches Encode() output bit-for-bit
+        KittenTensorOps.LayerNorm(x, _encLnW, _encLnB, x, encLen, d, eps);
+        states[_encLayers.Length] = x;
+
+        return (states, encLen);
+    }
+
+    /// <summary>
     /// Executes one incremental cached decoder step for <paramref name="tokenId"/>, updating <paramref name="cache"/>
     /// in place and writing next-token logits <c>[VocabSize]</c> into <paramref name="outLogits"/>.
     /// Optionally records head-averaged cross-attention probabilities over encoder frames for AlignAtt streaming.

@@ -28,6 +28,9 @@ public sealed unsafe class FluxT5Encoder : IPromptConditioningProvider
     private readonly Dictionary<string, int> _pieceToId;
     private readonly float[] _pieceScores;
     private readonly int _vocabSize;
+    private readonly int _eosTokenId;
+    private readonly int _unkTokenId;
+    private readonly int _padTokenId;
     private readonly GgufTensorInfo _tokenEmbd;
     private readonly GgufTensorInfo _outputNorm;
     private readonly GgufTensorInfo _relBias;
@@ -38,6 +41,7 @@ public sealed unsafe class FluxT5Encoder : IPromptConditioningProvider
     private readonly int _headDim;
     private readonly int _numLayers;
     private readonly int _numRelBiasBuckets;
+    private readonly bool _hasPerLayerRelBias;
     private bool _disposed;
 
     public int EmbeddingDim => _hiddenDim;
@@ -45,6 +49,7 @@ public sealed unsafe class FluxT5Encoder : IPromptConditioningProvider
     public int LayerCount => _numLayers;
     public int HeadCount => _numHeads;
     public int FeedForwardDim => _intermediateDim;
+    public bool HasPerLayerRelativeBias => _hasPerLayerRelBias;
     internal int LastEncodedActiveTokenCount { get; private set; }
 
     private sealed class LayerWeights
@@ -54,6 +59,7 @@ public sealed unsafe class FluxT5Encoder : IPromptConditioningProvider
         public GgufTensorInfo AttnK = null!;
         public GgufTensorInfo AttnV = null!;
         public GgufTensorInfo AttnO = null!;
+        public GgufTensorInfo? RelBias;
         public GgufTensorInfo FfnNorm = null!;
         public GgufTensorInfo FfnGate = null!;
         public GgufTensorInfo FfnUp = null!;
@@ -83,6 +89,10 @@ public sealed unsafe class FluxT5Encoder : IPromptConditioningProvider
             }
         }
 
+        _eosTokenId = ReadOptionalTokenId(_gguf, "tokenizer.ggml.eos_token_id", defaultId: 1, _vocabSize);
+        _unkTokenId = ReadOptionalTokenId(_gguf, "tokenizer.ggml.unknown_token_id", defaultId: 2, _vocabSize);
+        _padTokenId = ReadOptionalTokenId(_gguf, "tokenizer.ggml.padding_token_id", defaultId: 0, _vocabSize);
+
         // 2. Load Embeddings and Normalization
         _tokenEmbd = _gguf.Tensors["token_embd.weight"];
         _outputNorm = _gguf.Tensors["enc.output_norm.weight"];
@@ -90,11 +100,16 @@ public sealed unsafe class FluxT5Encoder : IPromptConditioningProvider
 
         // 3. Discover available Transformer Encoder Layers (24 on standard T5-XXL, fewer supported for synthetic test GGUFs)
         var layerList = new List<LayerWeights>(NumLayers);
+        bool hasPerLayerRelBias = false;
         for (int l = 0; l < NumLayers; l++)
         {
             string prefix = $"enc.blk.{l}.";
             if (!_gguf.Tensors.ContainsKey(prefix + "attn_norm.weight"))
                 break;
+
+            GgufTensorInfo? layerRelBias = _gguf.Tensors.TryGetValue(prefix + "attn_rel_b.weight", out var rb) ? rb : null;
+            if (l > 0 && layerRelBias != null)
+                hasPerLayerRelBias = true;
 
             layerList.Add(new LayerWeights
             {
@@ -103,6 +118,7 @@ public sealed unsafe class FluxT5Encoder : IPromptConditioningProvider
                 AttnK = _gguf.Tensors[prefix + "attn_k.weight"],
                 AttnV = _gguf.Tensors[prefix + "attn_v.weight"],
                 AttnO = _gguf.Tensors[prefix + "attn_o.weight"],
+                RelBias = layerRelBias,
                 FfnNorm = _gguf.Tensors[prefix + "ffn_norm.weight"],
                 FfnGate = _gguf.Tensors[prefix + "ffn_gate.weight"],
                 FfnUp = _gguf.Tensors[prefix + "ffn_up.weight"],
@@ -115,6 +131,7 @@ public sealed unsafe class FluxT5Encoder : IPromptConditioningProvider
 
         _layers = layerList.ToArray();
         _numLayers = _layers.Length;
+        _hasPerLayerRelBias = hasPerLayerRelBias;
 
         // Infer model dimensions from 2D tensor shapes when present (preserving default T5-XXL constants
         // for 1-element mock GGUFs used in tokenizer unit tests).
@@ -167,7 +184,8 @@ public sealed unsafe class FluxT5Encoder : IPromptConditioningProvider
         if (string.IsNullOrWhiteSpace(cleaned))
         {
             var res = new int[maxTokens];
-            res[0] = 1; // EOS only
+            if (_padTokenId != 0) Array.Fill(res, _padTokenId);
+            res[0] = _eosTokenId; // EOS only
             return (res, 1);
         }
 
@@ -221,7 +239,7 @@ public sealed unsafe class FluxT5Encoder : IPromptConditioningProvider
                 if (bestToken[i + 1] == -1)
                 {
                     bestScore[i + 1] = bestScore[i] - 100.0f;
-                    bestToken[i + 1] = 2; // <unk>
+                    bestToken[i + 1] = _unkTokenId; // <unk>
                     bestPrev[i + 1] = i;
                 }
             }
@@ -235,14 +253,15 @@ public sealed unsafe class FluxT5Encoder : IPromptConditioningProvider
                 curr = bestPrev[curr];
             }
 
-            // Write forward up to maxTokens - 1, then append EOS (1); remaining slots are already 0 (PAD)
+            // Write forward up to maxTokens - 1, then append EOS; remaining slots are PAD
             var result = new int[maxTokens];
+            if (_padTokenId != 0) Array.Fill(result, _padTokenId);
             int outIdx = 0;
             for (int i = count - 1; i >= 0 && outIdx < maxTokens - 1; i--)
             {
                 result[outIdx++] = backtrack[i];
             }
-            result[outIdx++] = 1; // EOS
+            result[outIdx++] = _eosTokenId; // EOS
             return (result, outIdx);
         }
         finally
@@ -356,21 +375,10 @@ public sealed unsafe class FluxT5Encoder : IPromptConditioningProvider
             }
 
             // 2. Precompute Relative Position Bias table strictly for [numHeads, validCount, validCount]
-            float* relBiasPtr = (float*)_gguf.GetTensorPointer(_relBias);
+            //    For T5-v1.1 (shared_pos=true), computed once from layer 0.
+            //    For UMT5-XXL (shared_pos=false), recomputed per layer whenever layer.RelBias is present.
             int validSq = validCount * validCount;
-            for (int i = 0; i < validCount; i++)
-            {
-                for (int j = 0; j < validCount; j++)
-                {
-                    int bucket = RelativePositionBucket(j - i, bidirectional: true, numBuckets: numBuckets, maxDistance: 128);
-                    float* bRow = relBiasPtr + (nint)bucket * numHeads;
-                    int pairOff = i * validCount + j;
-                    for (int h = 0; h < numHeads; h++)
-                    {
-                        relBiasTable[h * validSq + pairOff] = bRow[h];
-                    }
-                }
-            }
+            FillRelBiasTable(relBiasTable, _relBias, validCount, numHeads, numBuckets);
 
             // 3. Transformer Encoder Layers
             int validHiddenCount = checked(validCount * hiddenDim);
@@ -379,6 +387,11 @@ public sealed unsafe class FluxT5Encoder : IPromptConditioningProvider
             for (int l = 0; l < _numLayers; l++)
             {
                 var layer = _layers[l];
+
+                if (_hasPerLayerRelBias && l > 0 && layer.RelBias != null)
+                {
+                    FillRelBiasTable(relBiasTable, layer.RelBias, validCount, numHeads, numBuckets);
+                }
 
                 // Pre-Attention RMSNorm (strictly on activeLen tokens)
                 ApplyRMSNorm(hidden, normBuf, layer.AttnNorm, activeLen, hiddenDim);
@@ -681,6 +694,66 @@ public sealed unsafe class FluxT5Encoder : IPromptConditioningProvider
             ret += bucket;
         }
         return ret;
+    }
+
+    private void FillRelBiasTable(float[] relBiasTable, GgufTensorInfo relBiasTensor, int validCount, int numHeads, int numBuckets)
+    {
+        float* relBiasPtr = (float*)_gguf.GetTensorPointer(relBiasTensor);
+        int validSq = validCount * validCount;
+        bool isF32 = relBiasTensor.Type == GgufType.F32;
+        float[]? dequantRow = isF32 ? null : new float[checked(numBuckets * numHeads)];
+        if (dequantRow != null)
+        {
+            byte* raw = _gguf.GetTensorPointer(relBiasTensor);
+            for (int b = 0; b < numBuckets; b++)
+            {
+                fixed (float* dst = dequantRow)
+                {
+                    QuantKernels.ExtractEmbedding(relBiasTensor.Type, raw, b, dst + (nint)b * numHeads, numHeads);
+                }
+            }
+        }
+
+        for (int i = 0; i < validCount; i++)
+        {
+            for (int j = 0; j < validCount; j++)
+            {
+                int bucket = RelativePositionBucket(j - i, bidirectional: true, numBuckets: numBuckets, maxDistance: 128);
+                int pairOff = i * validCount + j;
+                if (isF32)
+                {
+                    float* bRow = relBiasPtr + (nint)bucket * numHeads;
+                    for (int h = 0; h < numHeads; h++)
+                        relBiasTable[h * validSq + pairOff] = bRow[h];
+                }
+                else
+                {
+                    int bOff = bucket * numHeads;
+                    for (int h = 0; h < numHeads; h++)
+                        relBiasTable[h * validSq + pairOff] = dequantRow![bOff + h];
+                }
+            }
+        }
+    }
+
+    private static int ReadOptionalTokenId(GgufFile gguf, string key, int defaultId, int vocabSize)
+    {
+        if (gguf.Metadata.TryGetValue(key, out object? raw) && raw != null)
+        {
+            int id = raw switch
+            {
+                int i => i,
+                uint u => (int)u,
+                long l => (int)l,
+                ulong ul => (int)ul,
+                short s => s,
+                ushort us => us,
+                byte b => b,
+                _ => defaultId
+            };
+            if ((uint)id < (uint)vocabSize) return id;
+        }
+        return (uint)defaultId < (uint)vocabSize ? defaultId : Math.Max(0, vocabSize - 1);
     }
 
     public void Dispose()

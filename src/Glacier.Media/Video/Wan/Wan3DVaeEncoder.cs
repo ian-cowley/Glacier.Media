@@ -16,7 +16,7 @@ using Glacier.Inference.Quant;
 /// <see cref="Wan3DVaeDecoder"/> and <see cref="WanDiT"/>) using causal feature caching, AVX-512/AVX2 SIMD,
 /// <see cref="Glacier.Inference.Quant.QuantKernels.SgemmNT"/>, and pooled scratch buffers.
 /// </summary>
-public unsafe sealed class Wan3DVaeEncoder : IDisposable
+public unsafe sealed partial class Wan3DVaeEncoder : IDisposable
 {
     public const int LatentChannels = 16;
     public const int SpatialScaleFactor = 8;
@@ -28,19 +28,28 @@ public unsafe sealed class Wan3DVaeEncoder : IDisposable
     private bool _disposed;
 
     public Wan3DVaeEncoder(SafetensorsFile weights, bool ownsWeights = true)
+        : this(weights, ownsWeights, MediaDevicePreference.Auto)
+    {
+    }
+
+    public Wan3DVaeEncoder(SafetensorsFile weights, bool ownsWeights, MediaDevicePreference devicePreference)
     {
         ArgumentNullException.ThrowIfNull(weights);
         _weights = weights;
         _ownsWeights = ownsWeights;
+        InitializeGpuRuntime(devicePreference);
     }
 
     public static Wan3DVaeEncoder Open(string safetensorsPath)
+        => Open(safetensorsPath, MediaDevicePreference.Auto);
+
+    public static Wan3DVaeEncoder Open(string safetensorsPath, MediaDevicePreference devicePreference)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(safetensorsPath);
         var sf = SafetensorsFile.Open(safetensorsPath);
         try
         {
-            return new Wan3DVaeEncoder(sf, ownsWeights: true);
+            return new Wan3DVaeEncoder(sf, ownsWeights: true, devicePreference);
         }
         catch
         {
@@ -204,6 +213,11 @@ public unsafe sealed class Wan3DVaeEncoder : IDisposable
         temporalLatentFrames = tLat;
         latentH = lH;
         latentW = lW;
+
+        if (_gpu != null)
+        {
+            return EncodePlanarVideoGpu(planarFrames, width, height, temporalLatentFrames, latentH, latentW);
+        }
 
         int planarLen = checked(3 * height * width);
         int latentFrameFloats = LatentChannels * latentH * latentW;
@@ -921,6 +935,7 @@ public unsafe sealed class Wan3DVaeEncoder : IDisposable
         if (!_disposed)
         {
             _disposed = true;
+            DisposeGpuResources();
             _tensorCache.Clear();
             if (_ownsWeights)
             {
