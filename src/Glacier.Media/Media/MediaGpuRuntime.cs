@@ -58,6 +58,9 @@ public sealed unsafe class MediaGpuRuntime : IDisposable
         public readonly IntPtr FnGemmQ5KMmaQ8;
         public readonly IntPtr FnGemmQ6KMmaQ8;
         public readonly IntPtr FnGemmQ8_0MmaQ8;
+        public readonly IntPtr FnGemmQ4KMmaQ8_128;
+        public readonly IntPtr FnGemmQ5KMmaQ8_128;
+        public readonly IntPtr FnGemmQ8_0MmaQ8_128;
 
         public readonly IntPtr FnGemmQ4KBatch;
         public readonly IntPtr FnGemmQ5KBatch;
@@ -97,6 +100,12 @@ public sealed unsafe class MediaGpuRuntime : IDisposable
             FnGemmQ5KMmaQ8 = TryGetFunction("gemm_q5_k_mma_q8");
             FnGemmQ6KMmaQ8 = TryGetFunction("gemm_q6_k_mma_q8");
             FnGemmQ8_0MmaQ8 = TryGetFunction("gemm_q8_0_mma_q8");
+            bool isCudaSm80Plus = !driver.IsHip && (
+                (driver.ArchString.StartsWith("sm_", StringComparison.OrdinalIgnoreCase) &&
+                 int.TryParse(driver.ArchString.AsSpan(3), out int sm) && sm >= 80));
+            FnGemmQ4KMmaQ8_128 = isCudaSm80Plus ? TryGetFunction("gemm_q4_k_mma_q8_128x128") : IntPtr.Zero;
+            FnGemmQ5KMmaQ8_128 = isCudaSm80Plus ? TryGetFunction("gemm_q5_k_mma_q8_128x128") : IntPtr.Zero;
+            FnGemmQ8_0MmaQ8_128 = isCudaSm80Plus ? TryGetFunction("gemm_q8_0_mma_q8_128x128") : IntPtr.Zero;
 
             FnGemmQ4KBatch = TryGetFunction("gemm_q4_k_batch");
             FnGemmQ5KBatch = TryGetFunction("gemm_q5_k_batch");
@@ -617,17 +626,19 @@ public sealed unsafe class MediaGpuRuntime : IDisposable
 
         if (batchSize >= 16 && batchSize <= 65535 && _backend.IsMmaQ8Available && dQ8Q != IntPtr.Zero && dQ8DS != IntPtr.Zero)
         {
+            bool use128 = batchSize >= 128;
             IntPtr fnMmaQ8 = weightType switch
             {
-                GgufType.Q4_K when (nCols & 255) == 0 => _backend.FnGemmQ4KMmaQ8,
-                GgufType.Q5_K when (nCols & 255) == 0 => _backend.FnGemmQ5KMmaQ8,
+                GgufType.Q4_K when (nCols & 255) == 0 => use128 && _backend.FnGemmQ4KMmaQ8_128 != IntPtr.Zero ? _backend.FnGemmQ4KMmaQ8_128 : _backend.FnGemmQ4KMmaQ8,
+                GgufType.Q5_K when (nCols & 255) == 0 => use128 && _backend.FnGemmQ5KMmaQ8_128 != IntPtr.Zero ? _backend.FnGemmQ5KMmaQ8_128 : _backend.FnGemmQ5KMmaQ8,
                 GgufType.Q6_K when (nCols & 255) == 0 => _backend.FnGemmQ6KMmaQ8,
-                GgufType.Q8_0 when (nCols & 31) == 0 => _backend.FnGemmQ8_0MmaQ8,
+                GgufType.Q8_0 when (nCols & 31) == 0 => use128 && _backend.FnGemmQ8_0MmaQ8_128 != IntPtr.Zero ? _backend.FnGemmQ8_0MmaQ8_128 : _backend.FnGemmQ8_0MmaQ8,
                 _ => IntPtr.Zero
             };
 
             if (fnMmaQ8 != IntPtr.Zero)
             {
+                bool isTile128 = fnMmaQ8 == _backend.FnGemmQ4KMmaQ8_128 || fnMmaQ8 == _backend.FnGemmQ5KMmaQ8_128 || fnMmaQ8 == _backend.FnGemmQ8_0MmaQ8_128;
                 int localK = nCols;
                 int localM = nRows;
                 int localB = batchSize;
@@ -642,9 +653,10 @@ public sealed unsafe class MediaGpuRuntime : IDisposable
                 mArgs[7] = &dB;
                 mArgs[8] = &dResidual;
 
+                uint gridY = isTile128 ? (uint)((batchSize + 127) / 128) : (uint)((batchSize + 63) / 64);
                 LaunchKernel(
                     fnMmaQ8,
-                    (uint)((nRows + 127) / 128), (uint)((batchSize + 63) / 64), 1,
+                    (uint)((nRows + 127) / 128), gridY, 1,
                     256, 1, 1,
                     0, stream, (IntPtr)mArgs, $"gemm_{weightType}_mma_q8_preq");
                 return;
@@ -681,17 +693,19 @@ public sealed unsafe class MediaGpuRuntime : IDisposable
         // Note: quantize_q8_1_batch launches gridDimY = batchSize, which must stay <= CUDA/HIP maxGridSize.y (65535).
         if (allowMmaQ8 && batchSize >= 16 && batchSize <= 65535 && _backend.IsMmaQ8Available)
         {
+            bool use128 = batchSize >= 128;
             IntPtr fnMmaQ8 = weightType switch
             {
-                GgufType.Q4_K when (nCols & 255) == 0 => _backend.FnGemmQ4KMmaQ8,
-                GgufType.Q5_K when (nCols & 255) == 0 => _backend.FnGemmQ5KMmaQ8,
+                GgufType.Q4_K when (nCols & 255) == 0 => use128 && _backend.FnGemmQ4KMmaQ8_128 != IntPtr.Zero ? _backend.FnGemmQ4KMmaQ8_128 : _backend.FnGemmQ4KMmaQ8,
+                GgufType.Q5_K when (nCols & 255) == 0 => use128 && _backend.FnGemmQ5KMmaQ8_128 != IntPtr.Zero ? _backend.FnGemmQ5KMmaQ8_128 : _backend.FnGemmQ5KMmaQ8,
                 GgufType.Q6_K when (nCols & 255) == 0 => _backend.FnGemmQ6KMmaQ8,
-                GgufType.Q8_0 when (nCols & 31) == 0 => _backend.FnGemmQ8_0MmaQ8,
+                GgufType.Q8_0 when (nCols & 31) == 0 => use128 && _backend.FnGemmQ8_0MmaQ8_128 != IntPtr.Zero ? _backend.FnGemmQ8_0MmaQ8_128 : _backend.FnGemmQ8_0MmaQ8,
                 _ => IntPtr.Zero
             };
 
             if (fnMmaQ8 != IntPtr.Zero)
             {
+                bool isTile128 = fnMmaQ8 == _backend.FnGemmQ4KMmaQ8_128 || fnMmaQ8 == _backend.FnGemmQ5KMmaQ8_128 || fnMmaQ8 == _backend.FnGemmQ8_0MmaQ8_128;
                 nuint qBytes = (nuint)((long)batchSize * nCols);
                 nuint dsBytes = (nuint)((long)batchSize * ((nCols + 31) >> 5) * 8L);
                 // Per-stream persistent scratch buffers preserve strict FIFO GPU ordering
@@ -725,9 +739,10 @@ public sealed unsafe class MediaGpuRuntime : IDisposable
                 mArgs[7] = &dB;
                 mArgs[8] = &dResidual;
 
+                uint q8GridY = isTile128 ? (uint)((batchSize + 127) / 128) : (uint)((batchSize + 63) / 64);
                 LaunchKernel(
                     fnMmaQ8,
-                    (uint)((nRows + 127) / 128), (uint)((batchSize + 63) / 64), 1,
+                    (uint)((nRows + 127) / 128), q8GridY, 1,
                     256, 1, 1,
                     0, stream, (IntPtr)mArgs, $"gemm_{weightType}_mma_q8");
                 return;

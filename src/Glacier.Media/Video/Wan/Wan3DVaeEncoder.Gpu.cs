@@ -14,6 +14,7 @@ public unsafe sealed partial class Wan3DVaeEncoder
     private IntPtr _fnTensorAdd;
     private IntPtr _fnWanRmsNormSilu;
     private IntPtr _fnWanSpatialAttn;
+    private IntPtr _fnWanSpatialAttnFast;
     private IntPtr _fnConv3dImplicit;
     private IntPtr _fnGemmF16Async;
     private IntPtr _fnF32ToF16;
@@ -56,6 +57,7 @@ public unsafe sealed partial class Wan3DVaeEncoder
             _fnTensorAdd = _gpu.GetFunction("tensor_add");
             _fnWanRmsNormSilu = _gpu.GetFunction("wan_rmsnorm_silu");
             _fnWanSpatialAttn = _gpu.GetFunction("wan_spatial_attention");
+            _fnWanSpatialAttnFast = _gpu.TryGetFunction("wan_spatial_attention_fast");
             _fnConv3dImplicit = _gpu.TryGetFunction("conv3d_k3_implicit_f16_mma");
             _fnGemmF16Async = _gpu.TryGetFunction("gemm_f16_mma_async");
             _fnF32ToF16 = _gpu.TryGetFunction("f32_to_f16_batch");
@@ -363,6 +365,11 @@ public unsafe sealed partial class Wan3DVaeEncoder
         void** pArgs = stackalloc void*[7];
         pArgs[0] = &dQ; pArgs[1] = &dK; pArgs[2] = &dV; pArgs[3] = &dOut;
         pArgs[4] = &spatial; pArgs[5] = &channels; pArgs[6] = &scale;
+        if (_fnWanSpatialAttnFast != IntPtr.Zero)
+        {
+            _gpu!.LaunchKernel(_fnWanSpatialAttnFast, (uint)((spatial + 31) / 32), 1, 1, 256, 1, 1, 0, IntPtr.Zero, (IntPtr)pArgs, "wan_spatial_attention_fast");
+            return;
+        }
         _gpu!.LaunchKernel(_fnWanSpatialAttn, (uint)spatial, 1, 1, 128, 1, 1, 0, IntPtr.Zero, (IntPtr)pArgs, "wan_spatial_attention");
     }
 
@@ -394,14 +401,14 @@ public unsafe sealed partial class Wan3DVaeEncoder
     {
         void** pArgs = stackalloc void*[4];
         pArgs[0] = &dSrcNchw; pArgs[1] = &dDstNhwcF16; pArgs[2] = &c; pArgs[3] = &hw;
-        _gpu!.LaunchKernel(_fnNchwToNhwcF16, (uint)((hw + 255) / 256), (uint)c, 1, 256, 1, 1, 0, IntPtr.Zero, (IntPtr)pArgs, "nchw_f32_to_nhwc_f16");
+        _gpu!.LaunchKernel(_fnNchwToNhwcF16, (uint)((hw + 31) / 32), (uint)((c + 31) / 32), 1, 32, 8, 1, 0, IntPtr.Zero, (IntPtr)pArgs, "nchw_f32_to_nhwc_f16");
     }
 
     private void LaunchNhwcF32ToNchwF32(IntPtr dSrcNhwc, IntPtr dDstNchw, int c, int hw)
     {
         void** pArgs = stackalloc void*[4];
         pArgs[0] = &dSrcNhwc; pArgs[1] = &dDstNchw; pArgs[2] = &c; pArgs[3] = &hw;
-        _gpu!.LaunchKernel(_fnNhwcToNchwF32, (uint)((hw + 255) / 256), (uint)c, 1, 256, 1, 1, 0, IntPtr.Zero, (IntPtr)pArgs, "nhwc_f32_to_nchw_f32");
+        _gpu!.LaunchKernel(_fnNhwcToNchwF32, (uint)((hw + 31) / 32), (uint)((c + 31) / 32), 1, 32, 8, 1, 0, IntPtr.Zero, (IntPtr)pArgs, "nhwc_f32_to_nchw_f32");
     }
 
     private void LaunchConv3dImplicitF16(IntPtr dXF16, IntPtr dYF32, IntPtr dWTapF16, IntPtr dBiasF32, IntPtr dResidualF32, int inC, int outC, int h, int w)

@@ -18,7 +18,9 @@ public enum DiTForecastMode
     /// <summary>TeaCache (Liu et al., CVPR 2025): polynomial-rescaled accumulated L1 drift gating + residual reuse.</summary>
     TeaCache = 2,
     /// <summary>TaylorSeer-Lite (Liu et al., ICCV 2025): Order-1/Order-2 Newton divided-difference residual forecasting on non-uniform grids.</summary>
-    TaylorSeer = 3
+    TaylorSeer = 3,
+    /// <summary>MagCache (NeurIPS 2025): magnitude-ratio drift gating for non-distilled trajectories (&gt;= 16 steps; strictly disabled on &lt;= 8-step distilled LoRA).</summary>
+    MagCache = 4
 }
 
 /// <summary>
@@ -139,6 +141,8 @@ public sealed class DiTStepForecasterOptions
 public sealed class DiTStepForecaster
 {
     private const int MaxAnchors = 3; // Supports up to Order-2 Newton polynomial (3 anchors)
+    /// <summary>Minimum denoising step count required before MagCache is allowed to skip blocks (never active on distilled &lt;= 8-step LoRA).</summary>
+    public const int MinStepsForMagCache = 16;
 
     private sealed class StreamState
     {
@@ -276,6 +280,13 @@ public sealed class DiTStepForecaster
             return false;
         }
 
+        // MagCache (NeurIPS 2025) safety guard: never skip steps on distilled <= 8-step LoRA runs.
+        if (_options.Mode == DiTForecastMode.MagCache && _totalSteps < MinStepsForMagCache)
+        {
+            st.FullEvaluations++;
+            return false;
+        }
+
         if (probeFeature.Length < _probeLength)
             throw new ArgumentException($"probeFeature length ({probeFeature.Length}) < configured probeLength ({_probeLength}).", nameof(probeFeature));
 
@@ -328,6 +339,22 @@ public sealed class DiTStepForecaster
         {
             canSkip = relL1 < _options.Threshold && st.ConsecutiveSkips < _options.MaxConsecutiveSkips;
         }
+        else if (_options.Mode == DiTForecastMode.MagCache)
+        {
+            // MagCache (NeurIPS 2025): magnitude-ratio deviation | ||probe_t||_2 / ||probe_{t-1}||_2 - 1 |
+            double normCur = 0.0, normRef = 0.0;
+            for (int i = 0; i < _probeLength; i++)
+            {
+                double a = probe[i];
+                double b = st.ProbeRef[i];
+                normCur += a * a;
+                normRef += b * b;
+            }
+            float magRatio = normRef > 1e-16 ? (float)Math.Sqrt(normCur / normRef) : 1.0f;
+            float magDrift = MathF.Abs(magRatio - 1.0f);
+            st.AccumulatedDrift += magDrift;
+            canSkip = st.AccumulatedDrift < _options.Threshold && st.ConsecutiveSkips < _options.MaxConsecutiveSkips;
+        }
         else
         {
             // TeaCache or adaptive TaylorSeer: accumulate polynomial-rescaled drift
@@ -341,8 +368,8 @@ public sealed class DiTStepForecaster
             st.ConsecutiveSkips++;
             st.StepsSinceAnchor++;
             st.CacheHits++;
-            // For cumulative polynomial-drift modes (TeaCache & adaptive TaylorSeer), advance reference probe per step
-            if (_options.Mode is DiTForecastMode.TeaCache or DiTForecastMode.TaylorSeer)
+            // For cumulative drift modes (TeaCache, adaptive TaylorSeer, MagCache), advance reference probe per step
+            if (_options.Mode is DiTForecastMode.TeaCache or DiTForecastMode.TaylorSeer or DiTForecastMode.MagCache)
             {
                 probe.CopyTo(st.ProbeRef);
             }

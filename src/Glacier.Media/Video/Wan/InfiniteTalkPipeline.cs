@@ -223,7 +223,13 @@ public static class InfiniteTalkPipeline
         // Precompute shifted flow-matching timesteps (upstream timestep_transform)
         float[] timesteps = BuildShiftedTimesteps(opts.SamplingSteps, opts.Shift);
 
-        while (audioStartIdx < totalAlignedFrames)
+        // Hoist static yCond = VAE([ref, zeros...]) AND WanInfiniteTalkDiT.Open outside chunk loop (saves 2x VAE enc + 2x 16GB load!)
+        float[]? cachedEncY = null;
+        int cachedEncLatT = 0;
+        WanInfiniteTalkDiT? sharedDit = null;
+        try
+        {
+            while (audioStartIdx < totalAlignedFrames)
         {
             int curMotionFrames = isFirstClip ? 1 : motionFrames;
             int curMotionLatents = 1 + (curMotionFrames - 1) / 4;
@@ -251,30 +257,26 @@ public static class InfiniteTalkPipeline
                 spkLatter[s] = al;
             }
 
-            // Encode y_latent = VAE([ref, zeros...]) and motion_latents = VAE(prevTail)
+            // Encode y_latent = VAE([ref, zeros...]) once and motion_latents = VAE(prevTail) for continuation chunks
             sw.Restart();
             float[] yCond = new float[latentT * 20 * hw];
             float[] motionLatents;
-            using (var vaeEnc = Wan3DVaeEncoder.Open(opts.VaePath, opts.DevicePreference))
+            bool needEncY = cachedEncY == null;
+            if (needEncY || !isFirstClip)
             {
-                // First encode 1-frame ref + 4 zero frames (temporal causal steady state for mask=0 frames)
-                int encLen = Math.Min(curClipLen, 13);
-                var padFrames = new List<float[]>(encLen) { refPlanar };
-                for (int i = 1; i < encLen; i++) padFrames.Add(zeroPlanar);
-                float[] encY = vaeEnc.EncodePlanarVideo(padFrames, width, height, out int encLatT, out _, out _);
-
-                for (int f = 0; f < latentT; f++)
+                using var vaeEnc = Wan3DVaeEncoder.Open(opts.VaePath, opts.DevicePreference);
+                if (needEncY)
                 {
-                    int dstBase = f * 20 * hw;
-                    if (f == 0) Array.Fill(yCond, 1.0f, dstBase, 4 * hw);
-                    int srcF = Math.Min(f, encLatT - 1);
-                    Array.Copy(encY, srcF * latFrameFloats, yCond, dstBase + 4 * hw, latFrameFloats);
+                    int encLen = Math.Min(clipLen, 13);
+                    var padFrames = new List<float[]>(encLen) { refPlanar };
+                    for (int i = 1; i < encLen; i++) padFrames.Add(zeroPlanar);
+                    cachedEncY = vaeEnc.EncodePlanarVideo(padFrames, width, height, out cachedEncLatT, out _, out _);
                 }
 
                 if (isFirstClip)
                 {
                     motionLatents = new float[latFrameFloats];
-                    Array.Copy(encY, 0, motionLatents, 0, latFrameFloats);
+                    Array.Copy(cachedEncY!, 0, motionLatents, 0, latFrameFloats);
                 }
                 else
                 {
@@ -287,6 +289,18 @@ public static class InfiniteTalkPipeline
                     if (motionLatents.Length != copyLat * latFrameFloats)
                         Array.Resize(ref motionLatents, copyLat * latFrameFloats);
                 }
+            }
+            else
+            {
+                motionLatents = new float[latFrameFloats];
+                Array.Copy(cachedEncY!, 0, motionLatents, 0, latFrameFloats);
+            }
+            for (int f = 0; f < latentT; f++)
+            {
+                int dstBase = f * 20 * hw;
+                if (f == 0) Array.Fill(yCond, 1.0f, dstBase, 4 * hw);
+                int srcF = Math.Min(f, cachedEncLatT - 1);
+                Array.Copy(cachedEncY!, srcF * latFrameFloats, yCond, dstBase + 4 * hw, latFrameFloats);
             }
             long vaeEncMs = sw.ElapsedMilliseconds;
             totalVaeEncMs += vaeEncMs;
@@ -310,97 +324,86 @@ public static class InfiniteTalkPipeline
             var apgOpt = new ApgOptions(ParallelScaleEta: 0.0f, NormThresholdTau: opts.ApgNormThreshold, MomentumGamma: opts.ApgMomentum);
 
             long chunkDitMs = 0, chunkPcieMs = 0;
-            using (var dit = WanInfiniteTalkDiT.Open(opts.BaseGgufPath, opts.InfiniteTalkSafetensorsPath, opts.LoraSafetensorsPath, opts.LoraScale, opts.DevicePreference))
+            sharedDit ??= WanInfiniteTalkDiT.Open(opts.BaseGgufPath, opts.InfiniteTalkSafetensorsPath, opts.LoraSafetensorsPath, opts.LoraScale, opts.DevicePreference);
+            var dit = sharedDit;
+            backend = dit.ActiveBackend;
+            slotVram = dit.BlockSlotVramBytes;
+
+            for (int step = 0; step < opts.SamplingSteps; step++)
             {
-                backend = dit.ActiveBackend;
-                slotVram = dit.BlockSlotVramBytes;
+                var swStep = Stopwatch.StartNew();
+                float t = timesteps[step];
+                float tNext = timesteps[step + 1];
+                float dt = (t - tNext) / 1000.0f;
 
-                for (int step = 0; step < opts.SamplingSteps; step++)
+                // Clamp clean motion anchor frames before forward pass
+                Array.Copy(motionLatents, 0, latent, 0, mElems);
+
+                bool applyAudioCfg = MathF.Abs(opts.AudioGuideScale - 1.0f) > 1e-4f
+                    && (opts.AudioCfgMaxStep < 0 || step <= opts.AudioCfgMaxStep);
+
+                float[] predCond = dit.Forward(
+                    latent, yCond, t, textEmbeds, 512, clipEmbeds,
+                    spkFirst, spkLatter, refTargetMasks, latentT, latentH, latentW, audioActive: true);
+                chunkPcieMs += dit.LastPcieWaitMs;
+
+                float[] predFinal = predCond;
+                if (needTextCfg)
                 {
-                    var swStep = Stopwatch.StartNew();
-                    float t = timesteps[step];
-                    float tNext = timesteps[step + 1];
-                    float dt = (t - tNext) / 1000.0f;
-
-                    // Clamp clean motion anchor frames before forward pass
-                    Array.Copy(motionLatents, 0, latent, 0, mElems);
-
-                    bool applyAudioCfg = MathF.Abs(opts.AudioGuideScale - 1.0f) > 1e-4f
-                        && (opts.AudioCfgMaxStep < 0 || step <= opts.AudioCfgMaxStep);
-
-                    float[] predCond = dit.Forward(
-                        latent, yCond, t, textEmbeds, 512, clipEmbeds,
+                    float[] predDropText = dit.Forward(
+                        latent, yCond, t, negTextEmbeds!, 512, clipEmbeds,
                         spkFirst, spkLatter, refTargetMasks, latentT, latentH, latentW, audioActive: true);
                     chunkPcieMs += dit.LastPcieWaitMs;
 
-                    float[] predFinal = predCond;
-                    if (needTextCfg)
+                    float[] predUncond = dit.Forward(
+                        latent, yCond, t, negTextEmbeds!, 512, clipEmbeds,
+                        spkFirst, spkLatter, refTargetMasks, latentT, latentH, latentW, audioActive: false);
+                    chunkPcieMs += dit.LastPcieWaitMs;
+
+                    predFinal = new float[latentElems];
+                    if (opts.UseApg)
                     {
-                        float[] predDropText = dit.Forward(
-                            latent, yCond, t, negTextEmbeds!, 512, clipEmbeds,
-                            spkFirst, spkLatter, refTargetMasks, latentT, latentH, latentW, audioActive: true);
-                        chunkPcieMs += dit.LastPcieWaitMs;
-
-                        float[] predUncond = dit.Forward(
-                            latent, yCond, t, negTextEmbeds!, 512, clipEmbeds,
-                            spkFirst, spkLatter, refTargetMasks, latentT, latentH, latentW, audioActive: false);
-                        chunkPcieMs += dit.LastPcieWaitMs;
-
-                        predFinal = new float[latentElems];
-                        if (opts.UseApg)
-                        {
-                            var diffTxt = new float[latentElems];
-                            var diffAud = new float[latentElems];
-                            for (int i = 0; i < latentElems; i++)
-                            {
-                                diffTxt[i] = predCond[i] - predDropText[i];
-                                diffAud[i] = predDropText[i] - predUncond[i];
-                            }
-                            var tGuided = new float[latentElems];
-                            var aGuided = new float[latentElems];
-                            FlowGuidance.ApplyAdaptiveProjectedGuidance(predCond, predDropText, opts.TextGuideScale, tGuided, apgOpt, apgTextState);
-                            FlowGuidance.ApplyAdaptiveProjectedGuidance(predCond, predUncond, opts.AudioGuideScale, aGuided, apgOpt, apgAudioState);
-                            for (int i = 0; i < latentElems; i++)
-                                predFinal[i] = predCond[i] + (tGuided[i] - predCond[i]) + (aGuided[i] - predCond[i]);
-                        }
-                        else
-                        {
-                            for (int i = 0; i < latentElems; i++)
-                                predFinal[i] = predUncond[i]
-                                    + opts.TextGuideScale * (predCond[i] - predDropText[i])
-                                    + opts.AudioGuideScale * (predDropText[i] - predUncond[i]);
-                        }
+                        var tGuided = new float[latentElems];
+                        var aGuided = new float[latentElems];
+                        FlowGuidance.ApplyAdaptiveProjectedGuidance(predCond, predDropText, opts.TextGuideScale, tGuided, apgOpt, apgTextState);
+                        FlowGuidance.ApplyAdaptiveProjectedGuidance(predCond, predUncond, opts.AudioGuideScale, aGuided, apgOpt, apgAudioState);
+                        for (int i = 0; i < latentElems; i++)
+                            predFinal[i] = predCond[i] + (tGuided[i] - predCond[i]) + (aGuided[i] - predCond[i]);
                     }
-                    else if (applyAudioCfg)
+                    else
                     {
-                        float[] predDropAudio = dit.Forward(
-                            latent, yCond, t, textEmbeds, 512, clipEmbeds,
-                            spkFirst, spkLatter, refTargetMasks, latentT, latentH, latentW, audioActive: false);
-                        chunkPcieMs += dit.LastPcieWaitMs;
-
-                        predFinal = new float[latentElems];
-                        if (opts.UseApg)
-                        {
-                            FlowGuidance.ApplyAdaptiveProjectedGuidance(predCond, predDropAudio, opts.AudioGuideScale, predFinal, apgOpt, apgAudioState);
-                        }
-                        else
-                        {
-                            FlowGuidance.ApplyStandardCfg(predCond, predDropAudio, opts.AudioGuideScale, predFinal);
-                        }
+                        for (int i = 0; i < latentElems; i++)
+                            predFinal[i] = predUncond[i]
+                                + opts.TextGuideScale * (predCond[i] - predDropText[i])
+                                + opts.AudioGuideScale * (predDropText[i] - predUncond[i]);
                     }
-
-                    // Euler flow-matching step: latent = latent - pred * dt
-                    for (int i = 0; i < latentElems; i++) latent[i] -= predFinal[i] * dt;
-
-                    if (!isFirstClip)
-                        InjectNoisedMotionFrames(latent, motionLatents, mElems, tNext, rng);
-
-                    Array.Copy(motionLatents, 0, latent, 0, mElems);
-                    long stepMs = swStep.ElapsedMilliseconds;
-                    chunkDitMs += stepMs;
-                    progress?.Invoke($"[InfiniteTalk]   Step {step + 1}/{opts.SamplingSteps} (t={t:F1}->{tNext:F1}) done in {stepMs} ms (PCIe wait={dit.LastPcieWaitMs} ms)");
                 }
+                else if (applyAudioCfg)
+                {
+                    float[] predDropAudio = dit.Forward(
+                        latent, yCond, t, textEmbeds, 512, clipEmbeds,
+                        spkFirst, spkLatter, refTargetMasks, latentT, latentH, latentW, audioActive: false);
+                    chunkPcieMs += dit.LastPcieWaitMs;
+
+                    predFinal = new float[latentElems];
+                    if (opts.UseApg)
+                        FlowGuidance.ApplyAdaptiveProjectedGuidance(predCond, predDropAudio, opts.AudioGuideScale, predFinal, apgOpt, apgAudioState);
+                    else
+                        FlowGuidance.ApplyStandardCfg(predCond, predDropAudio, opts.AudioGuideScale, predFinal);
+                }
+
+                // Euler flow-matching step: latent = latent - pred * dt
+                for (int i = 0; i < latentElems; i++) latent[i] -= predFinal[i] * dt;
+
+                if (!isFirstClip)
+                    InjectNoisedMotionFrames(latent, motionLatents, mElems, tNext, rng);
+
+                Array.Copy(motionLatents, 0, latent, 0, mElems);
+                long stepMs = swStep.ElapsedMilliseconds;
+                chunkDitMs += stepMs;
+                progress?.Invoke($"[InfiniteTalk]   Step {step + 1}/{opts.SamplingSteps} (t={t:F1}->{tNext:F1}) done in {stepMs} ms (PCIe wait={dit.LastPcieWaitMs} ms)");
             }
+            dit.ReleaseGpuBuffers();
             totalDitMs += chunkDitMs;
             totalPcieWaitMs += chunkPcieMs;
 
@@ -432,6 +435,11 @@ public static class InfiniteTalkPipeline
             isFirstClip = false;
             audioStartIdx += (curClipLen - motionFrames);
             chunkIdx++;
+        }
+        }
+        finally
+        {
+            sharedDit?.Dispose();
         }
 
         return new InfiniteTalkResult(
