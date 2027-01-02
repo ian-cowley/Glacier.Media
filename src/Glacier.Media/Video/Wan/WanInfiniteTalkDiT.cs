@@ -39,6 +39,8 @@ public sealed record WanInfiniteTalkConfig
     public int AudioContextTokens { get; init; } = 32;
     public int ClassRange { get; init; } = 24;
     public int ClassInterval { get; init; } = 4;
+    public bool HasClipVision { get; init; } = true;
+    public bool HasAudioCrossAttn { get; init; } = true;
     public int HeadDim => Dim / NumHeads;
     public int AudioSeqLenLatter => AudioWindow + AudioVaeScale - 1; // 8
 }
@@ -107,12 +109,14 @@ public sealed unsafe partial class WanInfiniteTalkDiT : IDisposable
         public int Rank;
         public int InC;
         public int OutC;
+        public float AlphaScale = 1.0f;
     }
 
     internal sealed class LinearDesc
     {
         public TensorRef Weight = null!;
         public float[] BaseBias = Array.Empty<float>();
+        public float[]? DiffWeight;
         public float[]? DiffBias;
         public float[] EffectiveBias = Array.Empty<float>();
         public LoraPair? Lora;
@@ -131,14 +135,17 @@ public sealed unsafe partial class WanInfiniteTalkDiT : IDisposable
     internal sealed class BlockDesc
     {
         public float[] Modulation = null!; // [6 * Dim]
+        public float[]? DiffModulation;    // Optional Wan 2.2 LightX2V diff_m [6 * Dim]
+        public float[] EffectiveModulation = null!;
         public LinearDesc SelfQ = null!, SelfK = null!, SelfV = null!, SelfO = null!;
         public NormDesc SelfNormQ = null!, SelfNormK = null!;
         public NormDesc Norm3 = null!;
         public LinearDesc CrossQ = null!, CrossK = null!, CrossV = null!, CrossO = null!;
-        public LinearDesc CrossKImg = null!, CrossVImg = null!;
-        public NormDesc CrossNormQ = null!, CrossNormK = null!, CrossNormKImg = null!;
-        public NormDesc NormX = null!;
-        public LinearDesc AudioQ = null!, AudioKv = null!, AudioProj = null!;
+        public LinearDesc? CrossKImg, CrossVImg;
+        public NormDesc CrossNormQ = null!, CrossNormK = null!;
+        public NormDesc? CrossNormKImg;
+        public NormDesc? NormX;
+        public LinearDesc? AudioQ, AudioKv, AudioProj;
         public LinearDesc Ffn0 = null!, Ffn2 = null!;
     }
 
@@ -149,11 +156,13 @@ public sealed unsafe partial class WanInfiniteTalkDiT : IDisposable
     private LinearDesc _patchEmbed = null!;
     private LinearDesc _textEmbed0 = null!, _textEmbed2 = null!;
     private LinearDesc _timeEmbed0 = null!, _timeEmbed2 = null!, _timeProj1 = null!;
-    private NormDesc _imgNorm0 = null!, _imgNorm4 = null!;
-    private LinearDesc _imgLin1 = null!, _imgLin3 = null!;
-    private LinearDesc _audioProj1 = null!, _audioProj1Vf = null!, _audioProj2 = null!, _audioProj3 = null!;
-    private NormDesc _audioNorm = null!;
+    private NormDesc? _imgNorm0, _imgNorm4;
+    private LinearDesc? _imgLin1, _imgLin3;
+    private LinearDesc? _audioProj1, _audioProj1Vf, _audioProj2, _audioProj3;
+    private NormDesc? _audioNorm;
     private float[] _headMod = null!;
+    private float[]? _headDiffMod;
+    private float[] _headModEffective = null!;
     private LinearDesc _headLin = null!;
 
     private readonly BlockDesc[] _blocks;
@@ -199,8 +208,29 @@ public sealed unsafe partial class WanInfiniteTalkDiT : IDisposable
         float loraScale = 1.0f,
         MediaDevicePreference devicePreference = MediaDevicePreference.Auto)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(baseGgufPath);
         ArgumentException.ThrowIfNullOrWhiteSpace(infiniteTalkSafetensorsPath);
+        return OpenCore(baseGgufPath, infiniteTalkSafetensorsPath, loraSafetensorsPath, loraScale, devicePreference);
+    }
+
+    /// <summary>
+    /// Opens a standalone <c>Wan 2.1 / Wan 2.2 I2V 14B</c> checkpoint from GGUF + optional LightX2V BF16 LoRA.
+    /// Automatically detects whether CLIP Vision conditioning (<c>img_emb.proj.1.weight</c>) is present.
+    /// </summary>
+    public static WanInfiniteTalkDiT OpenWanI2v(
+        string baseGgufPath,
+        string? loraSafetensorsPath = null,
+        float loraScale = 1.0f,
+        MediaDevicePreference devicePreference = MediaDevicePreference.Auto)
+        => OpenCore(baseGgufPath, infiniteTalkSafetensorsPath: null, loraSafetensorsPath, loraScale, devicePreference);
+
+    private static WanInfiniteTalkDiT OpenCore(
+        string baseGgufPath,
+        string? infiniteTalkSafetensorsPath,
+        string? loraSafetensorsPath,
+        float loraScale,
+        MediaDevicePreference devicePreference)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(baseGgufPath);
 
         GgufFile? gguf = null;
         ShardedSafetensorsStore? infStore = null;
@@ -208,25 +238,34 @@ public sealed unsafe partial class WanInfiniteTalkDiT : IDisposable
         try
         {
             gguf = GgufFile.Open(baseGgufPath);
-            infStore = ShardedSafetensorsStore.Open(infiniteTalkSafetensorsPath);
+            bool hasAudio = !string.IsNullOrWhiteSpace(infiniteTalkSafetensorsPath);
+            if (hasAudio)
+                infStore = ShardedSafetensorsStore.Open(infiniteTalkSafetensorsPath!);
             if (!string.IsNullOrWhiteSpace(loraSafetensorsPath))
                 loraStore = ShardedSafetensorsStore.Open(loraSafetensorsPath);
 
             // Detect prefix (some safetensors wrap keys in "model.diffusion_model." or "diffusion_model.")
             string gPfx = gguf.Tensors.ContainsKey("blocks.0.self_attn.q.weight") ? string.Empty
                 : gguf.Tensors.ContainsKey("model.diffusion_model.blocks.0.self_attn.q.weight") ? "model.diffusion_model."
-                : throw new InvalidDataException($"Unrecognized Wan2.1 I2V GGUF layout in '{baseGgufPath}'.");
+                : throw new InvalidDataException($"Unrecognized Wan I2V GGUF layout in '{baseGgufPath}'.");
 
-            string iPfx = infStore.Contains("blocks.0.audio_cross_attn.q_linear.weight") ? string.Empty
-                : infStore.Contains("model.diffusion_model.blocks.0.audio_cross_attn.q_linear.weight") ? "model.diffusion_model."
-                : throw new InvalidDataException($"Unrecognized InfiniteTalk safetensors layout in '{infiniteTalkSafetensorsPath}'.");
+            string iPfx = string.Empty;
+            if (infStore != null)
+            {
+                iPfx = infStore.Contains("blocks.0.audio_cross_attn.q_linear.weight") ? string.Empty
+                    : infStore.Contains("model.diffusion_model.blocks.0.audio_cross_attn.q_linear.weight") ? "model.diffusion_model."
+                    : throw new InvalidDataException($"Unrecognized InfiniteTalk safetensors layout in '{infiniteTalkSafetensorsPath}'.");
+            }
 
             string lPfx = string.Empty;
             if (loraStore != null)
             {
-                lPfx = loraStore.Contains("diffusion_model.blocks.0.self_attn.q.lora_down.weight") ? "diffusion_model."
-                    : loraStore.Contains("blocks.0.self_attn.q.lora_down.weight") ? string.Empty
-                    : loraStore.Contains("model.diffusion_model.blocks.0.self_attn.q.lora_down.weight") ? "model.diffusion_model."
+                lPfx = loraStore.Contains("diffusion_model.blocks.0.self_attn.q.lora_down.weight")
+                    || loraStore.Contains("diffusion_model.blocks.0.self_attn.q.lora_A.weight") ? "diffusion_model."
+                    : loraStore.Contains("blocks.0.self_attn.q.lora_down.weight")
+                    || loraStore.Contains("blocks.0.self_attn.q.lora_A.weight") ? string.Empty
+                    : loraStore.Contains("model.diffusion_model.blocks.0.self_attn.q.lora_down.weight")
+                    || loraStore.Contains("model.diffusion_model.blocks.0.self_attn.q.lora_A.weight") ? "model.diffusion_model."
                     : string.Empty;
             }
 
@@ -243,19 +282,29 @@ public sealed unsafe partial class WanInfiniteTalkDiT : IDisposable
             var (textDim, _) = GetGgufMatrixDims(txt0Info);
             var time0Info = gguf.Tensors[gPfx + "time_embedding.0.weight"];
             var (freqDim, _) = GetGgufMatrixDims(time0Info);
-            var img1Info = gguf.Tensors[gPfx + "img_emb.proj.1.weight"];
-            var (clipDim, _) = GetGgufMatrixDims(img1Info);
+
+            bool hasClip = gguf.Tensors.ContainsKey(gPfx + "img_emb.proj.1.weight");
+            int clipDim = 1280;
+            if (hasClip)
+            {
+                var img1Info = gguf.Tensors[gPfx + "img_emb.proj.1.weight"];
+                (clipDim, _) = GetGgufMatrixDims(img1Info);
+            }
 
             int numLayers = 0;
             while (gguf.Tensors.ContainsKey($"{gPfx}blocks.{numLayers}.self_attn.q.weight")) numLayers++;
             if (numLayers == 0) throw new InvalidDataException("No transformer blocks found in base GGUF.");
 
-            var aProj1 = infStore.GetTensorInfo(iPfx + "audio_proj.proj1.weight");
-            int audioMidDim = (int)aProj1.Shape[0];
-            var aNorm = infStore.GetTensorInfo(iPfx + "audio_proj.norm.weight");
-            int audioOutDim = (int)aNorm.Shape[0];
-            var aProj3 = infStore.GetTensorInfo(iPfx + "audio_proj.proj3.weight");
-            int audioContextTokens = (int)aProj3.Shape[0] / audioOutDim;
+            int audioMidDim = 512, audioOutDim = 768, audioContextTokens = 32;
+            if (infStore != null)
+            {
+                var aProj1 = infStore.GetTensorInfo(iPfx + "audio_proj.proj1.weight");
+                audioMidDim = (int)aProj1.Shape[0];
+                var aNorm = infStore.GetTensorInfo(iPfx + "audio_proj.norm.weight");
+                audioOutDim = (int)aNorm.Shape[0];
+                var aProj3 = infStore.GetTensorInfo(iPfx + "audio_proj.proj3.weight");
+                audioContextTokens = (int)aProj3.Shape[0] / audioOutDim;
+            }
 
             var cfg = new WanInfiniteTalkConfig
             {
@@ -271,6 +320,8 @@ public sealed unsafe partial class WanInfiniteTalkDiT : IDisposable
                 AudioMidDim = audioMidDim,
                 AudioOutDim = audioOutDim,
                 AudioContextTokens = audioContextTokens,
+                HasClipVision = hasClip,
+                HasAudioCrossAttn = hasAudio,
             };
 
             TensorRef LoadGgufWeight(string name)
@@ -312,31 +363,47 @@ public sealed unsafe partial class WanInfiniteTalkDiT : IDisposable
                 string uKey = lPfx + keyPrefix + ".lora_up.weight";
                 if (!loraStore.TryGetTensor(dKey, out var dInfo, out byte* dPtr) ||
                     !loraStore.TryGetTensor(uKey, out var uInfo, out byte* uPtr))
-                    return null;
+                {
+                    dKey = lPfx + keyPrefix + ".lora_A.weight";
+                    uKey = lPfx + keyPrefix + ".lora_B.weight";
+                    if (!loraStore.TryGetTensor(dKey, out dInfo, out dPtr) ||
+                        !loraStore.TryGetTensor(uKey, out uInfo, out uPtr))
+                        return null;
+                }
 
                 int rank = (int)dInfo.Shape[0];
                 int inC = (int)dInfo.Shape[1];
                 int outC = (int)uInfo.Shape[0];
+                float alphaScale = 1.0f;
+                string aKey = lPfx + keyPrefix + ".alpha";
+                if (loraStore.Contains(aKey))
+                {
+                    float[] aArr = loraStore.ReadAsFloat32Array(aKey);
+                    if (aArr.Length > 0 && rank > 0) alphaScale = aArr[0] / rank;
+                }
                 return new LoraPair
                 {
                     Rank = rank,
                     InC = inC,
                     OutC = outC,
+                    AlphaScale = alphaScale,
                     DownF16 = ConvertPointerToF16Array(dPtr, dInfo.Dtype, checked(rank * inC)),
                     UpF16 = ConvertPointerToF16Array(uPtr, uInfo.Dtype, checked(outC * rank)),
                 };
             }
 
-            LinearDesc LoadGgufLin(string keyPrefix)
+            LinearDesc LoadGgufLin(string keyPrefix, bool loadWeightDiff = false)
             {
                 float[] baseBias = gguf.Tensors.ContainsKey(gPfx + keyPrefix + ".bias")
                     ? LoadGgufF32(keyPrefix + ".bias")
                     : new float[GetGgufMatrixDims(gguf.Tensors[gPfx + keyPrefix + ".weight"]).OutC];
+                float[]? diffW = loadWeightDiff ? TryLoadLoraF32(keyPrefix + ".diff") : null;
                 float[]? diffB = TryLoadLoraF32(keyPrefix + ".diff_b");
                 return new LinearDesc
                 {
                     Weight = LoadGgufWeight(keyPrefix + ".weight"),
                     BaseBias = baseBias,
+                    DiffWeight = diffW,
                     DiffBias = diffB,
                     EffectiveBias = (float[])baseBias.Clone(),
                     Lora = TryLoadLoraPair(keyPrefix),
@@ -363,7 +430,7 @@ public sealed unsafe partial class WanInfiniteTalkDiT : IDisposable
 
             LinearDesc LoadInfLin(string keyPrefix)
             {
-                if (!infStore.TryGetTensor(iPfx + keyPrefix + ".weight", out var wInfo, out byte* wPtr))
+                if (!infStore!.TryGetTensor(iPfx + keyPrefix + ".weight", out var wInfo, out byte* wPtr))
                     throw new KeyNotFoundException($"Missing InfiniteTalk tensor '{iPfx}{keyPrefix}.weight'.");
 
                 int outC = (int)wInfo.Shape[0];
@@ -413,12 +480,25 @@ public sealed unsafe partial class WanInfiniteTalkDiT : IDisposable
             for (int i = 0; i < numLayers; i++)
             {
                 string b = $"blocks.{i}.";
-                float[] nxW = infStore.ReadAsFloat32Array(iPfx + b + "norm_x.weight");
-                float[] nxB = infStore.ReadAsFloat32Array(iPfx + b + "norm_x.bias");
+                float[] baseMod = LoadGgufF32(b + "modulation");
+                float[]? diffMod = TryLoadLoraF32(b + "diff_m");
+                NormDesc? normX = null;
+                LinearDesc? aQ = null, aKv = null, aProj = null;
+                if (hasAudio && infStore != null)
+                {
+                    float[] nxW = infStore.ReadAsFloat32Array(iPfx + b + "norm_x.weight");
+                    float[] nxB = infStore.ReadAsFloat32Array(iPfx + b + "norm_x.bias");
+                    normX = new NormDesc { BaseW = nxW, EffectiveW = (float[])nxW.Clone(), BaseB = nxB, EffectiveB = (float[])nxB.Clone() };
+                    aQ = LoadInfLin(b + "audio_cross_attn.q_linear");
+                    aKv = LoadInfLin(b + "audio_cross_attn.kv_linear");
+                    aProj = LoadInfLin(b + "audio_cross_attn.proj");
+                }
 
                 blocks[i] = new BlockDesc
                 {
-                    Modulation = LoadGgufF32(b + "modulation"),
+                    Modulation = baseMod,
+                    DiffModulation = diffMod,
+                    EffectiveModulation = (float[])baseMod.Clone(),
                     SelfQ = LoadGgufLin(b + "self_attn.q"),
                     SelfK = LoadGgufLin(b + "self_attn.k"),
                     SelfV = LoadGgufLin(b + "self_attn.v"),
@@ -430,91 +510,100 @@ public sealed unsafe partial class WanInfiniteTalkDiT : IDisposable
                     CrossK = LoadGgufLin(b + "cross_attn.k"),
                     CrossV = LoadGgufLin(b + "cross_attn.v"),
                     CrossO = LoadGgufLin(b + "cross_attn.o"),
-                    CrossKImg = LoadGgufLin(b + "cross_attn.k_img"),
-                    CrossVImg = LoadGgufLin(b + "cross_attn.v_img"),
+                    CrossKImg = hasClip ? LoadGgufLin(b + "cross_attn.k_img") : null,
+                    CrossVImg = hasClip ? LoadGgufLin(b + "cross_attn.v_img") : null,
                     CrossNormQ = LoadGgufNorm(b + "cross_attn.norm_q", hasBias: false),
                     CrossNormK = LoadGgufNorm(b + "cross_attn.norm_k", hasBias: false),
-                    CrossNormKImg = LoadGgufNorm(b + "cross_attn.norm_k_img", hasBias: false),
-                    NormX = new NormDesc { BaseW = nxW, EffectiveW = (float[])nxW.Clone(), BaseB = nxB, EffectiveB = (float[])nxB.Clone() },
-                    AudioQ = LoadInfLin(b + "audio_cross_attn.q_linear"),
-                    AudioKv = LoadInfLin(b + "audio_cross_attn.kv_linear"),
-                    AudioProj = LoadInfLin(b + "audio_cross_attn.proj"),
+                    CrossNormKImg = hasClip ? LoadGgufNorm(b + "cross_attn.norm_k_img", hasBias: false) : null,
+                    NormX = normX,
+                    AudioQ = aQ,
+                    AudioKv = aKv,
+                    AudioProj = aProj,
                     Ffn0 = LoadGgufLin(b + "ffn.0"),
                     Ffn2 = LoadGgufLin(b + "ffn.2"),
                 };
             }
 
+            float[] headMod = LoadGgufF32("head.modulation");
             var model = new WanInfiniteTalkDiT(cfg, gguf, infStore, loraStore, loraScale, blocks)
             {
-                _patchEmbed = LoadGgufLin("patch_embedding"),
+                _patchEmbed = LoadGgufLin("patch_embedding", loadWeightDiff: true),
                 _textEmbed0 = LoadGgufLin("text_embedding.0"),
                 _textEmbed2 = LoadGgufLin("text_embedding.2"),
                 _timeEmbed0 = LoadGgufLin("time_embedding.0"),
                 _timeEmbed2 = LoadGgufLin("time_embedding.2"),
                 _timeProj1 = LoadGgufLin("time_projection.1"),
-                _imgNorm0 = LoadGgufNorm("img_emb.proj.0", hasBias: true),
-                _imgLin1 = LoadGgufLin("img_emb.proj.1"),
-                _imgLin3 = LoadGgufLin("img_emb.proj.3"),
-                _imgNorm4 = LoadGgufNorm("img_emb.proj.4", hasBias: true),
-                _audioProj1 = LoadInfLin("audio_proj.proj1"),
-                _audioProj1Vf = LoadInfLin("audio_proj.proj1_vf"),
-                _audioProj2 = LoadInfLin("audio_proj.proj2"),
-                _audioProj3 = LoadInfLin("audio_proj.proj3"),
-                _audioNorm = new NormDesc
+                _imgNorm0 = hasClip ? LoadGgufNorm("img_emb.proj.0", hasBias: true) : null,
+                _imgLin1 = hasClip ? LoadGgufLin("img_emb.proj.1") : null,
+                _imgLin3 = hasClip ? LoadGgufLin("img_emb.proj.3") : null,
+                _imgNorm4 = hasClip ? LoadGgufNorm("img_emb.proj.4", hasBias: true) : null,
+                _audioProj1 = hasAudio ? LoadInfLin("audio_proj.proj1") : null,
+                _audioProj1Vf = hasAudio ? LoadInfLin("audio_proj.proj1_vf") : null,
+                _audioProj2 = hasAudio ? LoadInfLin("audio_proj.proj2") : null,
+                _audioProj3 = hasAudio ? LoadInfLin("audio_proj.proj3") : null,
+                _audioNorm = hasAudio && infStore != null ? new NormDesc
                 {
                     BaseW = infStore.ReadAsFloat32Array(iPfx + "audio_proj.norm.weight"),
                     BaseB = infStore.ReadAsFloat32Array(iPfx + "audio_proj.norm.bias"),
-                },
-                _headMod = LoadGgufF32("head.modulation"),
-                _headLin = LoadGgufLin("head.head"),
+                } : null,
+                _headMod = headMod,
+                _headDiffMod = TryLoadLoraF32("head.diff_m"),
+                _headModEffective = (float[])headMod.Clone(),
+                _headLin = LoadGgufLin("head.head", loadWeightDiff: true),
             };
-            model._audioNorm.EffectiveW = (float[])model._audioNorm.BaseW.Clone();
-            model._audioNorm.EffectiveB = (float[])model._audioNorm.BaseB!.Clone();
-
-            foreach (var lin in new[] { model._audioProj1, model._audioProj1Vf, model._audioProj2, model._audioProj3 })
+            if (model._audioNorm != null)
             {
-                if (lin.Weight.OwnedBytes != null)
-                    model._pinnedHandles.Add(GCHandle.Alloc(lin.Weight.OwnedBytes, GCHandleType.Pinned));
-            }
-            bool quantizeAudioQ8 = !string.Equals(Environment.GetEnvironmentVariable("GLACIER_INF_AUDIO_FP16"), "1", StringComparison.Ordinal);
-            float[]? audioF32Scratch = null;
-            void MaybeQuantizeAudioToQ8_0(LinearDesc lin)
-            {
-                if (!quantizeAudioQ8 || lin.Weight.QuantType != GgufType.F16 || lin.Weight.InC < 1024 || (lin.Weight.InC % 32) != 0)
-                    return;
-                int inC = lin.Weight.InC;
-                int outC = lin.Weight.OutC;
-                int elems = checked(inC * outC);
-                if (audioF32Scratch == null || audioF32Scratch.Length < elems)
-                    audioF32Scratch = new float[elems];
-                ushort* src = (ushort*)lin.Weight.DataPtr();
-                Parallel.For(0, outC, r =>
-                {
-                    int off = r * inC;
-                    for (int c = 0; c < inC; c++)
-                        audioF32Scratch[off + c] = (float)BitConverter.UInt16BitsToHalf(src[off + c]);
-                });
-                int q8Bytes = checked((int)Ltx2WeightQuantizer.GetEncodedByteSize(outC, inC, Ltx2WeightPrecision.Q8_0));
-                byte[] q8 = new byte[q8Bytes];
-                Ltx2WeightQuantizer.QuantizeFloatToQ8_0Parallel(audioF32Scratch, q8, outC, inC);
-                lin.Weight = new TensorRef
-                {
-                    QuantType = GgufType.Q8_0,
-                    OwnedBytes = q8,
-                    ByteLength = q8.Length,
-                    InC = inC,
-                    OutC = outC,
-                };
+                model._audioNorm.EffectiveW = (float[])model._audioNorm.BaseW.Clone();
+                model._audioNorm.EffectiveB = (float[])model._audioNorm.BaseB!.Clone();
             }
 
-            foreach (var blk in blocks)
+            if (hasAudio)
             {
-                MaybeQuantizeAudioToQ8_0(blk.AudioQ);
-                MaybeQuantizeAudioToQ8_0(blk.AudioProj);
-                foreach (var lin in new[] { blk.AudioQ, blk.AudioKv, blk.AudioProj })
+                foreach (var lin in new[] { model._audioProj1!, model._audioProj1Vf!, model._audioProj2!, model._audioProj3! })
                 {
                     if (lin.Weight.OwnedBytes != null)
                         model._pinnedHandles.Add(GCHandle.Alloc(lin.Weight.OwnedBytes, GCHandleType.Pinned));
+                }
+                bool quantizeAudioQ8 = !string.Equals(Environment.GetEnvironmentVariable("GLACIER_INF_AUDIO_FP16"), "1", StringComparison.Ordinal);
+                float[]? audioF32Scratch = null;
+                void MaybeQuantizeAudioToQ8_0(LinearDesc lin)
+                {
+                    if (!quantizeAudioQ8 || lin.Weight.QuantType != GgufType.F16 || lin.Weight.InC < 1024 || (lin.Weight.InC % 32) != 0)
+                        return;
+                    int inC = lin.Weight.InC;
+                    int outC = lin.Weight.OutC;
+                    int elems = checked(inC * outC);
+                    if (audioF32Scratch == null || audioF32Scratch.Length < elems)
+                        audioF32Scratch = new float[elems];
+                    ushort* src = (ushort*)lin.Weight.DataPtr();
+                    Parallel.For(0, outC, r =>
+                    {
+                        int off = r * inC;
+                        for (int c = 0; c < inC; c++)
+                            audioF32Scratch[off + c] = (float)BitConverter.UInt16BitsToHalf(src[off + c]);
+                    });
+                    int q8Bytes = checked((int)Ltx2WeightQuantizer.GetEncodedByteSize(outC, inC, Ltx2WeightPrecision.Q8_0));
+                    byte[] q8 = new byte[q8Bytes];
+                    Ltx2WeightQuantizer.QuantizeFloatToQ8_0Parallel(audioF32Scratch, q8, outC, inC);
+                    lin.Weight = new TensorRef
+                    {
+                        QuantType = GgufType.Q8_0,
+                        OwnedBytes = q8,
+                        ByteLength = q8.Length,
+                        InC = inC,
+                        OutC = outC,
+                    };
+                }
+
+                foreach (var blk in blocks)
+                {
+                    MaybeQuantizeAudioToQ8_0(blk.AudioQ!);
+                    MaybeQuantizeAudioToQ8_0(blk.AudioProj!);
+                    foreach (var lin in new[] { blk.AudioQ!, blk.AudioKv!, blk.AudioProj! })
+                    {
+                        if (lin.Weight.OwnedBytes != null)
+                            model._pinnedHandles.Add(GCHandle.Alloc(lin.Weight.OwnedBytes, GCHandleType.Pinned));
+                    }
                 }
             }
 
@@ -529,9 +618,10 @@ public sealed unsafe partial class WanInfiniteTalkDiT : IDisposable
             model.InitializeGpu(devicePreference);
             if (!model.IsGpuAccelerated) model.TryInitMetal(devicePreference);
 
+            string tag = hasAudio ? "InfiniteTalk" : (hasClip ? "Wan2.1-I2V" : "Wan2.2-I2V");
             GlacierDiagnostics.LogInformation(
-                $"[InfiniteTalk] Loaded {cfg.NumLayers}L dim={cfg.Dim} ffn={cfg.FfnDim} heads={cfg.NumHeads} " +
-                $"base={blocks[0].SelfQ.Weight.QuantType} lora={(loraStore != null ? $"scale={loraScale:F2}" : "none")} " +
+                $"[{tag}] Loaded {cfg.NumLayers}L dim={cfg.Dim} ffn={cfg.FfnDim} heads={cfg.NumHeads} " +
+                $"clip={hasClip} audio={hasAudio} base={blocks[0].SelfQ.Weight.QuantType} lora={(loraStore != null ? $"scale={loraScale:F2}" : "none")} " +
                 $"backend={model.ActiveBackend} slotVram={model.BlockSlotVramBytes / (1024.0 * 1024.0):F1}MB");
             return model;
         }
@@ -627,9 +717,12 @@ public sealed unsafe partial class WanInfiniteTalkDiT : IDisposable
         var blocks = new BlockDesc[cfg.NumLayers];
         for (int i = 0; i < cfg.NumLayers; i++)
         {
+            var mod = RandF32(6 * cfg.Dim, 0.02f);
             blocks[i] = new BlockDesc
             {
-                Modulation = RandF32(6 * cfg.Dim, 0.02f),
+                Modulation = mod,
+                DiffModulation = !cfg.HasAudioCrossAttn ? RandF32(6 * cfg.Dim, 0.005f) : null,
+                EffectiveModulation = (float[])mod.Clone(),
                 SelfQ = Lin(cfg.Dim, cfg.Dim, withLora: true),
                 SelfK = Lin(cfg.Dim, cfg.Dim, withLora: true),
                 SelfV = Lin(cfg.Dim, cfg.Dim, withLora: true),
@@ -641,15 +734,15 @@ public sealed unsafe partial class WanInfiniteTalkDiT : IDisposable
                 CrossK = Lin(cfg.Dim, cfg.Dim, withLora: true),
                 CrossV = Lin(cfg.Dim, cfg.Dim, withLora: true),
                 CrossO = Lin(cfg.Dim, cfg.Dim, withLora: true),
-                CrossKImg = Lin(cfg.Dim, cfg.Dim, withLora: true),
-                CrossVImg = Lin(cfg.Dim, cfg.Dim, withLora: true),
+                CrossKImg = cfg.HasClipVision ? Lin(cfg.Dim, cfg.Dim, withLora: true) : null,
+                CrossVImg = cfg.HasClipVision ? Lin(cfg.Dim, cfg.Dim, withLora: true) : null,
                 CrossNormQ = Norm(cfg.Dim, hasBias: false, withDiff: true),
                 CrossNormK = Norm(cfg.Dim, hasBias: false, withDiff: true),
-                CrossNormKImg = Norm(cfg.Dim, hasBias: false, withDiff: true),
-                NormX = Norm(cfg.Dim, hasBias: true, withDiff: false),
-                AudioQ = Lin(cfg.Dim, cfg.Dim, withLora: false),
-                AudioKv = Lin(cfg.Dim * 2, cfg.AudioOutDim, withLora: false),
-                AudioProj = Lin(cfg.Dim, cfg.Dim, withLora: false),
+                CrossNormKImg = cfg.HasClipVision ? Norm(cfg.Dim, hasBias: false, withDiff: true) : null,
+                NormX = cfg.HasAudioCrossAttn ? Norm(cfg.Dim, hasBias: true, withDiff: false) : null,
+                AudioQ = cfg.HasAudioCrossAttn ? Lin(cfg.Dim, cfg.Dim, withLora: false) : null,
+                AudioKv = cfg.HasAudioCrossAttn ? Lin(cfg.Dim * 2, cfg.AudioOutDim, withLora: false) : null,
+                AudioProj = cfg.HasAudioCrossAttn ? Lin(cfg.Dim, cfg.Dim, withLora: false) : null,
                 Ffn0 = Lin(cfg.FfnDim, cfg.Dim, withLora: true),
                 Ffn2 = Lin(cfg.Dim, cfg.FfnDim, withLora: true),
             };
@@ -657,6 +750,7 @@ public sealed unsafe partial class WanInfiniteTalkDiT : IDisposable
 
         int aFirstIn = cfg.AudioWindow * cfg.AudioLayers * cfg.AudioChannels;
         int aLatterIn = cfg.AudioSeqLenLatter * cfg.AudioLayers * cfg.AudioChannels;
+        var headMod = RandF32(2 * cfg.Dim, 0.02f);
 
         var model = new WanInfiniteTalkDiT(cfg, null, null, null, loraScale, blocks)
         {
@@ -666,16 +760,18 @@ public sealed unsafe partial class WanInfiniteTalkDiT : IDisposable
             _timeEmbed0 = Lin(cfg.Dim, cfg.FreqDim, withLora: true, useF16: false),
             _timeEmbed2 = Lin(cfg.Dim, cfg.Dim, withLora: true, useF16: false),
             _timeProj1 = Lin(6 * cfg.Dim, cfg.Dim, withLora: true, useF16: false),
-            _imgNorm0 = Norm(cfg.ClipDim, hasBias: true, withDiff: true),
-            _imgLin1 = Lin(cfg.ClipDim, cfg.ClipDim, withLora: true, useF16: false),
-            _imgLin3 = Lin(cfg.Dim, cfg.ClipDim, withLora: true, useF16: false),
-            _imgNorm4 = Norm(cfg.Dim, hasBias: true, withDiff: true),
-            _audioProj1 = Lin(cfg.AudioMidDim, aFirstIn, withLora: false, useF16: false),
-            _audioProj1Vf = Lin(cfg.AudioMidDim, aLatterIn, withLora: false, useF16: false),
-            _audioProj2 = Lin(cfg.AudioMidDim, cfg.AudioMidDim, withLora: false, useF16: false),
-            _audioProj3 = Lin(cfg.AudioContextTokens * cfg.AudioOutDim, cfg.AudioMidDim, withLora: false, useF16: false),
-            _audioNorm = Norm(cfg.AudioOutDim, hasBias: true, withDiff: false),
-            _headMod = RandF32(2 * cfg.Dim, 0.02f),
+            _imgNorm0 = cfg.HasClipVision ? Norm(cfg.ClipDim, hasBias: true, withDiff: true) : null,
+            _imgLin1 = cfg.HasClipVision ? Lin(cfg.ClipDim, cfg.ClipDim, withLora: true, useF16: false) : null,
+            _imgLin3 = cfg.HasClipVision ? Lin(cfg.Dim, cfg.ClipDim, withLora: true, useF16: false) : null,
+            _imgNorm4 = cfg.HasClipVision ? Norm(cfg.Dim, hasBias: true, withDiff: true) : null,
+            _audioProj1 = cfg.HasAudioCrossAttn ? Lin(cfg.AudioMidDim, aFirstIn, withLora: false, useF16: false) : null,
+            _audioProj1Vf = cfg.HasAudioCrossAttn ? Lin(cfg.AudioMidDim, aLatterIn, withLora: false, useF16: false) : null,
+            _audioProj2 = cfg.HasAudioCrossAttn ? Lin(cfg.AudioMidDim, cfg.AudioMidDim, withLora: false, useF16: false) : null,
+            _audioProj3 = cfg.HasAudioCrossAttn ? Lin(cfg.AudioContextTokens * cfg.AudioOutDim, cfg.AudioMidDim, withLora: false, useF16: false) : null,
+            _audioNorm = cfg.HasAudioCrossAttn ? Norm(cfg.AudioOutDim, hasBias: true, withDiff: false) : null,
+            _headMod = headMod,
+            _headDiffMod = !cfg.HasAudioCrossAttn ? RandF32(2 * cfg.Dim, 0.005f) : null,
+            _headModEffective = (float[])headMod.Clone(),
             _headLin = Lin(cfg.OutChannels * PatchH * PatchW, cfg.Dim, withLora: true, useF16: false),
         };
         model._pinnedHandles.AddRange(pinned);
@@ -739,18 +835,41 @@ public sealed unsafe partial class WanInfiniteTalkDiT : IDisposable
         PatchLin(_patchEmbed);
         PatchLin(_textEmbed0); PatchLin(_textEmbed2);
         PatchLin(_timeEmbed0); PatchLin(_timeEmbed2); PatchLin(_timeProj1);
-        PatchNorm(_imgNorm0); PatchLin(_imgLin1); PatchLin(_imgLin3); PatchNorm(_imgNorm4);
+        if (_imgNorm0 != null) PatchNorm(_imgNorm0);
+        if (_imgLin1 != null) PatchLin(_imgLin1);
+        if (_imgLin3 != null) PatchLin(_imgLin3);
+        if (_imgNorm4 != null) PatchNorm(_imgNorm4);
         PatchLin(_headLin);
+
+        if (_headDiffMod != null)
+        {
+            for (int i = 0; i < _headMod.Length; i++) _headModEffective[i] = _headMod[i] + _loraScale * _headDiffMod[i];
+        }
+        else
+        {
+            Array.Copy(_headMod, _headModEffective, _headMod.Length);
+        }
 
         foreach (var blk in _blocks)
         {
+            if (blk.DiffModulation != null)
+            {
+                for (int i = 0; i < blk.Modulation.Length; i++)
+                    blk.EffectiveModulation[i] = blk.Modulation[i] + _loraScale * blk.DiffModulation[i];
+            }
+            else
+            {
+                Array.Copy(blk.Modulation, blk.EffectiveModulation, blk.Modulation.Length);
+            }
             PatchLin(blk.SelfQ); PatchLin(blk.SelfK); PatchLin(blk.SelfV); PatchLin(blk.SelfO);
             PatchNorm(blk.SelfNormQ); PatchNorm(blk.SelfNormK);
             PatchNorm(blk.Norm3);
             PatchLin(blk.CrossQ); PatchLin(blk.CrossK); PatchLin(blk.CrossV); PatchLin(blk.CrossO);
-            PatchLin(blk.CrossKImg); PatchLin(blk.CrossVImg);
-            PatchNorm(blk.CrossNormQ); PatchNorm(blk.CrossNormK); PatchNorm(blk.CrossNormKImg);
-            PatchNorm(blk.NormX);
+            if (blk.CrossKImg != null) PatchLin(blk.CrossKImg);
+            if (blk.CrossVImg != null) PatchLin(blk.CrossVImg);
+            PatchNorm(blk.CrossNormQ); PatchNorm(blk.CrossNormK);
+            if (blk.CrossNormKImg != null) PatchNorm(blk.CrossNormKImg);
+            if (blk.NormX != null) PatchNorm(blk.NormX);
             PatchLin(blk.Ffn0); PatchLin(blk.Ffn2);
         }
     }
@@ -769,7 +888,7 @@ public sealed unsafe partial class WanInfiniteTalkDiT : IDisposable
         {
             foreach (var lin in new[] { blk.SelfQ, blk.SelfK, blk.SelfV, blk.SelfO, blk.CrossQ, blk.CrossK, blk.CrossV, blk.CrossO, blk.CrossKImg, blk.CrossVImg, blk.Ffn0, blk.Ffn2 })
             {
-                if (lin.Lora != null && lin.Weight.QuantType == GgufType.Q4_K && (lin.Weight.InC % 256) == 0)
+                if (lin != null && lin.Lora != null && lin.Weight.QuantType == GgufType.Q4_K && (lin.Weight.InC % 256) == 0)
                 {
                     targets.Add(lin);
                     totalBytes += lin.Weight.ByteLength;
@@ -828,9 +947,10 @@ public sealed unsafe partial class WanInfiniteTalkDiT : IDisposable
                             QuantKernels.DequantizeQ4_K((BlockQ4_K*)(srcW + (long)r * rowBytes), pRow, inC);
                         }
                         int uOff = r * rank;
+                        float effScale = loraScale * lora.AlphaScale;
                         for (int k = 0; k < rank; k++)
                         {
-                            float bVal = (float)BitConverter.UInt16BitsToHalf(upF16[uOff + k]) * loraScale;
+                            float bVal = (float)BitConverter.UInt16BitsToHalf(upF16[uOff + k]) * effScale;
                             if (bVal == 0f) continue;
                             int dOff = k * inC;
                             var vB = new Vector<float>(bVal);
@@ -924,6 +1044,72 @@ public sealed unsafe partial class WanInfiniteTalkDiT : IDisposable
         _cachedTxtRef = null;
         _cachedImgRef = null;
         _audioTokensCache.Clear();
+    }
+
+    /// <summary>
+    /// Executes one full standalone <c>Wan 2.1 / Wan 2.2 I2V 14B</c> denoising forward pass predicting
+    /// flow velocity <c>[latentT, OutChannels, latentH, latentW]</c> without audio cross-attention.
+    /// </summary>
+    public float[] ForwardI2v(
+        ReadOnlySpan<float> xNoisy,
+        ReadOnlySpan<float> yCond,
+        float timestep,
+        float[] textEmbeds,
+        int textSeqLen,
+        float[]? clipEmbeds,
+        int latentT,
+        int latentH,
+        int latentW)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        var swTotal = System.Diagnostics.Stopwatch.StartNew();
+        int tokenH = latentH / PatchH;
+        int tokenW = latentW / PatchW;
+        int spatialTokens = tokenH * tokenW;
+
+        var xTokens = PatchifyAndProject(xNoisy, yCond, latentT, latentH, latentW);
+        var (timeE, timeE0) = ComputeTimeEmbedding(timestep);
+
+        if (!ReferenceEquals(_cachedTxtRef, textEmbeds) || _cachedTxtLen != textSeqLen)
+        {
+            _cachedTxtProj = ProjectText(textEmbeds, textSeqLen);
+            _cachedTxtRef = textEmbeds;
+            _cachedTxtLen = textSeqLen;
+        }
+
+        float[]? imgProj = null;
+        int imgLen = 0;
+        if (Config.HasClipVision)
+        {
+            if (clipEmbeds == null)
+                throw new ArgumentNullException(nameof(clipEmbeds), "CLIP Vision embeddings are required for this Wan 2.1 I2V checkpoint.");
+            if (!ReferenceEquals(_cachedImgRef, clipEmbeds) || _cachedImgLen != Config.ClipSeqLen)
+            {
+                _cachedImgProj = ProjectClipImage(clipEmbeds, Config.ClipSeqLen);
+                _cachedImgRef = clipEmbeds;
+                _cachedImgLen = Config.ClipSeqLen;
+            }
+            imgProj = _cachedImgProj;
+            imgLen = Config.ClipSeqLen;
+        }
+
+        Ensure3DRoPE(latentT, tokenH, tokenW);
+
+        float[] outTokens = (_gpu != null && _gpuReady)
+            ? ExecuteBlocksGpu(
+                xTokens, timeE0, _cachedTxtProj!, textSeqLen, imgProj, imgLen,
+                null, 0, 0, null, latentT, spatialTokens)
+            : IsMetalAccelerated
+                ? ExecuteBlocksMetal(
+                    xTokens, timeE0, _cachedTxtProj!, textSeqLen, imgProj, imgLen,
+                    null, 0, 0, null, latentT, spatialTokens)
+                : ExecuteBlocksCpu(
+                    xTokens, timeE0, _cachedTxtProj!, textSeqLen, imgProj, imgLen,
+                    null, 0, 0, null, latentT, spatialTokens);
+
+        float[] result = ApplyHeadAndUnpatchify(outTokens, timeE, latentT, latentH, latentW);
+        TotalForwardMs = swTotal.ElapsedMilliseconds;
+        return result;
     }
 
     /// <summary>
@@ -1117,34 +1303,34 @@ public sealed unsafe partial class WanInfiniteTalkDiT : IDisposable
 
     private float[] ProjectClipImage(float[] clipEmbeds, int seqLen)
     {
-        var x = ApplyLayerNormCopy(clipEmbeds, seqLen, Config.ClipDim, _imgNorm0.EffectiveW, _imgNorm0.EffectiveB!, 1e-5f);
-        x = ApplyLinearCpu(x, seqLen, _imgLin1);
+        var x = ApplyLayerNormCopy(clipEmbeds, seqLen, Config.ClipDim, _imgNorm0!.EffectiveW, _imgNorm0.EffectiveB!, 1e-5f);
+        x = ApplyLinearCpu(x, seqLen, _imgLin1!);
         ApplyExactGeluInPlace(x);
-        x = ApplyLinearCpu(x, seqLen, _imgLin3);
-        return ApplyLayerNormCopy(x, seqLen, Dim, _imgNorm4.EffectiveW, _imgNorm4.EffectiveB!, 1e-5f);
+        x = ApplyLinearCpu(x, seqLen, _imgLin3!);
+        return ApplyLayerNormCopy(x, seqLen, Dim, _imgNorm4!.EffectiveW, _imgNorm4.EffectiveB!, 1e-5f);
     }
 
     private float[] ProjectAudio(float[] audioFirst, float[] audioLatter, int latentT)
     {
-        var f1 = ApplyLinearCpu(audioFirst, 1, _audioProj1);
+        var f1 = ApplyLinearCpu(audioFirst, 1, _audioProj1!);
         for (int i = 0; i < f1.Length; i++) if (f1[i] < 0f) f1[i] = 0f;
 
-        int mid = _audioProj1.Weight.OutC;
+        int mid = _audioProj1!.Weight.OutC;
         var c = new float[latentT * mid];
         Array.Copy(f1, 0, c, 0, mid);
         int latterT = Math.Max(0, latentT - 1);
         if (latterT > 0)
         {
-            var l1 = ApplyLinearCpu(audioLatter, latterT, _audioProj1Vf);
+            var l1 = ApplyLinearCpu(audioLatter, latterT, _audioProj1Vf!);
             for (int i = 0; i < l1.Length; i++) if (l1[i] < 0f) l1[i] = 0f;
             Array.Copy(l1, 0, c, mid, l1.Length);
         }
 
-        var h2 = ApplyLinearCpu(c, latentT, _audioProj2);
+        var h2 = ApplyLinearCpu(c, latentT, _audioProj2!);
         for (int i = 0; i < h2.Length; i++) if (h2[i] < 0f) h2[i] = 0f;
 
-        var ctx = ApplyLinearCpu(h2, latentT, _audioProj3);
-        return ApplyLayerNormCopy(ctx, latentT * AudioContextTokens, AudioOutDim, _audioNorm.EffectiveW, _audioNorm.EffectiveB!, 1e-5f);
+        var ctx = ApplyLinearCpu(h2, latentT, _audioProj3!);
+        return ApplyLayerNormCopy(ctx, latentT * AudioContextTokens, AudioOutDim, _audioNorm!.EffectiveW, _audioNorm.EffectiveB!, 1e-5f);
     }
 
     private void Ensure3DRoPE(int frames, int tokenH, int tokenW)
@@ -1197,8 +1383,8 @@ public sealed unsafe partial class WanInfiniteTalkDiT : IDisposable
     private float[] ExecuteBlocksCpu(
         float[] x, float[] timeE0,
         float[] txtProj, int txtLen,
-        float[] imgProj, int imgLen,
-        float[] audioTokens, int audioTokPerFrame,
+        float[]? imgProj, int imgLen,
+        float[]? audioTokens, int audioTokPerFrame,
         int humanNum, float[]? refTargetMasks,
         int latentT, int spatialTokens)
     {
@@ -1207,8 +1393,11 @@ public sealed unsafe partial class WanInfiniteTalkDiT : IDisposable
         var mod = new float[6 * Dim];
         float scale = 1.0f / MathF.Sqrt(HeadDim);
 
+        bool hasClip = Config.HasClipVision && imgProj != null && imgLen > 0;
+        bool hasAudio = Config.HasAudioCrossAttn && audioTokens != null && audioTokPerFrame > 0 && humanNum > 0;
+
         float[]? audioPos = null;
-        if (humanNum == 2)
+        if (hasAudio && humanNum == 2)
         {
             audioPos = new float[audioTokPerFrame];
             int half = audioTokPerFrame / 2;
@@ -1221,7 +1410,7 @@ public sealed unsafe partial class WanInfiniteTalkDiT : IDisposable
         for (int bi = 0; bi < _blocks.Length; bi++)
         {
             var blk = _blocks[bi];
-            for (int i = 0; i < mod.Length; i++) mod[i] = blk.Modulation[i] + timeE0[i];
+            for (int i = 0; i < mod.Length; i++) mod[i] = blk.EffectiveModulation[i] + timeE0[i];
 
             // 1. Self-Attention
             ApplyAdaLnCpu(x, normBuf, totalTokens, Dim, mod, 0, Dim);
@@ -1241,13 +1430,13 @@ public sealed unsafe partial class WanInfiniteTalkDiT : IDisposable
 
             // Compute L-RoPE visual positions from Q & frame-0 K
             float[]? visualPos = null;
-            if (humanNum == 2 && refTargetMasks != null)
+            if (hasAudio && humanNum == 2 && refTargetMasks != null)
             {
                 var refMap = ComputeRefAttnMapCpu(q, k, refTargetMasks, totalTokens, spatialTokens, NumHeads, HeadDim, 3, scale);
                 visualPos = ComputeLRoPEPositionsCpu(refMap, totalTokens, 0f, Config.ClassInterval, Config.ClassRange - Config.ClassInterval, Config.ClassRange, Config.ClassRange / 2);
             }
 
-            // 2. I2V Cross-Attention (Text + CLIP)
+            // 2. I2V Cross-Attention (Text + optional CLIP)
             ApplyLayerNormInto(x, normBuf, totalTokens, Dim, blk.Norm3.EffectiveW, blk.Norm3.EffectiveB!, 1e-6f);
             var cq = ApplyLinearCpu(normBuf, totalTokens, blk.CrossQ);
             ApplyRmsNormInPlace(cq, totalTokens, Dim, blk.CrossNormQ.EffectiveW, 1e-6f);
@@ -1257,51 +1446,61 @@ public sealed unsafe partial class WanInfiniteTalkDiT : IDisposable
             ApplyRmsNormInPlace(kt, txtLen, Dim, blk.CrossNormK.EffectiveW, 1e-6f);
             var xTxt = AttentionCpu(cq, kt, vt, totalTokens, txtLen, scale);
 
-            var ki = ApplyLinearCpu(imgProj, imgLen, blk.CrossKImg);
-            var vi = ApplyLinearCpu(imgProj, imgLen, blk.CrossVImg);
-            ApplyRmsNormInPlace(ki, imgLen, Dim, blk.CrossNormKImg.EffectiveW, 1e-6f);
-            var xImg = AttentionCpu(cq, ki, vi, totalTokens, imgLen, scale);
-
-            var comb = new float[totalTokens * Dim];
-            for (int i = 0; i < comb.Length; i++) comb[i] = xTxt[i] + xImg[i];
+            float[] comb;
+            if (hasClip && blk.CrossKImg != null && blk.CrossVImg != null && blk.CrossNormKImg != null)
+            {
+                var ki = ApplyLinearCpu(imgProj!, imgLen, blk.CrossKImg);
+                var vi = ApplyLinearCpu(imgProj!, imgLen, blk.CrossVImg);
+                ApplyRmsNormInPlace(ki, imgLen, Dim, blk.CrossNormKImg.EffectiveW, 1e-6f);
+                var xImg = AttentionCpu(cq, ki, vi, totalTokens, imgLen, scale);
+                comb = new float[totalTokens * Dim];
+                for (int i = 0; i < comb.Length; i++) comb[i] = xTxt[i] + xImg[i];
+            }
+            else
+            {
+                comb = xTxt;
+            }
             var caProj = ApplyLinearCpu(comb, totalTokens, blk.CrossO);
             for (int i = 0; i < x.Length; i++) x[i] += caProj[i];
 
             // 3. InfiniteTalk SingleStreamMutiAttention (Audio + L-RoPE)
-            ApplyLayerNormInto(x, normBuf, totalTokens, Dim, blk.NormX.EffectiveW, blk.NormX.EffectiveB!, 1e-6f);
-            var aq = ApplyLinearCpu(normBuf, totalTokens, blk.AudioQ);
-            var akv = ApplyLinearCpu(audioTokens, latentT * audioTokPerFrame, blk.AudioKv);
-
-            // Split interleaved [latentT * audioTokPerFrame, 2, Dim] -> K, V
-            var ak = new float[latentT * audioTokPerFrame * Dim];
-            var av = new float[latentT * audioTokPerFrame * Dim];
-            int totalATok = latentT * audioTokPerFrame;
-            for (int t = 0; t < totalATok; t++)
+            if (hasAudio && blk.NormX != null && blk.AudioQ != null && blk.AudioKv != null && blk.AudioProj != null)
             {
-                Array.Copy(akv, t * 2 * Dim, ak, t * Dim, Dim);
-                Array.Copy(akv, (t * 2 + 1) * Dim, av, t * Dim, Dim);
-            }
+                ApplyLayerNormInto(x, normBuf, totalTokens, Dim, blk.NormX.EffectiveW, blk.NormX.EffectiveB!, 1e-6f);
+                var aq = ApplyLinearCpu(normBuf, totalTokens, blk.AudioQ);
+                var akv = ApplyLinearCpu(audioTokens!, latentT * audioTokPerFrame, blk.AudioKv);
 
-            if (humanNum == 2 && visualPos != null && audioPos != null)
-            {
-                Apply1DRoPEInPlace(aq, visualPos, totalTokens, NumHeads, HeadDim, visualPos.Length, 10000.0f);
-                Apply1DRoPEInPlace(ak, audioPos, totalATok, NumHeads, HeadDim, audioPos.Length, 10000.0f);
-            }
+                // Split interleaved [latentT * audioTokPerFrame, 2, Dim] -> K, V
+                var ak = new float[latentT * audioTokPerFrame * Dim];
+                var av = new float[latentT * audioTokPerFrame * Dim];
+                int totalATok = latentT * audioTokPerFrame;
+                for (int t = 0; t < totalATok; t++)
+                {
+                    Array.Copy(akv, t * 2 * Dim, ak, t * Dim, Dim);
+                    Array.Copy(akv, (t * 2 + 1) * Dim, av, t * Dim, Dim);
+                }
 
-            var aOut = new float[totalTokens * Dim];
-            for (int f = 0; f < latentT; f++)
-            {
-                var qF = new float[spatialTokens * Dim];
-                var kF = new float[audioTokPerFrame * Dim];
-                var vF = new float[audioTokPerFrame * Dim];
-                Array.Copy(aq, f * spatialTokens * Dim, qF, 0, qF.Length);
-                Array.Copy(ak, f * audioTokPerFrame * Dim, kF, 0, kF.Length);
-                Array.Copy(av, f * audioTokPerFrame * Dim, vF, 0, vF.Length);
-                var oF = AttentionCpu(qF, kF, vF, spatialTokens, audioTokPerFrame, scale);
-                Array.Copy(oF, 0, aOut, f * spatialTokens * Dim, oF.Length);
+                if (humanNum == 2 && visualPos != null && audioPos != null)
+                {
+                    Apply1DRoPEInPlace(aq, visualPos, totalTokens, NumHeads, HeadDim, visualPos.Length, 10000.0f);
+                    Apply1DRoPEInPlace(ak, audioPos, totalATok, NumHeads, HeadDim, audioPos.Length, 10000.0f);
+                }
+
+                var aOut = new float[totalTokens * Dim];
+                for (int f = 0; f < latentT; f++)
+                {
+                    var qF = new float[spatialTokens * Dim];
+                    var kF = new float[audioTokPerFrame * Dim];
+                    var vF = new float[audioTokPerFrame * Dim];
+                    Array.Copy(aq, f * spatialTokens * Dim, qF, 0, qF.Length);
+                    Array.Copy(ak, f * audioTokPerFrame * Dim, kF, 0, kF.Length);
+                    Array.Copy(av, f * audioTokPerFrame * Dim, vF, 0, vF.Length);
+                    var oF = AttentionCpu(qF, kF, vF, spatialTokens, audioTokPerFrame, scale);
+                    Array.Copy(oF, 0, aOut, f * spatialTokens * Dim, oF.Length);
+                }
+                var aProj = ApplyLinearCpu(aOut, totalTokens, blk.AudioProj);
+                for (int i = 0; i < x.Length; i++) x[i] += aProj[i];
             }
-            var aProj = ApplyLinearCpu(aOut, totalTokens, blk.AudioProj);
-            for (int i = 0; i < x.Length; i++) x[i] += aProj[i];
 
             // 4. FFN
             ApplyAdaLnCpu(x, normBuf, totalTokens, Dim, mod, 3 * Dim, 4 * Dim);
@@ -1434,7 +1633,7 @@ public sealed unsafe partial class WanInfiniteTalkDiT : IDisposable
         int totalTokens = latentT * tokenH * tokenW;
         var norm = new float[totalTokens * Dim];
         var mod = new float[2 * Dim];
-        for (int i = 0; i < mod.Length; i++) mod[i] = _headMod[i] + timeE[i % Dim];
+        for (int i = 0; i < mod.Length; i++) mod[i] = _headModEffective[i] + timeE[i % Dim];
 
         ApplyAdaLnCpu(tokens, norm, totalTokens, Dim, mod, 0, Dim);
         var patchOut = ApplyLinearCpu(norm, totalTokens, _headLin);
@@ -1475,9 +1674,27 @@ public sealed unsafe partial class WanInfiniteTalkDiT : IDisposable
         {
             QuantKernels.MatMulBatch(lin.Weight.QuantType, lin.Weight.DataPtr(), px, py, inC, outC, batchSize);
         }
+        if (lin.DiffWeight != null && MathF.Abs(_loraScale) > 1e-6f)
+        {
+            var dw = lin.DiffWeight;
+            float sc = _loraScale;
+            Parallel.For(0, batchSize, b =>
+            {
+                int xOff = b * inC;
+                int yOff = b * outC;
+                for (int o = 0; o < outC; o++)
+                {
+                    double s = 0;
+                    int wOff = o * inC;
+                    for (int k = 0; k < inC; k++) s += x[xOff + k] * dw[wOff + k];
+                    y[yOff + o] += sc * (float)s;
+                }
+            });
+        }
         if (lin.Lora != null && MathF.Abs(_loraScale) > 1e-6f)
         {
             var l = lin.Lora;
+            float effScale = _loraScale * l.AlphaScale;
             var mid = new float[batchSize * l.Rank];
             Parallel.For(0, batchSize, b =>
             {
@@ -1498,7 +1715,7 @@ public sealed unsafe partial class WanInfiniteTalkDiT : IDisposable
                     int uOff = o * l.Rank;
                     for (int r = 0; r < l.Rank; r++)
                         s += mid[mOff + r] * (float)BitConverter.UInt16BitsToHalf(l.UpF16[uOff + r]);
-                    y[yOff + o] += _loraScale * (float)s;
+                    y[yOff + o] += effScale * (float)s;
                 }
             });
         }
