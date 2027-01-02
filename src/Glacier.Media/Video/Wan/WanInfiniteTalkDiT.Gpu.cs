@@ -265,6 +265,7 @@ public sealed unsafe partial class WanInfiniteTalkDiT
             for (int i = 0; i < NumLayers; i++) _packedSlabs[i] = null;
         }
         FreeResidentBlocks();
+        FreeMetalResidentBlocks();
     }
 
     private void FreeResidentBlocks()
@@ -347,6 +348,7 @@ public sealed unsafe partial class WanInfiniteTalkDiT
     /// </summary>
     public void ReleaseGpuBuffers()
     {
+        ReleaseMetalBuffers();
         if (_gpu == null) return;
         _gpu.Synchronize();
         FreeResidentBlocks();

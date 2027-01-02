@@ -64,9 +64,9 @@ public sealed unsafe partial class WanAudioDiT : IDisposable
     public int OutChannels { get; }
     public int AudioTokenCount { get; }
 
-    public bool IsGpuAccelerated => _gpu != null && _gpuWeightsReady;
-    public string ActiveBackend => IsGpuAccelerated ? _gpu!.ActiveBackend : "Cpu";
-    public string? GpuDeviceName => _gpu?.DeviceName;
+    public bool IsGpuAccelerated => (_gpu != null && _gpuWeightsReady) || IsMetalAccelerated;
+    public string ActiveBackend => (_gpu != null && _gpuWeightsReady) ? _gpu.ActiveBackend : (IsMetalAccelerated ? "Metal" : "Cpu");
+    public string? GpuDeviceName => _gpu?.DeviceName ?? _metalCtx?.DeviceName;
     public int TeaCacheSkipCount { get; private set; }
     public ulong WeightVramBytes { get; private set; }
 
@@ -171,6 +171,7 @@ public sealed unsafe partial class WanAudioDiT : IDisposable
         _headMod = headMod; _headLin = headLin;
 
         InitializeGpu(devicePreference);
+        if (!IsGpuAccelerated) TryInitMetal(devicePreference);
     }
 
     public static WanAudioDiT Open(string safetensorsPath, MediaDevicePreference devicePreference = MediaDevicePreference.Auto)
@@ -335,6 +336,7 @@ public sealed unsafe partial class WanAudioDiT : IDisposable
         _cachedAudioRef = null; _cachedAudioTokens = null;
         _audioTokensCache.Clear();
         _kvCacheValid = false;
+        _mKvCacheValid = false;
         _teaCacheCallCount = 0;
         _teaCacheShouldCalc = true;
         _teaCacheAccumL1 = 0;
@@ -446,6 +448,7 @@ public sealed unsafe partial class WanAudioDiT : IDisposable
             _cachedTxtProj = ProjectText(textEmbeds, textSeqLen);
             _cachedTxtRef = textEmbeds;
             _kvCacheValid = false;
+        _mKvCacheValid = false;
         }
         bool imgChanged = !ReferenceEquals(_cachedImgRef, clipEmbeds);
         if (imgChanged)
@@ -453,6 +456,7 @@ public sealed unsafe partial class WanAudioDiT : IDisposable
             _cachedImgProj = ProjectClipImage(clipEmbeds, ClipSeqLen);
             _cachedImgRef = clipEmbeds;
             _kvCacheValid = false;
+        _mKvCacheValid = false;
         }
 
         // 4. Audio projection -> [latentT, AudioTokenCount, Dim] (cached when uncond zeros or same cond audio passed)
@@ -497,9 +501,15 @@ public sealed unsafe partial class WanAudioDiT : IDisposable
         if (!teaSkip)
         {
             float[] oriX = _teaCacheEnabled ? (float[])xTokens.Clone() : Array.Empty<float>();
-            if (IsGpuAccelerated)
+            if (_gpu != null && _gpuWeightsReady)
             {
                 outTokens = ExecuteBlocksGpu(
+                    xTokens, timeE0, _cachedTxtProj!, textSeqLen, _cachedImgProj!, ClipSeqLen,
+                    audioTokens, latentT, spatialTokens, audioScale);
+            }
+            else if (IsMetalAccelerated)
+            {
+                outTokens = ExecuteBlocksMetal(
                     xTokens, timeE0, _cachedTxtProj!, textSeqLen, _cachedImgProj!, ClipSeqLen,
                     audioTokens, latentT, spatialTokens, audioScale);
             }
@@ -559,12 +569,14 @@ public sealed unsafe partial class WanAudioDiT : IDisposable
             _cachedTxtProj = ProjectText(textEmbeds, textSeqLen);
             _cachedTxtRef = textEmbeds;
             _kvCacheValid = false;
+        _mKvCacheValid = false;
         }
         if (!ReferenceEquals(_cachedImgRef, clipEmbeds))
         {
             _cachedImgProj = ProjectClipImage(clipEmbeds, ClipSeqLen);
             _cachedImgRef = clipEmbeds;
             _kvCacheValid = false;
+        _mKvCacheValid = false;
         }
 
         var speakerAudioTokens = new float[speakers.Count][];
@@ -614,9 +626,15 @@ public sealed unsafe partial class WanAudioDiT : IDisposable
         if (!teaSkip)
         {
             float[] oriX = _teaCacheEnabled ? (float[])xTokens.Clone() : Array.Empty<float>();
-            if (IsGpuAccelerated)
+            if (_gpu != null && _gpuWeightsReady)
             {
                 outTokens = ExecuteBlocksGpuMultiSpeaker(
+                    xTokens, timeE0, _cachedTxtProj!, textSeqLen, _cachedImgProj!, ClipSeqLen,
+                    speakerAudioTokens, speakerMasks, latentT, spatialTokens, audioScale);
+            }
+            else if (IsMetalAccelerated)
+            {
+                outTokens = ExecuteBlocksMetalMultiSpeaker(
                     xTokens, timeE0, _cachedTxtProj!, textSeqLen, _cachedImgProj!, ClipSeqLen,
                     speakerAudioTokens, speakerMasks, latentT, spatialTokens, audioScale);
             }
@@ -1208,5 +1226,6 @@ public sealed unsafe partial class WanAudioDiT : IDisposable
         if (_disposed) return;
         _disposed = true;
         DisposeGpu();
+        DisposeMetal();
     }
 }

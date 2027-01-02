@@ -75,9 +75,9 @@ public sealed unsafe partial class WanInfiniteTalkDiT : IDisposable
     public int AudioOutDim => Config.AudioOutDim;
     public float LoraScale => _loraScale;
 
-    public bool IsGpuAccelerated => _gpu != null && _gpuReady;
-    public string ActiveBackend => IsGpuAccelerated ? _gpu!.ActiveBackend : "Cpu";
-    public string? GpuDeviceName => _gpu?.DeviceName;
+    public bool IsGpuAccelerated => (_gpu != null && _gpuReady) || IsMetalAccelerated;
+    public string ActiveBackend => (_gpu != null && _gpuReady) ? _gpu.ActiveBackend : (IsMetalAccelerated ? "Metal" : "Cpu");
+    public string? GpuDeviceName => _gpu?.DeviceName ?? _metalCtx?.DeviceName;
     public ulong BlockSlotVramBytes { get; private set; }
     public long LastPcieWaitMs { get; private set; }
     public long LastComputeMs { get; private set; }
@@ -527,6 +527,7 @@ public sealed unsafe partial class WanInfiniteTalkDiT : IDisposable
             model.ApplyLoraScaleToEffectiveParams();
             model.LogLoraMagnitudeSanity();
             model.InitializeGpu(devicePreference);
+            if (!model.IsGpuAccelerated) model.TryInitMetal(devicePreference);
 
             GlacierDiagnostics.LogInformation(
                 $"[InfiniteTalk] Loaded {cfg.NumLayers}L dim={cfg.Dim} ffn={cfg.FfnDim} heads={cfg.NumHeads} " +
@@ -680,6 +681,7 @@ public sealed unsafe partial class WanInfiniteTalkDiT : IDisposable
         model._pinnedHandles.AddRange(pinned);
         model.ApplyLoraScaleToEffectiveParams();
         model.InitializeGpu(devicePreference);
+        if (!model.IsGpuAccelerated) model.TryInitMetal(devicePreference);
         return model;
     }
 
@@ -1030,13 +1032,17 @@ public sealed unsafe partial class WanInfiniteTalkDiT : IDisposable
 
         Ensure3DRoPE(latentT, tokenH, tokenW);
 
-        float[] outTokens = IsGpuAccelerated
+        float[] outTokens = (_gpu != null && _gpuReady)
             ? ExecuteBlocksGpu(
                 xTokens, timeE0, _cachedTxtProj!, textSeqLen, _cachedImgProj!, Config.ClipSeqLen,
                 audioCombined, audioTokPerFrame, humanNum, refTargetMasks, latentT, spatialTokens)
-            : ExecuteBlocksCpu(
-                xTokens, timeE0, _cachedTxtProj!, textSeqLen, _cachedImgProj!, Config.ClipSeqLen,
-                audioCombined, audioTokPerFrame, humanNum, refTargetMasks, latentT, spatialTokens);
+            : IsMetalAccelerated
+                ? ExecuteBlocksMetal(
+                    xTokens, timeE0, _cachedTxtProj!, textSeqLen, _cachedImgProj!, Config.ClipSeqLen,
+                    audioCombined, audioTokPerFrame, humanNum, refTargetMasks, latentT, spatialTokens)
+                : ExecuteBlocksCpu(
+                    xTokens, timeE0, _cachedTxtProj!, textSeqLen, _cachedImgProj!, Config.ClipSeqLen,
+                    audioCombined, audioTokPerFrame, humanNum, refTargetMasks, latentT, spatialTokens);
 
         float[] result = ApplyHeadAndUnpatchify(outTokens, timeE, latentT, latentH, latentW);
         TotalForwardMs = swTotal.ElapsedMilliseconds;
@@ -1727,6 +1733,7 @@ public sealed unsafe partial class WanInfiniteTalkDiT : IDisposable
         if (_disposed) return;
         _disposed = true;
         DisposeGpu();
+        DisposeMetal();
         foreach (var h in _pinnedHandles) if (h.IsAllocated) h.Free();
         _pinnedHandles.Clear();
         _baseGguf?.Dispose(); _baseGguf = null;

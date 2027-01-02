@@ -35,10 +35,10 @@ public unsafe sealed partial class Wan3DVaeEncoder
     private readonly Dictionary<string, IntPtr> _gpuWeightsF16 = new(StringComparer.Ordinal);
     private readonly Dictionary<string, (IntPtr W0, IntPtr W1, IntPtr W2)> _gpuDeinterleavedTapF16 = new(StringComparer.Ordinal);
 
-    public bool IsGpuAccelerated => _gpu != null;
+    public bool IsGpuAccelerated => _gpu != null || IsMetalAccelerated;
     public bool IsFp16TensorCoreEnabled => _gpu != null && UseFp16TensorCore;
-    public string? GpuDeviceName => _gpu?.DeviceName;
-    public string ActiveBackend => _gpu != null ? _gpu.ActiveBackend : "Cpu";
+    public string? GpuDeviceName => _gpu?.DeviceName ?? _metalCtx?.DeviceName;
+    public string ActiveBackend => _gpu != null ? _gpu.ActiveBackend : (IsMetalAccelerated ? "Metal" : "Cpu");
 
     private void InitializeGpuRuntime(MediaDevicePreference devicePreference)
     {
@@ -47,7 +47,10 @@ public unsafe sealed partial class Wan3DVaeEncoder
 
         MediaGpuRuntime? runtime = MediaGpuRuntime.TryAcquire(devicePreference);
         if (runtime == null)
+        {
+            TryInitMetal(devicePreference);
             return;
+        }
 
         try
         {
