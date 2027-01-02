@@ -233,7 +233,8 @@ public sealed unsafe partial class Ltx2DiT
         float[] vCaSs, float[] vCaGate,
         float[] aCaSs, float[] aCaGate,
         int prefTok = 0, int suffTok = 0,
-        float[]? vTembClean = null, float[]? vCaSsClean = null, float[]? vCaGateClean = null)
+        float[]? vTembClean = null, float[]? vCaSsClean = null, float[]? vCaGateClean = null,
+        bool skipA2vCrossAttn = false)
     {
         bool hasCond = (prefTok > 0 || suffTok > 0) && vTembClean != null && vCaSsClean != null && vCaGateClean != null;
         int midTok = vTokens - prefTok - suffTok;
@@ -468,17 +469,20 @@ public sealed unsafe partial class Ltx2DiT
             }
 
             // 3. Bidirectional Audio <-> Video Cross-Modal Attention
-            AdaLnVideoM(useHalfV, isCrossAttn: true, vSB, 0);
-            if (useHalfA) ltx.AdaLnToHalf(ws.AX, ws.AYH, curACaMod.SubSlice(aSB, aSB), curACaMod.SubSlice(0, aSB), aFrames, aDim);
-            else ltx.AdaLn(ws.AX, ws.AY, curACaMod.SubSlice(aSB, aSB), curACaMod.SubSlice(0, aSB), aFrames, aDim);
-            Linear(BlockLayout.A2VQ_W, BlockLayout.A2VQ_B, ws.VY, ws.VYH, ws.CmVQ, vTokens, Ltx2LoraTarget.A2VQ, useHalfV);
-            Linear(BlockLayout.A2VK_W, BlockLayout.A2VK_B, ws.AY, ws.AYH, ws.CmAK, aFrames, Ltx2LoraTarget.A2VK, useHalfA);
-            Linear(BlockLayout.A2VV_W, BlockLayout.A2VV_B, ws.AY, ws.AYH, ws.CmAV, aFrames, Ltx2LoraTarget.A2VV, useHalfA);
-            ltx.RmsNormRopeSplitHeadBand(ws.CmVQ, Slice(BlockLayout.A2VNormQ), ws.VCaRopeCos, ws.VCaRopeSin, vTokens, aHeads, aHeadDim, Config.NormEps);
-            ltx.RmsNormRopeSplitHeadBand(ws.CmAK, Slice(BlockLayout.A2VNormK), ws.ARopeCos, ws.ARopeSin, aFrames, aHeads, aHeadDim, Config.NormEps);
-            ltx.AttentionFlash(ws.CmVQ, ws.CmAK, ws.CmAV, ws.CmVAttn, aHeads, aHeadDim, vTokens, aFrames, aScale);
-            if (useHalfCmV) inf.FloatToHalf(ws.CmVAttn, ws.CmVAttnH, (uint)(vTokens * aDim));
-            Linear(BlockLayout.A2VO_W, BlockLayout.A2VO_B, ws.CmVAttn, ws.CmVAttnH, ws.VQ, vTokens, Ltx2LoraTarget.A2VO, useHalfCmV);
+            if (!skipA2vCrossAttn)
+            {
+                AdaLnVideoM(useHalfV, isCrossAttn: true, vSB, 0);
+                if (useHalfA) ltx.AdaLnToHalf(ws.AX, ws.AYH, curACaMod.SubSlice(aSB, aSB), curACaMod.SubSlice(0, aSB), aFrames, aDim);
+                else ltx.AdaLn(ws.AX, ws.AY, curACaMod.SubSlice(aSB, aSB), curACaMod.SubSlice(0, aSB), aFrames, aDim);
+                Linear(BlockLayout.A2VQ_W, BlockLayout.A2VQ_B, ws.VY, ws.VYH, ws.CmVQ, vTokens, Ltx2LoraTarget.A2VQ, useHalfV);
+                Linear(BlockLayout.A2VK_W, BlockLayout.A2VK_B, ws.AY, ws.AYH, ws.CmAK, aFrames, Ltx2LoraTarget.A2VK, useHalfA);
+                Linear(BlockLayout.A2VV_W, BlockLayout.A2VV_B, ws.AY, ws.AYH, ws.CmAV, aFrames, Ltx2LoraTarget.A2VV, useHalfA);
+                ltx.RmsNormRopeSplitHeadBand(ws.CmVQ, Slice(BlockLayout.A2VNormQ), ws.VCaRopeCos, ws.VCaRopeSin, vTokens, aHeads, aHeadDim, Config.NormEps);
+                ltx.RmsNormRopeSplitHeadBand(ws.CmAK, Slice(BlockLayout.A2VNormK), ws.ARopeCos, ws.ARopeSin, aFrames, aHeads, aHeadDim, Config.NormEps);
+                ltx.AttentionFlash(ws.CmVQ, ws.CmAK, ws.CmAV, ws.CmVAttn, aHeads, aHeadDim, vTokens, aFrames, aScale);
+                if (useHalfCmV) inf.FloatToHalf(ws.CmVAttn, ws.CmVAttnH, (uint)(vTokens * aDim));
+                Linear(BlockLayout.A2VO_W, BlockLayout.A2VO_B, ws.CmVAttn, ws.CmVAttnH, ws.VQ, vTokens, Ltx2LoraTarget.A2VO, useHalfCmV);
+            }
 
             AdaLnVideoM(useHalfV, isCrossAttn: true, 3 * vSB, 2 * vSB);
             if (useHalfA) ltx.AdaLnToHalf(ws.AX, ws.AYH, curACaMod.SubSlice(3 * aSB, aSB), curACaMod.SubSlice(2 * aSB, aSB), aFrames, aDim);
@@ -492,7 +496,8 @@ public sealed unsafe partial class Ltx2DiT
             if (useHalfA) inf.FloatToHalf(ws.CmAAttn, ws.CmAAttnH, (uint)(aFrames * aDim));
             Linear(BlockLayout.V2AO_W, BlockLayout.V2AO_B, ws.CmAAttn, ws.CmAAttnH, ws.AQ, aFrames, Ltx2LoraTarget.V2AO, useHalfA);
 
-            ResidualGatedVideoM(ws.VQ, isCrossAttn: true, 4 * vSB);
+            if (!skipA2vCrossAttn)
+                ResidualGatedVideoM(ws.VQ, isCrossAttn: true, 4 * vSB);
             ltx.ResidualGated(ws.AX, ws.AQ, curACaMod.SubSlice(4 * aSB, aSB), aFrames * aDim, aDim);
 
             // 4a. Video FFN

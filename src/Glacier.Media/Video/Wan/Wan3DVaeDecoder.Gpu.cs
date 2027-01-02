@@ -16,20 +16,39 @@ public unsafe sealed partial class Wan3DVaeDecoder
     private IntPtr _fnVaeClampRgb;
     private IntPtr _fnWanRmsNormSilu;
     private IntPtr _fnWanSpatialAttn;
+    private IntPtr _fnConv3dImplicit;
+    private IntPtr _fnGemmF16Async;
+    private IntPtr _fnF32ToF16;
+    private IntPtr _fnTransposeTcToCt;
+    private IntPtr _fnNchwToNhwcF16;
+    private IntPtr _fnNhwcToNchwF32;
+
+    private bool HasFusedNhwcTranspose =>
+        _fnNchwToNhwcF16 != IntPtr.Zero && _fnNhwcToNchwF32 != IntPtr.Zero;
+
+    private bool UseFp16TensorCore =>
+        _fnConv3dImplicit != IntPtr.Zero &&
+        _fnGemmF16Async != IntPtr.Zero &&
+        (HasFusedNhwcTranspose || (_fnF32ToF16 != IntPtr.Zero && _fnTransposeTcToCt != IntPtr.Zero));
 
     private readonly Dictionary<string, IntPtr> _gpuWeights = new(StringComparer.Ordinal);
     private readonly Dictionary<string, (IntPtr W0, IntPtr W1, IntPtr W2)> _gpuDeinterleavedWeights = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, IntPtr> _gpuWeightsF16 = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, IntPtr> _gpuConv2dTapF16 = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (IntPtr W0, IntPtr W1, IntPtr W2)> _gpuDeinterleavedTapF16 = new(StringComparer.Ordinal);
 
     public bool IsGpuAccelerated => _gpu != null;
+    public bool IsFp16TensorCoreEnabled => _gpu != null && UseFp16TensorCore;
     public string? GpuDeviceName => _gpu?.DeviceName;
     public string ActiveBackend => _gpu != null ? _gpu.ActiveBackend : "Cpu";
 
     /// <summary>
     /// Maximum latent spatial tile edge (in latent cells, 8 pixels/cell) for automatic GPU spatial-temporal
-    /// tiled decoding. Default <c>32</c> (256×256 pixel tiles) keeps 3D causal feature cache VRAM under ~450 MiB
-    /// even at 480p and 720p on 8 GB GPUs. Set to <c>0</c> to disable automatic spatial tiling.
+    /// tiled decoding. Default <c>28</c> (224×224 pixel tiles, <c>HW = 50,176 &lt;= 65,535</c>) keeps every stage
+    /// within the <c>qwen3_transpose_tc_to_ct_f32</c> gridY limit for FP16 Tensor-Core decoding while capping
+    /// feature cache VRAM even at 480p and 720p. Set to <c>0</c> to disable automatic spatial tiling.
     /// </summary>
-    public int MaxGpuTileLatentSize { get; set; } = 32;
+    public int MaxGpuTileLatentSize { get; set; } = 28;
 
     /// <summary>
     /// Minimum spatial tile overlap (in latent cells, 8 pixels/cell) blended with C¹ raised-cosine weights
@@ -56,8 +75,14 @@ public unsafe sealed partial class Wan3DVaeDecoder
             _fnVaeClampRgb = _gpu.GetFunction("vae_clamp_rgb");
             _fnWanRmsNormSilu = _gpu.GetFunction("wan_rmsnorm_silu");
             _fnWanSpatialAttn = _gpu.GetFunction("wan_spatial_attention");
+            _fnConv3dImplicit = _gpu.TryGetFunction("conv3d_k3_implicit_f16_mma");
+            _fnGemmF16Async = _gpu.TryGetFunction("gemm_f16_mma_async");
+            _fnF32ToF16 = _gpu.TryGetFunction("f32_to_f16_batch");
+            _fnTransposeTcToCt = _gpu.TryGetFunction("qwen3_transpose_tc_to_ct_f32");
+            _fnNchwToNhwcF16 = _gpu.TryGetFunction("nchw_f32_to_nhwc_f16");
+            _fnNhwcToNchwF32 = _gpu.TryGetFunction("nhwc_f32_to_nchw_f32");
             GlacierDiagnostics.LogInformation(
-                $"[Wan3DVaeDecoder] Initialized {_gpu.ActiveBackend} backend on {_gpu.DeviceName} ({_gpu.ArchString}).");
+                $"[Wan3DVaeDecoder] Initialized {_gpu.ActiveBackend} backend on {_gpu.DeviceName} ({_gpu.ArchString}, FP16-MMA={UseFp16TensorCore}, FusedNHWC={HasFusedNhwcTranspose}).");
         }
         catch (Exception ex)
         {
@@ -85,6 +110,26 @@ public unsafe sealed partial class Wan3DVaeDecoder
             if (kvp.Value.W2 != IntPtr.Zero) _gpu.FreeDevice(kvp.Value.W2);
         }
         _gpuDeinterleavedWeights.Clear();
+
+        foreach (var kvp in _gpuWeightsF16)
+        {
+            if (kvp.Value != IntPtr.Zero) _gpu.FreeDevice(kvp.Value);
+        }
+        _gpuWeightsF16.Clear();
+
+        foreach (var kvp in _gpuConv2dTapF16)
+        {
+            if (kvp.Value != IntPtr.Zero) _gpu.FreeDevice(kvp.Value);
+        }
+        _gpuConv2dTapF16.Clear();
+
+        foreach (var kvp in _gpuDeinterleavedTapF16)
+        {
+            if (kvp.Value.W0 != IntPtr.Zero) _gpu.FreeDevice(kvp.Value.W0);
+            if (kvp.Value.W1 != IntPtr.Zero) _gpu.FreeDevice(kvp.Value.W1);
+            if (kvp.Value.W2 != IntPtr.Zero) _gpu.FreeDevice(kvp.Value.W2);
+        }
+        _gpuDeinterleavedTapF16.Clear();
 
         _gpu.Dispose();
         _gpu = null;
@@ -258,6 +303,306 @@ public unsafe sealed partial class Wan3DVaeDecoder
         return tuple;
     }
 
+    private static ushort ToHalfBitsClamped(float v)
+        => BitConverter.HalfToUInt16Bits((Half)Math.Clamp(v, -65504.0f, 65504.0f));
+
+    private IntPtr GetGpuWeightF16(string name)
+    {
+        if (_gpuWeightsF16.TryGetValue(name, out var cached)) return cached;
+
+        float[] raw = LoadTensorFloats(_weights, name);
+        ushort[] f16 = new ushort[raw.Length];
+        if (raw.Length >= 65536)
+            System.Threading.Tasks.Parallel.For(0, raw.Length, i => f16[i] = ToHalfBitsClamped(raw[i]));
+        else
+            for (int i = 0; i < raw.Length; i++) f16[i] = ToHalfBitsClamped(raw[i]);
+
+        nuint bytes = (nuint)((long)f16.Length * sizeof(ushort));
+        IntPtr dMem = _gpu!.AllocateDevice(bytes);
+        fixed (ushort* p = f16)
+        {
+            _gpu.CopyToDevice(dMem, (IntPtr)p, bytes);
+        }
+        _gpuWeightsF16[name] = dMem;
+        return dMem;
+    }
+
+    private IntPtr GetGpuConv2dTapWeightF16(string name, int outC, int inC)
+    {
+        if (_gpuConv2dTapF16.TryGetValue(name, out var cached)) return cached;
+
+        float[] raw = LoadTensorFloats(_weights, name);
+        int tapStride = checked(outC * inC);
+        int expectedLen = checked(9 * tapStride);
+        if (raw.Length != expectedLen)
+            throw new InvalidDataException($"Tensor '{name}' length {raw.Length} does not match expected {expectedLen} ({outC}x{inC}x3x3).");
+
+        ushort[] f16 = new ushort[expectedLen];
+        System.Threading.Tasks.Parallel.For(0, outC, oc =>
+        {
+            for (int ic = 0; ic < inC; ic++)
+            {
+                int srcBase = (oc * inC + ic) * 9;
+                int dstBase = oc * inC + ic;
+                for (int tap = 0; tap < 9; tap++)
+                    f16[tap * tapStride + dstBase] = ToHalfBitsClamped(raw[srcBase + tap]);
+            }
+        });
+
+        nuint bytes = (nuint)((long)expectedLen * sizeof(ushort));
+        IntPtr dMem = _gpu!.AllocateDevice(bytes);
+        fixed (ushort* p = f16)
+        {
+            _gpu.CopyToDevice(dMem, (IntPtr)p, bytes);
+        }
+        _gpuConv2dTapF16[name] = dMem;
+        return dMem;
+    }
+
+    private (IntPtr W0, IntPtr W1, IntPtr W2) GetGpuDeinterleavedTapWeightsF16(string name, int outC, int inC)
+    {
+        if (_gpuDeinterleavedTapF16.TryGetValue(name, out var cached)) return cached;
+
+        float[] raw = LoadTensorFloats(_weights, name);
+        int tapStride = checked(outC * inC);
+        int sliceLen = checked(9 * tapStride);
+        int expectedLen = checked(3 * sliceLen);
+        if (raw.Length != expectedLen)
+            throw new InvalidDataException($"Tensor '{name}' length {raw.Length} does not match expected {expectedLen} ({outC}x{inC}x3x3x3).");
+
+        ushort[] w0 = new ushort[sliceLen];
+        ushort[] w1 = new ushort[sliceLen];
+        ushort[] w2 = new ushort[sliceLen];
+
+        System.Threading.Tasks.Parallel.For(0, outC, oc =>
+        {
+            for (int ic = 0; ic < inC; ic++)
+            {
+                int pairIdx = oc * inC + ic;
+                int srcBase = pairIdx * 27;
+                for (int tap = 0; tap < 9; tap++)
+                {
+                    int dstIdx = tap * tapStride + pairIdx;
+                    w0[dstIdx] = ToHalfBitsClamped(raw[srcBase + tap]);
+                    w1[dstIdx] = ToHalfBitsClamped(raw[srcBase + 9 + tap]);
+                    w2[dstIdx] = ToHalfBitsClamped(raw[srcBase + 18 + tap]);
+                }
+            }
+        });
+
+        nuint sliceBytes = (nuint)((long)sliceLen * sizeof(ushort));
+        IntPtr d0 = _gpu!.AllocateDevice(sliceBytes);
+        IntPtr d1 = IntPtr.Zero;
+        IntPtr d2 = IntPtr.Zero;
+        try
+        {
+            d1 = _gpu.AllocateDevice(sliceBytes);
+            d2 = _gpu.AllocateDevice(sliceBytes);
+            fixed (ushort* p0 = w0, p1 = w1, p2 = w2)
+            {
+                _gpu.CopyToDevice(d0, (IntPtr)p0, sliceBytes);
+                _gpu.CopyToDevice(d1, (IntPtr)p1, sliceBytes);
+                _gpu.CopyToDevice(d2, (IntPtr)p2, sliceBytes);
+            }
+        }
+        catch
+        {
+            if (d0 != IntPtr.Zero) _gpu.FreeDevice(d0);
+            if (d1 != IntPtr.Zero) _gpu.FreeDevice(d1);
+            if (d2 != IntPtr.Zero) _gpu.FreeDevice(d2);
+            throw;
+        }
+
+        var tuple = (d0, d1, d2);
+        _gpuDeinterleavedTapF16[name] = tuple;
+        return tuple;
+    }
+
+    private void LaunchF32ToF16(IntPtr dSrcF32, IntPtr dDstF16, int totalElems)
+    {
+        int n = totalElems;
+        void** pArgs = stackalloc void*[3];
+        pArgs[0] = &dSrcF32;
+        pArgs[1] = &dDstF16;
+        pArgs[2] = &n;
+        uint gridX = (uint)((((long)totalElems + 3) / 4 + 255) / 256);
+        _gpu!.LaunchKernel(_fnF32ToF16, gridX, 1, 1, 256, 1, 1, 0, IntPtr.Zero, (IntPtr)pArgs, "LaunchKernel(f32_to_f16_batch)");
+    }
+
+    private void LaunchTransposeTcToCt(IntPtr dDstPlanar, IntPtr dSrcTc, int outC, int totalOutLen, int curT)
+    {
+        int tStart = 0, accumulate = 0, clampAudio = 0;
+        void** pArgs = stackalloc void*[8];
+        pArgs[0] = &dDstPlanar;
+        pArgs[1] = &dSrcTc;
+        pArgs[2] = &outC;
+        pArgs[3] = &totalOutLen;
+        pArgs[4] = &tStart;
+        pArgs[5] = &curT;
+        pArgs[6] = &accumulate;
+        pArgs[7] = &clampAudio;
+        uint gridX = (uint)((curT + 255) / 256);
+        uint gridY = (uint)outC;
+        _gpu!.LaunchKernel(_fnTransposeTcToCt, gridX, gridY, 1, 256, 1, 1, 0, IntPtr.Zero, (IntPtr)pArgs, "LaunchKernel(qwen3_transpose_tc_to_ct_f32)");
+    }
+
+    private void LaunchNchwToNhwc(IntPtr dSrcNchw, IntPtr dDstNhwc, int c, int hw)
+        => LaunchTransposeTcToCt(dDstNhwc, dSrcNchw, outC: hw, totalOutLen: c, curT: c);
+
+    private void LaunchNhwcToNchw(IntPtr dSrcNhwc, IntPtr dDstNchw, int c, int hw)
+        => LaunchTransposeTcToCt(dDstNchw, dSrcNhwc, outC: c, totalOutLen: hw, curT: hw);
+
+    private void LaunchNchwF32ToNhwcF16(IntPtr dSrcNchw, IntPtr dDstNhwcF16, int c, int hw)
+    {
+        void** pArgs = stackalloc void*[4];
+        pArgs[0] = &dSrcNchw; pArgs[1] = &dDstNhwcF16; pArgs[2] = &c; pArgs[3] = &hw;
+        _gpu!.LaunchKernel(_fnNchwToNhwcF16, (uint)((hw + 255) / 256), (uint)c, 1, 256, 1, 1, 0, IntPtr.Zero, (IntPtr)pArgs, "nchw_f32_to_nhwc_f16");
+    }
+
+    private void LaunchNhwcF32ToNchwF32(IntPtr dSrcNhwc, IntPtr dDstNchw, int c, int hw)
+    {
+        void** pArgs = stackalloc void*[4];
+        pArgs[0] = &dSrcNhwc; pArgs[1] = &dDstNchw; pArgs[2] = &c; pArgs[3] = &hw;
+        _gpu!.LaunchKernel(_fnNhwcToNchwF32, (uint)((hw + 255) / 256), (uint)c, 1, 256, 1, 1, 0, IntPtr.Zero, (IntPtr)pArgs, "nhwc_f32_to_nchw_f32");
+    }
+
+    private void LaunchConv3dImplicitF16(IntPtr dXF16, IntPtr dYF32, IntPtr dWTapF16, IntPtr dBiasF32, IntPtr dResidualF32, int inC, int outC, int h, int w)
+    {
+        int t = 1, flags = 4; // bit 2 = spatial_2d (9-tap 3x3 zero-pad)
+        void** pArgs = stackalloc void*[11];
+        pArgs[0] = &dXF16;
+        pArgs[1] = &dWTapF16;
+        pArgs[2] = &dYF32;
+        pArgs[3] = &dBiasF32;
+        pArgs[4] = &dResidualF32;
+        pArgs[5] = &inC;
+        pArgs[6] = &outC;
+        pArgs[7] = &t;
+        pArgs[8] = &h;
+        pArgs[9] = &w;
+        pArgs[10] = &flags;
+        int totalN = h * w;
+        _gpu!.LaunchKernel(
+            _fnConv3dImplicit, (uint)((outC + 127) / 128), (uint)((totalN + 127) / 128), 1,
+            256, 1, 1, 0, IntPtr.Zero, (IntPtr)pArgs, "LaunchKernel(conv3d_k3_implicit_f16_mma)");
+    }
+
+    private void LaunchGemmF16Async(IntPtr dXF16, IntPtr dYF32, IntPtr dWF16, IntPtr dBiasF32, IntPtr dResidualF32, int batch, int outC, int inC)
+    {
+        void** pArgs = stackalloc void*[8];
+        pArgs[0] = &dYF32;
+        pArgs[1] = &dXF16;
+        pArgs[2] = &dWF16;
+        pArgs[3] = &inC;
+        pArgs[4] = &outC;
+        pArgs[5] = &batch;
+        pArgs[6] = &dBiasF32;
+        pArgs[7] = &dResidualF32;
+        _gpu!.LaunchKernel(
+            _fnGemmF16Async, (uint)((outC + 127) / 128), (uint)((batch + 127) / 128), 1,
+            256, 1, 1, 0, IntPtr.Zero, (IntPtr)pArgs, "LaunchKernel(gemm_f16_mma_async)");
+    }
+
+    private void LaunchConv1x1Smart(IntPtr dSrc, IntPtr dDst, string weightName, string? biasName, int inC, int outC, int spatial)
+    {
+        // gemm_f16_mma_async (f16a_cp_async_tile_128x32) requires inC to be a multiple of 32 (loads 32 halves/row without k bounds check).
+        bool spatialOk = HasFusedNhwcTranspose || spatial <= 65535;
+        if (UseFp16TensorCore && (inC & 31) == 0 && spatialOk && outC <= 65535 && (long)spatial * inC >= 4096)
+        {
+            var pool = _gpu!.BufferPool;
+            IntPtr dWF16 = GetGpuWeightF16(weightName);
+            IntPtr dB = biasName != null ? (TryGetGpuWeight(biasName) ?? IntPtr.Zero) : IntPtr.Zero;
+            int inElems = spatial * inC;
+            int outElems = spatial * outC;
+            var (dInF16, f16Cap) = pool.Rent((nuint)((long)inElems * sizeof(ushort)));
+            var (dOutNhwc, outCap) = pool.Rent((nuint)((long)outElems * sizeof(float)));
+            try
+            {
+                if (HasFusedNhwcTranspose)
+                {
+                    LaunchNchwF32ToNhwcF16(dSrc, dInF16, inC, spatial);
+                    LaunchGemmF16Async(dInF16, dOutNhwc, dWF16, dB, IntPtr.Zero, spatial, outC, inC);
+                    LaunchNhwcF32ToNchwF32(dOutNhwc, dDst, outC, spatial);
+                }
+                else
+                {
+                    var (dInNhwc, inCap) = pool.Rent((nuint)((long)inElems * sizeof(float)));
+                    try
+                    {
+                        LaunchNchwToNhwc(dSrc, dInNhwc, inC, spatial);
+                        LaunchF32ToF16(dInNhwc, dInF16, inElems);
+                        LaunchGemmF16Async(dInF16, dOutNhwc, dWF16, dB, IntPtr.Zero, spatial, outC, inC);
+                        LaunchNhwcToNchw(dOutNhwc, dDst, outC, spatial);
+                    }
+                    finally
+                    {
+                        pool.Return(dInNhwc, inCap);
+                    }
+                }
+            }
+            finally
+            {
+                pool.Return(dInF16, f16Cap);
+                pool.Return(dOutNhwc, outCap);
+            }
+            return;
+        }
+
+        IntPtr dW = GetGpuWeight(weightName);
+        IntPtr dBias = biasName != null ? (TryGetGpuWeight(biasName) ?? IntPtr.Zero) : IntPtr.Zero;
+        LaunchConv1x1(dSrc, dDst, dW, dBias, inC, outC, spatial);
+    }
+
+    private void LaunchConv3x3Smart(IntPtr dSrc, IntPtr dDst, string weightName, string? biasName, int inC, int outC, int h, int w)
+    {
+        int spatial = h * w;
+        bool spatialOk = HasFusedNhwcTranspose || spatial <= 65535;
+        if (UseFp16TensorCore && spatialOk && outC <= 65535)
+        {
+            var pool = _gpu!.BufferPool;
+            IntPtr dWTapF16 = GetGpuConv2dTapWeightF16(weightName, outC, inC);
+            IntPtr dB = biasName != null ? (TryGetGpuWeight(biasName) ?? IntPtr.Zero) : IntPtr.Zero;
+            int inElems = spatial * inC;
+            int outElems = spatial * outC;
+            var (dInF16, f16Cap) = pool.Rent((nuint)((long)inElems * sizeof(ushort)));
+            var (dOutNhwc, outCap) = pool.Rent((nuint)((long)outElems * sizeof(float)));
+            try
+            {
+                if (HasFusedNhwcTranspose)
+                {
+                    LaunchNchwF32ToNhwcF16(dSrc, dInF16, inC, spatial);
+                    LaunchConv3dImplicitF16(dInF16, dOutNhwc, dWTapF16, dB, IntPtr.Zero, inC, outC, h, w);
+                    LaunchNhwcF32ToNchwF32(dOutNhwc, dDst, outC, spatial);
+                }
+                else
+                {
+                    var (dInNhwc, inCap) = pool.Rent((nuint)((long)inElems * sizeof(float)));
+                    try
+                    {
+                        LaunchNchwToNhwc(dSrc, dInNhwc, inC, spatial);
+                        LaunchF32ToF16(dInNhwc, dInF16, inElems);
+                        LaunchConv3dImplicitF16(dInF16, dOutNhwc, dWTapF16, dB, IntPtr.Zero, inC, outC, h, w);
+                        LaunchNhwcToNchw(dOutNhwc, dDst, outC, spatial);
+                    }
+                    finally
+                    {
+                        pool.Return(dInNhwc, inCap);
+                    }
+                }
+            }
+            finally
+            {
+                pool.Return(dInF16, f16Cap);
+                pool.Return(dOutNhwc, outCap);
+            }
+            return;
+        }
+
+        IntPtr dW = GetGpuWeight(weightName);
+        IntPtr dBias = biasName != null ? (TryGetGpuWeight(biasName) ?? IntPtr.Zero) : IntPtr.Zero;
+        LaunchConv3x3(dSrc, dDst, dW, dBias, inC, outC, h, w);
+    }
+
     private void LaunchConv3x3(IntPtr dSrc, IntPtr dDst, IntPtr dW, IntPtr dB, int inC, int outC, int h, int w)
     {
         uint gridX = (uint)((w + 15) / 16);
@@ -400,7 +745,7 @@ public unsafe sealed partial class Wan3DVaeDecoder
         int targetFrames,
         int latentH,
         int latentW,
-        int maxTileLatent = 32,
+        int maxTileLatent = 28,
         int minOverlapLatent = 8)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -477,8 +822,6 @@ public unsafe sealed partial class Wan3DVaeDecoder
 
         float[] z = DenormalizeLatents(spatioTemporalLatents, temporalLatentFrames, latentH, latentW);
 
-        IntPtr dConv2W = GetGpuWeight("conv2.weight");
-        IntPtr dConv2B = GetGpuWeight("conv2.bias");
         var (dLatentTmp, latentCap) = pool.Rent((nuint)((long)frameLatentSize * sizeof(float)));
         var (dRgbDevice, rgbCap) = pool.Rent((nuint)rgbByteCount);
 
@@ -504,7 +847,7 @@ public unsafe sealed partial class Wan3DVaeDecoder
                 }
 
                 GpuFrame postQuant = AllocFrame(frameLatentSize);
-                LaunchConv1x1(dLatentTmp, postQuant.Ptr, dConv2W, dConv2B, 16, 16, spatialLatent);
+                LaunchConv1x1Smart(dLatentTmp, postQuant.Ptr, "conv2.weight", "conv2.bias", 16, 16, spatialLatent);
 
                 List<GpuFrame> decodedRgbPlanar = DecodeChunkGpu(postQuant, latentH, latentW, cache, firstChunk, AllocFrame);
                 try
@@ -580,9 +923,6 @@ public unsafe sealed partial class Wan3DVaeDecoder
         float[] zFull = DenormalizeLatents(spatioTemporalLatents, temporalLatentFrames, latentH, latentW);
         int fullFrameLatentSize = 16 * latentH * latentW;
 
-        IntPtr dConv2W = GetGpuWeight("conv2.weight");
-        IntPtr dConv2B = GetGpuWeight("conv2.bias");
-
         // Per-frame planar float32 RGB accumulators + shared spatial weight accumulator (frame 0)
         float[][] frameCanvasAccum = new float[targetFrames][];
         for (int f = 0; f < targetFrames; f++)
@@ -648,7 +988,7 @@ public unsafe sealed partial class Wan3DVaeDecoder
                         }
 
                         GpuFrame postQuant = AllocFrame(tileFrameLatentSize);
-                        LaunchConv1x1(dLatentTmp, postQuant.Ptr, dConv2W, dConv2B, 16, 16, tileSpatialLatent);
+                        LaunchConv1x1Smart(dLatentTmp, postQuant.Ptr, "conv2.weight", "conv2.bias", 16, 16, tileSpatialLatent);
 
                         List<GpuFrame> decodedRgbPlanar = DecodeChunkGpu(postQuant, sliceH, sliceW, cache, firstChunk, AllocFrame);
                         try
@@ -813,43 +1153,118 @@ public unsafe sealed partial class Wan3DVaeDecoder
     {
         var pool = _gpu!.BufferPool;
         var (cachedT0, cachedT1) = cache.GetPastFrames(prefix);
-        var (dW0, dW1, dW2) = GetGpuDeinterleavedWeight($"{prefix}.weight", outC, inC, 9);
-        IntPtr dB = TryGetGpuWeight($"{prefix}.bias") ?? IntPtr.Zero;
-
         int count = inputFrames.Count;
-        int outFloats = outC * H * W;
+        int spatial = H * W;
+        int outFloats = outC * spatial;
         var output = new List<GpuFrame>(count);
-        GpuFrame? accumTmp = (cachedT0 != null || cachedT1 != null || count > 1) ? allocFrame(outFloats) : null;
 
-        try
+        if (UseFp16TensorCore && (HasFusedNhwcTranspose || spatial <= 65535) && outC <= 65535)
         {
-            for (int k = 0; k < count; k++)
+            var (dW0, dW1, dW2) = GetGpuDeinterleavedTapWeightsF16($"{prefix}.weight", outC, inC);
+            IntPtr dB = TryGetGpuWeight($"{prefix}.bias") ?? IntPtr.Zero;
+            int inElems = inC * spatial;
+            nuint inF32Bytes = (nuint)((long)inElems * sizeof(float));
+            nuint inF16Bytes = (nuint)((long)inElems * sizeof(ushort));
+            nuint outF32Bytes = (nuint)((long)outFloats * sizeof(float));
+
+            bool fused = HasFusedNhwcTranspose;
+            var (dInNhwc, inNhwcCap) = fused ? (IntPtr.Zero, (nuint)0) : pool.Rent(inF32Bytes);
+            var (dOutNhwc, outNhwcCap) = pool.Rent(outF32Bytes);
+            var convertedF16 = new Dictionary<IntPtr, (IntPtr Ptr, nuint Cap)>();
+
+            IntPtr ConvertOnce(GpuFrame frame)
             {
-                GpuFrame? t0 = k == 0 ? cachedT0 : (k == 1 ? cachedT1 : inputFrames[k - 2]);
-                GpuFrame? t1 = k == 0 ? cachedT1 : inputFrames[k - 1];
-                GpuFrame t2 = inputFrames[k];
-
-                GpuFrame dst = allocFrame(outFloats);
-                LaunchConv3x3(t2.Ptr, dst.Ptr, dW2, dB, inC, outC, H, W);
-
-                if (t1 != null)
+                if (convertedF16.TryGetValue(frame.Ptr, out var existing))
+                    return existing.Ptr;
+                var rented = pool.Rent(inF16Bytes);
+                if (fused)
                 {
-                    LaunchConv3x3(t1.Ptr, accumTmp!.Ptr, dW1, IntPtr.Zero, inC, outC, H, W);
-                    LaunchTensorAdd(dst.Ptr, accumTmp.Ptr, outFloats);
+                    LaunchNchwF32ToNhwcF16(frame.Ptr, rented.Ptr, inC, spatial);
                 }
-
-                if (t0 != null)
+                else
                 {
-                    LaunchConv3x3(t0.Ptr, accumTmp!.Ptr, dW0, IntPtr.Zero, inC, outC, H, W);
-                    LaunchTensorAdd(dst.Ptr, accumTmp.Ptr, outFloats);
+                    LaunchNchwToNhwc(frame.Ptr, dInNhwc, inC, spatial);
+                    LaunchF32ToF16(dInNhwc, rented.Ptr, inElems);
                 }
+                convertedF16[frame.Ptr] = rented;
+                return rented.Ptr;
+            }
 
-                output.Add(dst);
+            try
+            {
+                for (int k = 0; k < count; k++)
+                {
+                    GpuFrame? t0 = k == 0 ? cachedT0 : (k == 1 ? cachedT1 : inputFrames[k - 2]);
+                    GpuFrame? t1 = k == 0 ? cachedT1 : inputFrames[k - 1];
+                    GpuFrame t2 = inputFrames[k];
+
+                    IntPtr f16T2 = ConvertOnce(t2);
+                    GpuFrame dst = allocFrame(outFloats);
+                    LaunchConv3dImplicitF16(f16T2, dOutNhwc, dW2, dB, IntPtr.Zero, inC, outC, H, W);
+
+                    if (t1 != null)
+                    {
+                        IntPtr f16T1 = ConvertOnce(t1);
+                        LaunchConv3dImplicitF16(f16T1, dOutNhwc, dW1, IntPtr.Zero, dOutNhwc, inC, outC, H, W);
+                    }
+
+                    if (t0 != null)
+                    {
+                        IntPtr f16T0 = ConvertOnce(t0);
+                        LaunchConv3dImplicitF16(f16T0, dOutNhwc, dW0, IntPtr.Zero, dOutNhwc, inC, outC, H, W);
+                    }
+
+                    if (fused)
+                        LaunchNhwcF32ToNchwF32(dOutNhwc, dst.Ptr, outC, spatial);
+                    else
+                        LaunchNhwcToNchw(dOutNhwc, dst.Ptr, outC, spatial);
+                    output.Add(dst);
+                }
+            }
+            finally
+            {
+                foreach (var entry in convertedF16.Values)
+                    pool.Return(entry.Ptr, entry.Cap);
+                if (dInNhwc != IntPtr.Zero) pool.Return(dInNhwc, inNhwcCap);
+                pool.Return(dOutNhwc, outNhwcCap);
             }
         }
-        finally
+        else
         {
-            accumTmp?.Release(pool);
+            var (dW0, dW1, dW2) = GetGpuDeinterleavedWeight($"{prefix}.weight", outC, inC, 9);
+            IntPtr dB = TryGetGpuWeight($"{prefix}.bias") ?? IntPtr.Zero;
+            GpuFrame? accumTmp = (cachedT0 != null || cachedT1 != null || count > 1) ? allocFrame(outFloats) : null;
+
+            try
+            {
+                for (int k = 0; k < count; k++)
+                {
+                    GpuFrame? t0 = k == 0 ? cachedT0 : (k == 1 ? cachedT1 : inputFrames[k - 2]);
+                    GpuFrame? t1 = k == 0 ? cachedT1 : inputFrames[k - 1];
+                    GpuFrame t2 = inputFrames[k];
+
+                    GpuFrame dst = allocFrame(outFloats);
+                    LaunchConv3x3(t2.Ptr, dst.Ptr, dW2, dB, inC, outC, H, W);
+
+                    if (t1 != null)
+                    {
+                        LaunchConv3x3(t1.Ptr, accumTmp!.Ptr, dW1, IntPtr.Zero, inC, outC, H, W);
+                        LaunchTensorAdd(dst.Ptr, accumTmp.Ptr, outFloats);
+                    }
+
+                    if (t0 != null)
+                    {
+                        LaunchConv3x3(t0.Ptr, accumTmp!.Ptr, dW0, IntPtr.Zero, inC, outC, H, W);
+                        LaunchTensorAdd(dst.Ptr, accumTmp.Ptr, outFloats);
+                    }
+
+                    output.Add(dst);
+                }
+            }
+            finally
+            {
+                accumTmp?.Release(pool);
+            }
         }
 
         if (count == 1)
@@ -944,14 +1359,11 @@ public unsafe sealed partial class Wan3DVaeDecoder
     {
         var pool = _gpu!.BufferPool;
         int spatial = H * W;
-        IntPtr dShortW = GetGpuWeight($"{prefix}.shortcut.weight");
-        IntPtr dShortB = TryGetGpuWeight($"{prefix}.shortcut.bias") ?? IntPtr.Zero;
-
         var shortcutFrames = new List<GpuFrame>(inputFrames.Count);
         for (int i = 0; i < inputFrames.Count; i++)
         {
             var sc = allocFrame(outC * spatial);
-            LaunchConv1x1(inputFrames[i].Ptr, sc.Ptr, dShortW, dShortB, inC, outC, spatial);
+            LaunchConv1x1Smart(inputFrames[i].Ptr, sc.Ptr, $"{prefix}.shortcut.weight", $"{prefix}.shortcut.bias", inC, outC, spatial);
             shortcutFrames.Add(sc);
         }
 
@@ -1028,10 +1440,6 @@ public unsafe sealed partial class Wan3DVaeDecoder
         var pool = _gpu!.BufferPool;
         int spatial = H * W;
         IntPtr dNormGamma = GetGpuWeight($"{prefix}.norm.gamma");
-        IntPtr dQkvW = GetGpuWeight($"{prefix}.to_qkv.weight");
-        IntPtr dQkvB = TryGetGpuWeight($"{prefix}.to_qkv.bias") ?? IntPtr.Zero;
-        IntPtr dProjW = GetGpuWeight($"{prefix}.proj.weight");
-        IntPtr dProjB = TryGetGpuWeight($"{prefix}.proj.bias") ?? IntPtr.Zero;
 
         var outputFrames = new List<GpuFrame>(inputFrames.Count);
         try
@@ -1047,7 +1455,7 @@ public unsafe sealed partial class Wan3DVaeDecoder
                 try
                 {
                     LaunchWanRmsNormSilu(frame.Ptr, normed.Ptr, dNormGamma, channels, spatial, applySilu: false);
-                    LaunchConv1x1(normed.Ptr, qkv.Ptr, dQkvW, dQkvB, channels, channels * 3, spatial);
+                    LaunchConv1x1Smart(normed.Ptr, qkv.Ptr, $"{prefix}.to_qkv.weight", $"{prefix}.to_qkv.bias", channels, channels * 3, spatial);
 
                     nint planeBytes = (nint)((long)channels * spatial * sizeof(float));
                     IntPtr dQ = qkv.Ptr;
@@ -1055,7 +1463,7 @@ public unsafe sealed partial class Wan3DVaeDecoder
                     IntPtr dV = qkv.Ptr + planeBytes * 2;
 
                     LaunchWanSpatialAttention(dQ, dK, dV, attnOut.Ptr, spatial, channels);
-                    LaunchConv1x1(attnOut.Ptr, projOut.Ptr, dProjW, dProjB, channels, channels, spatial);
+                    LaunchConv1x1Smart(attnOut.Ptr, projOut.Ptr, $"{prefix}.proj.weight", $"{prefix}.proj.bias", channels, channels, spatial);
                     LaunchTensorAdd(projOut.Ptr, frame.Ptr, channels * spatial);
 
                     outputFrames.Add(projOut);
@@ -1164,8 +1572,6 @@ public unsafe sealed partial class Wan3DVaeDecoder
 
         int outH = H * 2;
         int outW = W * 2;
-        IntPtr dConvW = GetGpuWeight($"{prefix}.resample.1.weight");
-        IntPtr dConvB = TryGetGpuWeight($"{prefix}.resample.1.bias") ?? IntPtr.Zero;
 
         var result = new List<GpuFrame>(timeSlices.Count);
         try
@@ -1177,7 +1583,7 @@ public unsafe sealed partial class Wan3DVaeDecoder
                 try
                 {
                     LaunchUpsample2x(timeSlices[i].Ptr, upsampled.Ptr, inC, H, W);
-                    LaunchConv3x3(upsampled.Ptr, convOut.Ptr, dConvW, dConvB, inC, outC, outH, outW);
+                    LaunchConv3x3Smart(upsampled.Ptr, convOut.Ptr, $"{prefix}.resample.1.weight", $"{prefix}.resample.1.bias", inC, outC, outH, outW);
                     result.Add(convOut);
                 }
                 catch
@@ -1213,8 +1619,6 @@ public unsafe sealed partial class Wan3DVaeDecoder
         var pool = _gpu!.BufferPool;
         int outH = H * 2;
         int outW = W * 2;
-        IntPtr dConvW = GetGpuWeight($"{prefix}.resample.1.weight");
-        IntPtr dConvB = TryGetGpuWeight($"{prefix}.resample.1.bias") ?? IntPtr.Zero;
 
         var result = new List<GpuFrame>(inputFrames.Count);
         try
@@ -1226,7 +1630,7 @@ public unsafe sealed partial class Wan3DVaeDecoder
                 try
                 {
                     LaunchUpsample2x(inputFrames[i].Ptr, upsampled.Ptr, inC, H, W);
-                    LaunchConv3x3(upsampled.Ptr, convOut.Ptr, dConvW, dConvB, inC, outC, outH, outW);
+                    LaunchConv3x3Smart(upsampled.Ptr, convOut.Ptr, $"{prefix}.resample.1.weight", $"{prefix}.resample.1.bias", inC, outC, outH, outW);
                     result.Add(convOut);
                 }
                 catch

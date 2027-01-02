@@ -68,8 +68,10 @@ public sealed unsafe class MediaGpuRuntime : IDisposable
         public readonly IntPtr FnGemmQ2KBatch;
         public readonly IntPtr FnGemmGgmlQ2_0Batch;
         public readonly IntPtr FnGemmF16Batch;
+        public readonly IntPtr FnGemmF16MmaAsync;
         public readonly IntPtr FnGemmBf16Batch;
         public readonly IntPtr FnGemmFp32Batch;
+        public readonly IntPtr FnF32ToF16Batch;
 
         public SharedBackend((bool IsHip, int DeviceOrdinal) key, NativeGpuDriver driver, IntPtr module)
         {
@@ -105,8 +107,10 @@ public sealed unsafe class MediaGpuRuntime : IDisposable
             FnGemmQ2KBatch = TryGetFunction("gemm_q2_k_batch");
             FnGemmGgmlQ2_0Batch = TryGetFunction("gemm_ggml_q2_0_batch");
             FnGemmF16Batch = TryGetFunction("gemm_f16_batch");
+            FnGemmF16MmaAsync = TryGetFunction("gemm_f16_mma_async");
             FnGemmBf16Batch = TryGetFunction("gemm_bf16_batch");
             FnGemmFp32Batch = TryGetFunction("gemm_fp32_batch");
+            FnF32ToF16Batch = TryGetFunction("f32_to_f16_batch");
 
             bool archHasWmma = !driver.IsHip || driver.ArchString.StartsWith("gfx11", StringComparison.OrdinalIgnoreCase);
             IsWmmaAvailable = archHasWmma && FnGemmQ4KMma != IntPtr.Zero;
@@ -326,10 +330,146 @@ public sealed unsafe class MediaGpuRuntime : IDisposable
         _backend.Driver.CopyToDevice(dstDevice, srcHost, bytes);
     }
 
+    public void CopyToDeviceAsync(IntPtr dstDevice, IntPtr srcHost, nuint bytes, IntPtr stream)
+    {
+        ThrowIfDisposed();
+        _backend.Driver.MakeCurrent();
+        _backend.Driver.Check(_backend.Driver.MemcpyHtoDAsync(dstDevice, srcHost, bytes, stream), "MemcpyHtoDAsync");
+    }
+
     public void CopyToHost(IntPtr dstHost, IntPtr srcDevice, nuint bytes)
     {
         ThrowIfDisposed();
         _backend.Driver.CopyToHost(dstHost, srcDevice, bytes);
+    }
+
+    public void MemsetZero(IntPtr dstDevice, nuint bytes)
+    {
+        ThrowIfDisposed();
+        _backend.Driver.MakeCurrent();
+        _backend.Driver.Check(_backend.Driver.MemsetD8(dstDevice, 0, bytes), "MemsetD8(0)");
+    }
+
+    public IntPtr AllocHostPinned(nuint bytes)
+    {
+        ThrowIfDisposed();
+        _backend.Driver.MakeCurrent();
+        return _backend.Driver.MemHostAlloc(out IntPtr ptr, bytes, 0) == 0 ? ptr : IntPtr.Zero;
+    }
+
+    public void FreeHostPinned(IntPtr ptr)
+    {
+        if (ptr == IntPtr.Zero || Volatile.Read(ref _disposed) != 0) return;
+        _backend.Driver.MakeCurrent();
+        _backend.Driver.MemFreeHost(ptr);
+    }
+
+    public IntPtr CreateStream()
+    {
+        ThrowIfDisposed();
+        _backend.Driver.MakeCurrent();
+        _backend.Driver.Check(_backend.Driver.StreamCreate(out IntPtr s, 0), "StreamCreate");
+        return s;
+    }
+
+    public void DestroyStream(IntPtr stream)
+    {
+        if (stream == IntPtr.Zero || Volatile.Read(ref _disposed) != 0) return;
+        _backend.Driver.MakeCurrent();
+        _backend.Driver.StreamDestroy(stream);
+    }
+
+    public void StreamSynchronize(IntPtr stream)
+    {
+        ThrowIfDisposed();
+        _backend.Driver.MakeCurrent();
+        _backend.Driver.Check(_backend.Driver.StreamSynchronize(stream), "StreamSynchronize");
+    }
+
+    public void StreamWaitEvent(IntPtr stream, IntPtr ev)
+    {
+        ThrowIfDisposed();
+        _backend.Driver.MakeCurrent();
+        _backend.Driver.Check(_backend.Driver.StreamWaitEvent(stream, ev, 0), "StreamWaitEvent");
+    }
+
+    public IntPtr CreateEvent()
+    {
+        ThrowIfDisposed();
+        _backend.Driver.MakeCurrent();
+        // CU_EVENT_DISABLE_TIMING = 0x02
+        _backend.Driver.Check(_backend.Driver.EventCreate(out IntPtr ev, 0x02), "EventCreate");
+        return ev;
+    }
+
+    public void DestroyEvent(IntPtr ev)
+    {
+        if (ev == IntPtr.Zero || Volatile.Read(ref _disposed) != 0) return;
+        _backend.Driver.MakeCurrent();
+        _backend.Driver.EventDestroy(ev);
+    }
+
+    public void RecordEvent(IntPtr ev, IntPtr stream)
+    {
+        ThrowIfDisposed();
+        _backend.Driver.MakeCurrent();
+        _backend.Driver.Check(_backend.Driver.EventRecord(ev, stream), "EventRecord");
+    }
+
+    public void EventSynchronize(IntPtr ev)
+    {
+        ThrowIfDisposed();
+        _backend.Driver.MakeCurrent();
+        _backend.Driver.Check(_backend.Driver.EventSynchronize(ev), "EventSynchronize");
+    }
+
+    public bool HasF16MmaAsync => _backend.FnGemmF16MmaAsync != IntPtr.Zero;
+
+    public void CastF32ToF16(IntPtr dSrcF32, IntPtr dDstF16, int count, IntPtr stream = default)
+    {
+        ThrowIfDisposed();
+        if (count <= 0) return;
+        IntPtr fn = _backend.FnF32ToF16Batch != IntPtr.Zero ? _backend.FnF32ToF16Batch : GetFunction("f32_to_f16_batch");
+        int localCount = count;
+        int nVec4 = (count + 3) >> 2;
+        void** pArgs = stackalloc void*[3];
+        pArgs[0] = &dSrcF32;
+        pArgs[1] = &dDstF16;
+        pArgs[2] = &localCount;
+        LaunchKernel(fn, (uint)((nVec4 + 255) >> 8), 1, 1, 256, 1, 1, 0, stream, (IntPtr)pArgs, "f32_to_f16_batch");
+    }
+
+    /// <summary>
+    /// Launches FP16 Tensor Core GEMM (<c>gemm_f16_mma_async</c>) with strict <c>(nCols &amp; 31) == 0</c> alignment guard.
+    /// Returns <see langword="false"/> if unsupported or unaligned so callers can fall back to FP32-input <c>gemm_f16_batch</c>.
+    /// </summary>
+    public bool TryLaunchGemmF16MmaAsync(
+        IntPtr dW_f16, IntPtr dB_f32, IntPtr dX_f16, IntPtr dY_f32,
+        int nCols, int nRows, int batchSize,
+        IntPtr dResidual = default, IntPtr stream = default)
+    {
+        ThrowIfDisposed();
+        if (_backend.FnGemmF16MmaAsync == IntPtr.Zero || batchSize < 16 || (nCols & 31) != 0 || nRows <= 0)
+            return false;
+
+        int localK = nCols;
+        int localM = nRows;
+        int localB = batchSize;
+        void** args = stackalloc void*[8];
+        args[0] = &dY_f32;
+        args[1] = &dX_f16;
+        args[2] = &dW_f16;
+        args[3] = &localK;
+        args[4] = &localM;
+        args[5] = &localB;
+        args[6] = &dB_f32;
+        args[7] = &dResidual;
+        LaunchKernel(
+            _backend.FnGemmF16MmaAsync,
+            (uint)((nRows + 127) / 128), (uint)((batchSize + 127) / 128), 1,
+            256, 1, 1,
+            0, stream, (IntPtr)args, "gemm_f16_mma_async");
+        return true;
     }
 
     public void CopyDeviceToDevice(IntPtr dstDevice, IntPtr srcDevice, nuint bytes, string opName = "MemcpyDtoD")

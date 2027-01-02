@@ -86,6 +86,12 @@ public sealed record Ltx2GenerationOptions
     /// </summary>
     public float AudioConditioningStrength { get; init; } = 1.0f;
 
+    /// <summary>
+    /// Official Lightricks A2V cross-modal guidance scale via <c>SKIP_A2V_CROSS_ATTN</c> in Stage 1.
+    /// <c>1.0</c> disables the extra uncoupled pass; <c>3.0</c> is Lightricks' default for A2V lip-sync.
+    /// </summary>
+    public float ModalityGuidanceScale { get; init; } = 1.0f;
+
     public static Ltx2GenerationOptions Default { get; } = new();
 }
 
@@ -105,6 +111,7 @@ public sealed record Ltx2ShotSegment
     public int AudioConditioningSampleRate { get; init; }
     public int AudioConditioningChannels { get; init; }
     public float AudioConditioningStrength { get; init; } = 1.0f;
+    public float? ModalityGuidanceScale { get; init; }
     public byte[]? LastFrameRgb { get; init; }
     public int LastFrameWidth { get; init; }
     public int LastFrameHeight { get; init; }
@@ -551,6 +558,9 @@ public sealed class Ltx2GenerationPipeline : IDisposable
         var aVel = new float[aLatents.Length];
         float[]? vVelUncond = doCfg ? new float[vLatents.Length] : null;
         float[]? aVelUncond = doCfg ? new float[aLatents.Length] : null;
+        bool doMod = opts.ModalityGuidanceScale > 1.01f;
+        float[]? vVelNoA2v = doMod ? new float[vLatents.Length] : null;
+        float[]? aVelNoA2v = doMod ? new float[aLatents.Length] : null;
 
         // Optional Audio-to-Video (A2V) conditioning: encode PCM into normalized audio latents
         // and pin at t_audio = 0.0 (denoise_mask_audio = 0) when strength >= 0.999.
@@ -609,7 +619,7 @@ public sealed class Ltx2GenerationPipeline : IDisposable
         var denoiseSw = Stopwatch.StartNew();
         DiT.BeginDenoisingSchedule(
             totalSteps,
-            enableFirstBlockCache: (doCfg || exactCleanAudio) ? false : (opts.EnableFirstBlockCache ? true : null),
+            enableFirstBlockCache: (doCfg || exactCleanAudio || doMod) ? false : (opts.EnableFirstBlockCache ? true : null),
             threshold: opts.FirstBlockCacheThreshold);
         for (int s = 0; s < totalSteps; s++)
         {
@@ -622,7 +632,10 @@ public sealed class Ltx2GenerationPipeline : IDisposable
                 opts.GuidanceScale, opts.CfgRescale,
                 vVel, aVel, vVelUncond, aVelUncond,
                 condPrefixFrames, condSuffixFrames,
-                condAudioClean: exactCleanAudio);
+                condAudioClean: exactCleanAudio,
+                modalityGuidanceScale: opts.ModalityGuidanceScale,
+                vVelNoA2v: vVelNoA2v,
+                aVelNoA2v: aVelNoA2v);
 
             Ltx2Scheduler.EulerStep(vLatents, vVel, sigmas[s], sigmas[s + 1]);
             if (!exactCleanAudio)
@@ -1020,6 +1033,7 @@ public sealed class Ltx2GenerationPipeline : IDisposable
                 Seed = shot.Seed ?? unchecked(opts.Seed + ci),
                 NegativePrompt = shot.NegativePrompt ?? opts.NegativePrompt,
                 GuidanceScale = shot.GuidanceScale ?? opts.GuidanceScale,
+                ModalityGuidanceScale = shot.ModalityGuidanceScale ?? opts.ModalityGuidanceScale,
                 ConditioningStrength = ci == 0 ? opts.ConditioningStrength : 1.0f,
                 FirstFrameRgb = prevLastRgb,
                 FirstFrameWidth = prevW,
@@ -1165,20 +1179,61 @@ public sealed class Ltx2GenerationPipeline : IDisposable
         Span<float> vVelOut, Span<float> aVelOut,
         float[]? vVelUncond, float[]? aVelUncond,
         int condPrefixFrames, int condSuffixFrames,
-        bool condAudioClean = false)
+        bool condAudioClean = false,
+        float modalityGuidanceScale = 1.0f,
+        float[]? vVelNoA2v = null,
+        float[]? aVelNoA2v = null)
     {
         bool doCfg = guidanceScale > 1.01f && vVelUncond != null && aVelUncond != null && vCtxNeg.Length > 0;
-        if (!doCfg)
+        bool doMod = modalityGuidanceScale > 1.01f && vVelNoA2v != null && aVelNoA2v != null;
+        if (!doCfg && !doMod)
         {
-            DiT.PredictVelocity(vLatents, vFrames, vH, vW, aLatents, aFrames, sigma, vCtx, vTxtTok, aCtx, aTxtTok, vVelOut, aVelOut, condPrefixFrames, condSuffixFrames, condAudioClean);
+            DiT.PredictVelocity(vLatents, vFrames, vH, vW, aLatents, aFrames, sigma, vCtx, vTxtTok, aCtx, aTxtTok, vVelOut, aVelOut, condPrefixFrames, condSuffixFrames, condAudioClean, skipA2vCrossAttn: false);
             return;
         }
 
-        // Unconditioned pass first, then conditioned pass, combining v = u + cfg * (c - u)
-        DiT.PredictVelocity(vLatents, vFrames, vH, vW, aLatents, aFrames, sigma, vCtxNeg, vNegTok, aCtxNeg, aNegTok, vVelUncond!, aVelUncond!, condPrefixFrames, condSuffixFrames, condAudioClean);
-        DiT.PredictVelocity(vLatents, vFrames, vH, vW, aLatents, aFrames, sigma, vCtx, vTxtTok, aCtx, aTxtTok, vVelOut, aVelOut, condPrefixFrames, condSuffixFrames, condAudioClean);
-        CombineCfg(vVelOut, vVelUncond!, guidanceScale, cfgRescale);
-        CombineCfg(aVelOut, aVelUncond!, guidanceScale, cfgRescale);
+        if (doCfg)
+            DiT.PredictVelocity(vLatents, vFrames, vH, vW, aLatents, aFrames, sigma, vCtxNeg, vNegTok, aCtxNeg, aNegTok, vVelUncond!, aVelUncond!, condPrefixFrames, condSuffixFrames, condAudioClean, skipA2vCrossAttn: false);
+
+        DiT.PredictVelocity(vLatents, vFrames, vH, vW, aLatents, aFrames, sigma, vCtx, vTxtTok, aCtx, aTxtTok, vVelOut, aVelOut, condPrefixFrames, condSuffixFrames, condAudioClean, skipA2vCrossAttn: false);
+
+        if (doMod)
+            DiT.PredictVelocity(vLatents, vFrames, vH, vW, aLatents, aFrames, sigma, vCtx, vTxtTok, aCtx, aTxtTok, vVelNoA2v!, aVelNoA2v!, condPrefixFrames, condSuffixFrames, condAudioClean, skipA2vCrossAttn: true);
+
+        if (doCfg && doMod)
+        {
+            float modW = modalityGuidanceScale - 1.0f;
+            float[] vCondRef = vVelOut.ToArray();
+            for (int i = 0; i < vVelOut.Length; i++)
+            {
+                float c = vCondRef[i];
+                vVelOut[i] = vVelUncond![i] + guidanceScale * (c - vVelUncond[i]) + modW * (c - vVelNoA2v![i]);
+            }
+            if (cfgRescale > 0f)
+                RescaleVelocity(vVelOut, vCondRef, cfgRescale);
+            CombineCfg(aVelOut, aVelUncond!, guidanceScale, cfgRescale);
+        }
+        else if (doCfg)
+        {
+            CombineCfg(vVelOut, vVelUncond!, guidanceScale, cfgRescale);
+            CombineCfg(aVelOut, aVelUncond!, guidanceScale, cfgRescale);
+        }
+        else
+        {
+            float modW = modalityGuidanceScale - 1.0f;
+            if (cfgRescale > 0f)
+            {
+                float[] vCondRef = vVelOut.ToArray();
+                for (int i = 0; i < vVelOut.Length; i++)
+                    vVelOut[i] = vCondRef[i] + modW * (vCondRef[i] - vVelNoA2v![i]);
+                RescaleVelocity(vVelOut, vCondRef, cfgRescale);
+            }
+            else
+            {
+                for (int i = 0; i < vVelOut.Length; i++)
+                    vVelOut[i] += modW * (vVelOut[i] - vVelNoA2v![i]);
+            }
+        }
     }
 
     private static void CombineCfg(Span<float> condOut, ReadOnlySpan<float> uncond, float guidanceScale, float cfgRescale)
@@ -1191,12 +1246,20 @@ public sealed class Ltx2GenerationPipeline : IDisposable
             return;
         }
 
+        float[] condRef = condOut.ToArray();
+        for (int i = 0; i < n; i++)
+            condOut[i] = uncond[i] + guidanceScale * (condRef[i] - uncond[i]);
+        RescaleVelocity(condOut, condRef, cfgRescale);
+    }
+
+    private static void RescaleVelocity(Span<float> guidedOut, ReadOnlySpan<float> condRef, float cfgRescale)
+    {
+        int n = guidedOut.Length;
         double sumCond = 0, sumCondSq = 0, sumCfg = 0, sumCfgSq = 0;
         for (int i = 0; i < n; i++)
         {
-            float c = condOut[i];
-            float g = uncond[i] + guidanceScale * (c - uncond[i]);
-            condOut[i] = g;
+            float c = condRef[i];
+            float g = guidedOut[i];
             sumCond += c; sumCondSq += (double)c * c;
             sumCfg += g; sumCfgSq += (double)g * g;
         }
@@ -1205,7 +1268,7 @@ public sealed class Ltx2GenerationPipeline : IDisposable
         float scale = (float)(stdCond / stdCfg);
         float mix = Math.Clamp(cfgRescale, 0f, 1f);
         for (int i = 0; i < n; i++)
-            condOut[i] = condOut[i] * (1f - mix) + (condOut[i] * scale) * mix;
+            guidedOut[i] = guidedOut[i] * (1f - mix) + (guidedOut[i] * scale) * mix;
     }
 
     private float[] EncodeAudioConditioning(

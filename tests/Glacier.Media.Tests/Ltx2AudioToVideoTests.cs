@@ -308,4 +308,193 @@ public sealed class Ltx2AudioToVideoTests
         Assert.Throws<ArgumentException>(() => pipe.GenerateScriptedVideo([]));
         Assert.Throws<ArgumentException>(() => pipe.GenerateScriptedVideo([new Ltx2ShotSegment { Prompt = "   " }]));
     }
+
+    private static Ltx2AdaLnSingle MakeWeightedAdaLn(int dim, int outDim, int seed)
+    {
+        float s1 = 0.2f / MathF.Sqrt(Ltx2AdaLnSingle.TimeProjDim);
+        float s2 = 0.2f / MathF.Sqrt(dim);
+        return new Ltx2AdaLnSingle(
+            dim, outDim,
+            MakeRand(seed, dim * Ltx2AdaLnSingle.TimeProjDim, s1),
+            MakeRand(seed + 1, dim, 0.05f),
+            MakeRand(seed + 2, dim * dim, s2),
+            MakeRand(seed + 3, dim, 0.05f),
+            MakeRand(seed + 4, outDim * dim, s2),
+            MakeRand(seed + 5, outDim, 0.05f),
+            hasWeights: true);
+    }
+
+    [Theory]
+    [InlineData(MediaDevicePreference.Cpu, false)]
+    [InlineData(MediaDevicePreference.Cuda, false)]
+    [InlineData(MediaDevicePreference.Hip, false)]
+    [InlineData(MediaDevicePreference.Auto, true)]
+    public void PredictVelocity_CondAudioClean_UsesCrossModalityGateTimesteps(MediaDevicePreference pref, bool macMetalOnly)
+    {
+        if (macMetalOnly && !OperatingSystem.IsMacOS()) return;
+        if (!macMetalOnly && OperatingSystem.IsMacOS()) return;
+
+        var cfg = Ltx2ModelConfig.CreateTinyForTest(numLayers: 2, videoHeads: 4, videoHeadDim: 64, audioHeads: 4, audioHeadDim: 64, captionDim: 256, latentChannels: 16).Transformer;
+        using var cpuDit = Ltx2DiT.CreateSyntheticForTest(cfg, seed: 71, Ltx2WeightPrecision.Q8_0, MediaDevicePreference.Cpu);
+        using var testDit = Ltx2DiT.CreateSyntheticForTest(cfg, seed: 71, Ltx2WeightPrecision.Q8_0, pref);
+        if (pref != MediaDevicePreference.Cpu && testDit.ActiveBackend.Contains("CPU", StringComparison.OrdinalIgnoreCase))
+        {
+            _output.WriteLine($"[SKIP] Backend {pref} not available on this machine (got {testDit.ActiveBackend}).");
+            return;
+        }
+
+        // Install weighted cross-attention gate MLPs so t_video vs t_audio routing is actually exercised.
+        var vGate = MakeWeightedAdaLn(cfg.VideoDim, cfg.VideoDim, seed: 901);
+        var aGate = MakeWeightedAdaLn(cfg.AudioDim, cfg.AudioDim, seed: 911);
+        var vGateField = typeof(Ltx2DiT).GetField("_videoCaGate", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        var aGateField = typeof(Ltx2DiT).GetField("_audioCaGate", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        vGateField.SetValue(cpuDit, vGate);
+        aGateField.SetValue(cpuDit, aGate);
+        vGateField.SetValue(testDit, vGate);
+        aGateField.SetValue(testDit, aGate);
+
+        int vFrames = 2, vH = 2, vW = 2, aFrames = 4, txtTok = 4;
+        float[] vLat = MakeRand(31, vFrames * vH * vW * cfg.InChannels);
+        float[] aLat = MakeRand(32, aFrames * cfg.AudioInChannels);
+        float[] vCtx = MakeRand(33, txtTok * cfg.CaptionChannels);
+        float[] aCtx = MakeRand(34, txtTok * cfg.CaptionChannels);
+
+        var vCpu = new float[vLat.Length]; var aCpu = new float[aLat.Length];
+        var vOut = new float[vLat.Length]; var aOut = new float[aLat.Length];
+        cpuDit.PredictVelocity(vLat, vFrames, vH, vW, aLat, aFrames, 0.85f, vCtx, txtTok, aCtx, txtTok, vCpu, aCpu, 1, 0, condAudioClean: true);
+        testDit.PredictVelocity(vLat, vFrames, vH, vW, aLat, aFrames, 0.85f, vCtx, txtTok, aCtx, txtTok, vOut, aOut, 1, 0, condAudioClean: true);
+
+        Assert.All(vOut, x => Assert.True(float.IsFinite(x)));
+        Assert.All(aOut, x => Assert.True(float.IsFinite(x)));
+        float vCos = Cosine(vCpu, vOut);
+        float aCos = Cosine(aCpu, aOut);
+        Assert.True(vCos >= 0.9999f, $"Cross-modality gate video cosine too low on {testDit.ActiveBackend}: {vCos}");
+        Assert.True(aCos >= 0.9999f, $"Cross-modality gate audio cosine too low on {testDit.ActiveBackend}: {aCos}");
+
+        // Verify exact cross-modality gate routing on CPU:
+        // Zeroing ONLY _videoCaGate at t=0.0 must shift video velocity under condAudioClean=true,
+        // while keeping _audioCaGate at sigma*1000 must leave audio velocity matching noisy video sigma.
+        var vNoisy = new float[vLat.Length]; var aNoisy = new float[aLat.Length];
+        cpuDit.PredictVelocity(vLat, vFrames, vH, vW, aLat, aFrames, 0.85f, vCtx, txtTok, aCtx, txtTok, vNoisy, aNoisy, 0, 0, condAudioClean: false);
+        var vClean = new float[vLat.Length]; var aClean = new float[aLat.Length];
+        cpuDit.PredictVelocity(vLat, vFrames, vH, vW, aLat, aFrames, 0.85f, vCtx, txtTok, aCtx, txtTok, vClean, aClean, 0, 0, condAudioClean: true);
+        float vShift = vNoisy.Zip(vClean, (x, y) => MathF.Abs(x - y)).Max();
+        Assert.True(vShift > 1e-4f, $"Expected audioScaledT=0.0 in vCaGate to shift video velocity (got {vShift}).");
+
+        // Compare audio gate sensitivity directly: replacing _audioCaGate with Empty must shift audio velocity
+        // identically whether condAudioClean is true or false? Better: replace _audioCaGate with constant(0) vs weighted
+        // and confirm condAudioClean=true actually passes scaledT=850 (not 0.0) into _audioCaGate.
+        var aRefTrue = new float[aLat.Length]; var vRefTrue = new float[vLat.Length];
+        aGateField.SetValue(cpuDit, Ltx2AdaLnSingle.Empty(cfg.AudioDim, cfg.AudioDim));
+        cpuDit.PredictVelocity(vLat, vFrames, vH, vW, aLat, aFrames, 0.85f, vCtx, txtTok, aCtx, txtTok, vRefTrue, aRefTrue, 0, 0, condAudioClean: true);
+        float aGateDeltaAt085 = aClean.Zip(aRefTrue, (x, y) => MathF.Abs(x - y)).Max();
+        _output.WriteLine($"[CrossModalGates] backend={testDit.ActiveBackend} vCos={vCos:F6} aCos={aCos:F6} vShift={vShift:E3} aGateDeltaAt085={aGateDeltaAt085:E3}");
+        Assert.True(aGateDeltaAt085 > 1e-4f, "Expected _audioCaGate to receive noisy video timestep (scaledT=850) when condAudioClean=true.");
+
+        // And prove _videoCaGate receives 0.0 (not 850) when condAudioClean=true:
+        // A gate whose output depends linearly on input timestep should match a gate with matching t=0 output.
+        var (vGateAt0, _) = vGate.Forward(0.0f);
+        var (vGateAt850, _) = vGate.Forward(850.0f);
+        var constZeroVGate = new Ltx2AdaLnSingle(
+            cfg.VideoDim, cfg.VideoDim,
+            new float[cfg.VideoDim * Ltx2AdaLnSingle.TimeProjDim], new float[cfg.VideoDim],
+            new float[cfg.VideoDim * cfg.VideoDim], new float[cfg.VideoDim],
+            new float[cfg.VideoDim * cfg.VideoDim], vGateAt0,
+            hasWeights: true);
+        var const850VGate = new Ltx2AdaLnSingle(
+            cfg.VideoDim, cfg.VideoDim,
+            new float[cfg.VideoDim * Ltx2AdaLnSingle.TimeProjDim], new float[cfg.VideoDim],
+            new float[cfg.VideoDim * cfg.VideoDim], new float[cfg.VideoDim],
+            new float[cfg.VideoDim * cfg.VideoDim], vGateAt850,
+            hasWeights: true);
+        aGateField.SetValue(cpuDit, aGate);
+        vGateField.SetValue(cpuDit, constZeroVGate);
+        var vMatch0 = new float[vLat.Length]; var aMatch0 = new float[aLat.Length];
+        cpuDit.PredictVelocity(vLat, vFrames, vH, vW, aLat, aFrames, 0.85f, vCtx, txtTok, aCtx, txtTok, vMatch0, aMatch0, 0, 0, condAudioClean: true);
+        vGateField.SetValue(cpuDit, const850VGate);
+        var vMatch850 = new float[vLat.Length]; var aMatch850 = new float[aLat.Length];
+        cpuDit.PredictVelocity(vLat, vFrames, vH, vW, aLat, aFrames, 0.85f, vCtx, txtTok, aCtx, txtTok, vMatch850, aMatch850, 0, 0, condAudioClean: true);
+
+        float errVs0 = vClean.Zip(vMatch0, (x, y) => MathF.Abs(x - y)).Max();
+        float errVs850 = vClean.Zip(vMatch850, (x, y) => MathF.Abs(x - y)).Max();
+        _output.WriteLine($"[vCaGate proof] errVs0={errVs0:E3} errVs850={errVs850:E3}");
+        Assert.True(errVs0 < 1e-5f, $"Expected vCaGate to evaluate at t=0.0 under condAudioClean=true (errVs0={errVs0}).");
+        Assert.True(errVs850 > 1e-4f, $"Expected vCaGate at t=0.0 to differ from t=850 (errVs850={errVs850}).");
+    }
+
+    [Theory]
+    [InlineData(MediaDevicePreference.Cuda, false)]
+    [InlineData(MediaDevicePreference.Hip, false)]
+    [InlineData(MediaDevicePreference.Auto, true)]
+    public void PredictVelocity_SkipA2vCrossAttn_CpuVsGpuParity_AndShiftsVideoVelocity(MediaDevicePreference pref, bool macMetalOnly)
+    {
+        if (macMetalOnly && !OperatingSystem.IsMacOS()) return;
+        if (!macMetalOnly && OperatingSystem.IsMacOS()) return;
+
+        var cfg = Ltx2ModelConfig.CreateTinyForTest(numLayers: 2, videoHeads: 4, videoHeadDim: 64, audioHeads: 4, audioHeadDim: 64, captionDim: 256, latentChannels: 16).Transformer;
+        using var cpuDit = Ltx2DiT.CreateSyntheticForTest(cfg, seed: 89, Ltx2WeightPrecision.Q8_0, MediaDevicePreference.Cpu);
+        using var gpuDit = Ltx2DiT.CreateSyntheticForTest(cfg, seed: 89, Ltx2WeightPrecision.Q8_0, pref);
+        if (gpuDit.ActiveBackend.Contains("CPU", StringComparison.OrdinalIgnoreCase))
+        {
+            _output.WriteLine($"[SKIP] Backend {pref} not available on this machine (got {gpuDit.ActiveBackend}).");
+            return;
+        }
+
+        int vFrames = 2, vH = 2, vW = 2, aFrames = 4, txtTok = 4;
+        float[] vLat = MakeRand(41, vFrames * vH * vW * cfg.InChannels);
+        float[] aLat = MakeRand(42, aFrames * cfg.AudioInChannels);
+        float[] vCtx = MakeRand(43, txtTok * cfg.CaptionChannels);
+        float[] aCtx = MakeRand(44, txtTok * cfg.CaptionChannels);
+
+        var vCpuA2v = new float[vLat.Length]; var aCpuA2v = new float[aLat.Length];
+        var vCpuSkip = new float[vLat.Length]; var aCpuSkip = new float[aLat.Length];
+        var vGpuSkip = new float[vLat.Length]; var aGpuSkip = new float[aLat.Length];
+
+        cpuDit.PredictVelocity(vLat, vFrames, vH, vW, aLat, aFrames, 0.8f, vCtx, txtTok, aCtx, txtTok, vCpuA2v, aCpuA2v, 0, 0, condAudioClean: true, skipA2vCrossAttn: false);
+        cpuDit.PredictVelocity(vLat, vFrames, vH, vW, aLat, aFrames, 0.8f, vCtx, txtTok, aCtx, txtTok, vCpuSkip, aCpuSkip, 0, 0, condAudioClean: true, skipA2vCrossAttn: true);
+        gpuDit.PredictVelocity(vLat, vFrames, vH, vW, aLat, aFrames, 0.8f, vCtx, txtTok, aCtx, txtTok, vGpuSkip, aGpuSkip, 0, 0, condAudioClean: true, skipA2vCrossAttn: true);
+
+        float maxVDiff = vCpuA2v.Zip(vCpuSkip, (x, y) => MathF.Abs(x - y)).Max();
+        float vCos = Cosine(vCpuSkip, vGpuSkip);
+        float aCos = Cosine(aCpuSkip, aGpuSkip);
+        _output.WriteLine($"[SkipA2V] backend={gpuDit.ActiveBackend} maxVDiff={maxVDiff:E3} vCos={vCos:F6} aCos={aCos:F6}");
+        Assert.True(maxVDiff > 1e-5f, "Expected skipA2vCrossAttn=true to shift video velocity.");
+        Assert.True(vCos >= 0.9999f, $"SkipA2V video cosine too low on {gpuDit.ActiveBackend}: {vCos}");
+        Assert.True(aCos >= 0.9999f, $"SkipA2V audio cosine too low on {gpuDit.ActiveBackend}: {aCos}");
+    }
+
+    [Fact]
+    public void Generate_A2V_ModalityGuidanceScale_ChangesVideoOutput_AndOneMatchesBaseline()
+    {
+        var cfg = Ltx2ModelConfig.CreateTinyForTest(numLayers: 2, videoHeads: 4, videoHeadDim: 64, audioHeads: 4, audioHeadDim: 64, captionDim: 256, latentChannels: 16);
+        using var pipe = Ltx2GenerationPipeline.CreateSyntheticForTest(cfg, Ltx2WeightPrecision.Q8_0, MediaDevicePreference.Cpu);
+        float[] pcm = MakeSinePcm(330f, 16000, 2, 0.5f, amp: 0.5f);
+
+        var baseOpts = new Ltx2GenerationOptions
+        {
+            Width = 64,
+            Height = 64,
+            DurationSec = 0.5f,
+            Fps = 24,
+            NumSteps = 3,
+            Seed = 109,
+            AudioConditioningPcm = pcm,
+            AudioConditioningSampleRate = 16000,
+            AudioConditioningChannels = 2,
+            AudioConditioningStrength = 1.0f,
+            DevicePreference = MediaDevicePreference.Cpu,
+        };
+
+        var rDefault = pipe.Generate("two scientists conversing in a corridor", baseOpts);
+        var rOne = pipe.Generate("two scientists conversing in a corridor", baseOpts with { ModalityGuidanceScale = 1.0f });
+        var rThree = pipe.Generate("two scientists conversing in a corridor", baseOpts with { ModalityGuidanceScale = 3.0f });
+
+        Assert.Equal(rDefault.Frames[^1], rOne.Frames[^1]);
+        long diff = 0;
+        for (int i = 0; i < rDefault.Frames[^1].Length; i++)
+            diff += Math.Abs(rDefault.Frames[^1][i] - rThree.Frames[^1][i]);
+        _output.WriteLine($"[ModGuidance] diff(1.0 vs 3.0)={diff}");
+        Assert.True(diff > 0, "Expected ModalityGuidanceScale=3.0 to change guided video output.");
+        Assert.True(rThree.HasAudio && rThree.AudioSamples!.All(float.IsFinite));
+    }
 }

@@ -2,6 +2,73 @@
 
 All notable changes to `Glacier.Media` are documented here.
 
+## v1.17.0 (2027-01-02)
+
+- **Pure `.NET 10` `InfiniteTalk 14B` Engine (`WanInfiniteTalkDiT`, `WanInfiniteTalkDiT.Gpu`, `InfiniteTalkPipeline`, `InfiniteTalkTests`):** Composes `Wan2.1-I2V-14B-480P` GGUF + `Wan2_1-InfiniteTalk-Multi_fp16.safetensors` L-RoPE + optional `LightX2V` rank-64 `BF16` LoRA (live `SetLoraScale` without base-weight reload), double-buffered async PCIe block streaming (`0 ms` PCIe wait on RTX 4060 & RTX 3060), ultra-lean `~4.4 GB` VRAM (`3` FP32 buffers + `4096`-token tiled FFN), row-split `AudioKv`, exact `alignedSamples` audio slicing, and verified full-duration `8.76 s` (`219f`, `832x480`) two-actor wide-shot lip-sync (`35m 40s` 6-step `shift=7.0` on RTX 4060; `51m 5s` 8-step `shift=5.0` on RTX 3060).
+- **Pure `.NET 10` `EchoMimicV3` & `MuseTalk` Lip-Sync Pipelines:** Added `EchoMimicV3Pipeline`, `WanAudioDiT`/`WanAudioDiT.Gpu`, `WanClipVisionEncoder`, `Wav2Vec2`, `FlowUniPCMultistepScheduler` (`EchoMimicV3Tests`), and `Video/MuseTalk/` (`MuseTalkLipSyncTests`).
+- **GPU `Wan3DVae` & `MediaGpuRuntime` Upgrades:** Added `Wan3DVaeEncoder.Gpu`, NHWC/NCHW `Wan3DVaeDecoder.Gpu` upgrades, `MediaGpuRuntime` `128x128` MMA tile `gridY` fix, `CastF32ToF16` arg/vec4 fixes, async DMA & pinned host helpers, plus `Ltx2DiT`, `Ltx2GenerationPipeline`, `WhisperModel`, and `FluxT5Encoder` refinements.
+- Aligned `Glacier.Inference` package dependency (`1.19.7` -> `1.19.8`).
+
+## v1.16.0 (2027-01-01)
+
+- **LTX-2 Audio-to-Video (A2V) Lip-Sync & `GenerateScriptedVideo` (`PR #70`):** Added `Ltx2RealAudioVaeEncoder` (Native AOT stereo log-Mel + Slaney 64-bin filterbank + causal 2D pixel-norm ResNet `AutoencoderKLLTX2Audio` across CPU/CUDA/HIP/Metal 4), wired `t_audio=0.0` conditioning (`denoise_mask_audio=0`) across Stage 1 & Stage 2 + FBCache guard, and added `Ltx2ShotSegment` + `GenerateScriptedVideo`/`GenerateScriptedVideoAsync` (verified live on Beast RTX 3060 `1536x896` Stage-2 A/B shootout).
+
+## v1.15.0 (2027-01-01)
+
+- **Cinema Stage-2 High-Res Refinement & True 2-Pass CFG (`PR #68`):** Added canonical Lightricks `DistilledStage2Sigmas [0.909375, 0.725, 0.421875, 0.0]`, `EnableStage2Refinement` / `Stage2Strength` / `Stage2Seed` with full-res `t=0.0` I2V anchoring, automatic resident-block eviction/re-pinning (`Res=24/48` at `1024x640x121f`, `Res=18/48` at `1536x896x73f`), true 2-pass CFG (`PredictGuidedVelocity` + `NegativePrompt` + `CfgRescale`), and P0/P1/P2 fixes (`PackBlockFromStore` true `Q4_K`, `_metalRopeUploaded` reset, 2-slot caption cache).
+
+## v1.14.2 (2027-01-01)
+
+- **Per-Token `t=0.0` Conditioning & `>2.7 s` Vocoder Chunking (`PR #66`):** Added contiguous-slice prefix/suffix `t=0.0` AdaLN + residual-gate + final-norm in `PredictVelocity(..., condPrefixFrames, condSuffixFrames)` with double-buffered Metal 4 clean modulations, plus `MaxBatchChunk=32768` tiling in `Ltx2AudioVaeVocoder` (`batchSize <= 65535` guard in `MediaGpuRuntime`).
+
+## v1.14.1 (2027-01-01)
+
+- **Latent-Anchored Repaint Long-Clip & Interleaved Stereo `SaveWav` (`PR #64`):** Chained pre-upscaled tail latents across chunks 2..N (`LastImgEnc=0.0 ms`), replaced per-step clamping with exact flow-matching Repaint trajectory clamping, and switched `VideoGenerationResult.SaveWav` to `WavWriter.WriteInterleavedPcm16`.
+
+## v1.14.0 (2027-01-01)
+
+- **2027 Track B2 LTX-2 Production Hardening (`PR #62`):** Added zero-wired-leak `ImgEncMs` weight caching in `Ltx2VideoVaeEncoder` (Apple M6 `512x320` warm `11.80 s -> 0.311 s`, `38.0x`, `0` swaps), Native AOT runtime `.safetensors` LoRA hot-swap (`Ltx2LoraLoader` across CPU/CUDA/HIP/Metal 4), multi-chunk `GenerateLongVideo`/`GenerateLongVideoAsync` with raised-cosine stereo crossfade, and 2 P0 Metal/GPU buffer fixes.
+
+## v1.13.0 (2026-12-31)
+
+- **Moonshot 2A+2B 3-Platform LTX-2 Breakthrough (`PR #60`):** Beast RTX 3060 `512x320` `39.04 -> 25.96 s` (`5.45x` vs `v1.10.0`) and Native HD `1024x640` `42.92 -> 28.58 s`; Apple M6 Metal 4 cold T2V `99.99 -> 35.76 s` (`2.80x`) and warm I2V `87.39 -> 41.04 s` (`2.13x`); AMD Radeon 890M HIP FA2 `5.50x` & FFN `2.67–3.37x`. Unlocked `41/48` DiT block residency on 12 GB WDDM, fused `Q8_1` activations, 100% GPU-resident 2x spatial upscaler, and Metal 4 MPP `matmul2d` FA2/Conv3D; aligned `Glacier.Inference 1.19.7`.
+
+## v1.12.0 (2026-12-30)
+
+- **Native HD `1024x640` LTX-2 & Apple M6 Real-Weight 19B (`PR #58`):** Added `Ltx2SpatialLatentUpscaler` (73 BF16 tensors, `conv3d_k3_implicit_f16_mma`, `PixelShuffle(2)`), overlapping temporal Video VAE tiling (`58.37 dB` PSNR), Dual-Stream FBCache (opt-in), opt-in SageAttention2++, and Apple M6 Metal 4 real-weight 19B T2V (`99.99 s` cold) + I2V (`87.39 s` warm) with fast-math `tanh [-10, 10]` clamp fix.
+
+## v1.11.0 (2026-12-30)
+
+- **`3.64x` LTX-2 E2E Speedup (`PR #56`):** Beast RTX 3060 `512x320x49f` T2V `141.6 -> 38.91 s`, I2V `141.7 -> 41.01 s` via VRAM-budgeted hybrid DiT block residency + CUDA Graphs, 3-platform GPU `Ltx2TextConnectors` and `Ltx2RealAudioVaeVocoder`, Tensor Core/WMMA Implicit-GEMM Conv3D NHWC VAE (`17–18.4x`), and Metal 4 zero-copy NoCopy UMA + FA2; aligned `Glacier.Inference 1.19.6`.
+
+## v1.10.0 (2026-12-30)
+
+- **3-Platform LTX-2 Acceleration (`PR #54`):** Triple-overlap `AsyncBlockStreamer` DMA, race-free packed pinned modulation upload, pre-quantized `Q8_1` reuse, fused `rmsnorm_rope_split_headband_f32`, 2-slot CUDA Graphs, 100% GPU-resident Video VAE & Gemma 3 text encoder, and Metal 4 async batching + `64x64x32` FP16 `simdgroup_matrix` GEMM; aligned `Glacier.Inference 1.19.5`.
+
+## v1.9.0 (2026-12-30)
+
+- **Native LTX-2 I2V / FLF2V & 3-Vendor GPU Parity (`PR #52`):** Added `Ltx2RealVideoVaeEncoder`, 100% GPU-resident Video VAE, and CUDA/ROCm HIP/Metal 4 UMA (`Ltx2MetalKernels`, `Ltx2DiT.Metal`, `MediaDevicePreference.Metal`); aligned `Glacier.Inference 1.19.4`.
+
+## v1.8.0 (2026-12-30)
+
+- **Sub-60s LTX-2 Acceleration (`PR #50`):** Wired tiled shared-memory FlashAttention into `Ltx2DiT.Gpu`, quantized `AutoencoderKLLTX2Video` Conv3D weights to `Q8_0` INT8 Tensor Cores, and added `Q4_K` `AsyncBlockStreamer` + `.gemma3q4k` mmap cache support to `Ltx2Gemma3TextEncoder`; aligned `Glacier.Inference 1.19.3`.
+
+## v1.7.0 (2026-12-30)
+
+- **Zero-Python Real-Weight End-to-End LTX-2 (`PR #48`):** Added `Q4_K` super-block quantization (`gemm_q4_k_mma_q8`), persistent `mma_q8` scratch, head-banded split RoPE, `Ltx2Gemma3TextEncoder`, `Ltx2TextConnectors`, `Ltx2RealVideoVaeDecoder`, and `Ltx2RealAudioVaeVocoder`; aligned `Glacier.Inference 1.19.2`.
+
+## v1.6.0 (2026-12-30)
+
+- **Exact Lightricks LTX-2 Math & `.ltx2q4`/`.ltx2q8` Slab Cache (`PR #46`):** Added `Ltx2AdaLnSingle`, 2-layer GELU caption projections, `[5, dim]` cross-modal tables, distilled LoRA fusion, in-VRAM `rope_split_in_vram`, and zero-copy `Ltx2SlabCacheFile`; aligned `Glacier.Inference 1.19.1`.
+
+## v1.5.0 (2026-12-30)
+
+- **Native `.NET 10` LTX-2 Dual-Stream Engine (`PR #42`, `PR #44`):** Added `Ltx2DiT`, `Ltx2GenerationPipeline` (`LoadFromDirectory`), `ShardedSafetensorsStore`, `Ltx2WeightQuantizer`, `Ltx2RoPE`, `Ltx2Scheduler`, `Ltx2LatentUpsampler`, `Ltx2VideoVaeDecoder`, `Ltx2AudioVaeVocoder`, and `Ltx2PromptEmbedCache`.
+
+## v1.4.0 (2026-12-24)
+
+- **Pure-C# `Qwen3-TTS-12Hz-1.7B` Speech Synthesis & Voice Cloning (`PR #37`):** Added `Qwen3TtsEngine`, `Qwen3TalkerModel`, `Qwen3CodePredictor`, `Qwen3SpeakerEncoder`, `Qwen3GpuSpeechDecoder`, and `Qwen3MetalSpeechDecoder` with CUDA/HIP Graph capture and FP16 GPU/Metal 4 decoding (up to `3.84x` RT on RTX 3060, `3.31x` RT on RTX 4060, `2.17x` RT on Apple M6 Metal 4, `1.18x` RT on Radeon 890M HIP); aligned `Glacier.Inference 1.16.2`. *(Also followed on `2026-12-28` by `PR #39`, wiring pure-CUDA `SVDQuant` `W4A4` + Rank-32 runner into `FluxDiT`.)*
+
 ## v1.3.0 (2026-12-21)
 
 - Added ARM64 NEON (`AdvSimd`/`AdvSimd.Arm64`) SIMD hot paths in `MediaKernels` (including `VectorTableLookup` RGB/BGR shuffling and widening helpers) and `PngFilterPrimitives` (vectorized Up/Sub filter reconstruction and pairwise widening SAD accumulation), with Apple M6 parity tests (`Arm64NeonParityTests.cs`).
