@@ -20,7 +20,9 @@ public sealed unsafe partial class WanAudioDiT
     private IntPtr _fnAttnBiFlashF16;
     private IntPtr _fnAttnBi;
     private IntPtr _fnAttnCrossFlash;
+    private IntPtr _fnAttnCrossFlashF16;
     private IntPtr _fnAttnCross;
+    private IntPtr _fnRmsNormRoPE3DF16;
     private IntPtr _fnAdaLn;
     private IntPtr _fnLayerNormAffine;
     private IntPtr _fnRmsNorm;
@@ -51,7 +53,9 @@ public sealed unsafe partial class WanAudioDiT
             _fnAttnBiFlashF16 = gpu.TryGetFunction("attention_bidirectional_flash_f16_batch");
             _fnAttnBi = gpu.GetFunction("attention_bidirectional_batch");
             _fnAttnCrossFlash = gpu.TryGetFunction("attention_cross_flash_batch");
+            _fnAttnCrossFlashF16 = gpu.TryGetFunction("attention_cross_flash_f16_batch");
             _fnAttnCross = gpu.GetFunction("attention_cross_batch");
+            _fnRmsNormRoPE3DF16 = gpu.TryGetFunction("wan_rmsnorm_rope3d_f16");
             _fnAdaLn = gpu.GetFunction("flux_adaln_kernel");
             _fnLayerNormAffine = gpu.GetFunction("layer_norm_affine_kernel");
             _fnRmsNorm = gpu.GetFunction("rms_norm_batch");
@@ -304,23 +308,35 @@ public sealed unsafe partial class WanAudioDiT
             LaunchLinearF16(_dX16, blk.SelfQ, _dQ, totalTokens);
             LaunchLinearF16(_dX16, blk.SelfK, _dK, totalTokens);
             LaunchLinearF16(_dX16, blk.SelfV, _dV, totalTokens);
-            LaunchRmsNorm(_dQ, blk.D_SelfNormQ, totalTokens, Dim);
-            LaunchRmsNorm(_dK, blk.D_SelfNormK, totalTokens, Dim);
-            LaunchRoPE3D(_dQ, totalTokens);
-            LaunchRoPE3D(_dK, totalTokens);
             if (_fnAttnBiFlashF16 != IntPtr.Zero && HeadDim == 128 && totalTokens >= 32)
             {
                 nint qkvHalfBytes = (nint)((long)totalTokens * Dim * sizeof(ushort));
                 IntPtr dQ16 = _dX16;
                 IntPtr dK16 = _dX16 + qkvHalfBytes;
                 IntPtr dV16 = _dX16 + qkvHalfBytes * 2;
-                LaunchF32ToF16(_dQ, dQ16, totalTokens * Dim);
-                LaunchF32ToF16(_dK, dK16, totalTokens * Dim);
+                if (_fnRmsNormRoPE3DF16 != IntPtr.Zero)
+                {
+                    LaunchRmsNormRoPE3DF16(_dQ, blk.D_SelfNormQ, dQ16, totalTokens);
+                    LaunchRmsNormRoPE3DF16(_dK, blk.D_SelfNormK, dK16, totalTokens);
+                }
+                else
+                {
+                    LaunchRmsNorm(_dQ, blk.D_SelfNormQ, totalTokens, Dim);
+                    LaunchRmsNorm(_dK, blk.D_SelfNormK, totalTokens, Dim);
+                    LaunchRoPE3D(_dQ, totalTokens);
+                    LaunchRoPE3D(_dK, totalTokens);
+                    LaunchF32ToF16(_dQ, dQ16, totalTokens * Dim);
+                    LaunchF32ToF16(_dK, dK16, totalTokens * Dim);
+                }
                 LaunchF32ToF16(_dV, dV16, totalTokens * Dim);
                 LaunchAttnBiF16(dQ16, dK16, dV16, _dAttnOut, totalTokens, scale);
             }
             else
             {
+                LaunchRmsNorm(_dQ, blk.D_SelfNormQ, totalTokens, Dim);
+                LaunchRmsNorm(_dK, blk.D_SelfNormK, totalTokens, Dim);
+                LaunchRoPE3D(_dQ, totalTokens);
+                LaunchRoPE3D(_dK, totalTokens);
                 LaunchAttnBi(_dQ, _dK, _dV, _dAttnOut, totalTokens, scale);
             }
             LaunchF32ToF16(_dAttnOut, _dX16, totalTokens * Dim);
@@ -333,29 +349,54 @@ public sealed unsafe partial class WanAudioDiT
             LaunchLinearF16(_dX16, blk.CrossQ, _dQ, totalTokens);
             LaunchRmsNorm(_dQ, blk.D_CrossNormQ, totalTokens, Dim);
 
-            // Text cross-attn -> _dComb
-            LaunchAttnCross(_dQ, blk.D_CachedKTxt, blk.D_CachedVTxt, _dComb, totalTokens, txtLen, scale);
+            bool useCrossF16 = _fnAttnCrossFlashF16 != IntPtr.Zero && HeadDim == 128 && totalTokens >= 32;
+            IntPtr dCq16 = _dX16;
+            IntPtr dCk16 = _dX16 + (nint)((long)totalTokens * Dim * sizeof(ushort));
+            IntPtr dCv16 = dCk16 + (nint)((long)Math.Max(Math.Max(txtLen, imgLen), audioTotalTok) * Dim * sizeof(ushort));
+            if (useCrossF16 && (long)totalTokens * Dim + 2L * Math.Max(Math.Max(txtLen, imgLen), audioTotalTok) * Dim <= (long)(_capX16Bytes / sizeof(ushort)))
+            {
+                LaunchF32ToF16(_dQ, dCq16, totalTokens * Dim);
+                LaunchF32ToF16(blk.D_CachedKTxt, dCk16, txtLen * Dim);
+                LaunchF32ToF16(blk.D_CachedVTxt, dCv16, txtLen * Dim);
+                LaunchAttnCrossFlashF16(dCq16, dCk16, dCv16, _dComb, totalTokens, txtLen, 1, scale);
 
-            // Image cross-attn -> _dAttnOut, add to _dComb
-            LaunchAttnCross(_dQ, blk.D_CachedKImg, blk.D_CachedVImg, _dAttnOut, totalTokens, imgLen, scale);
+                LaunchF32ToF16(blk.D_CachedKImg, dCk16, imgLen * Dim);
+                LaunchF32ToF16(blk.D_CachedVImg, dCv16, imgLen * Dim);
+                LaunchAttnCrossFlashF16(dCq16, dCk16, dCv16, _dAttnOut, totalTokens, imgLen, 1, scale);
+            }
+            else
+            {
+                useCrossF16 = false;
+                LaunchAttnCross(_dQ, blk.D_CachedKTxt, blk.D_CachedVTxt, _dComb, totalTokens, txtLen, scale);
+                LaunchAttnCross(_dQ, blk.D_CachedKImg, blk.D_CachedVImg, _dAttnOut, totalTokens, imgLen, scale);
+            }
             LaunchVecAdd(_dComb, _dAttnOut, totalTokens * Dim);
 
-            // Audio cross-attn per latent frame (tiny 32-token KV per frame -> ultra-fast!)
+            // Audio cross-attn batched across ALL latentT frames in one kernel launch!
             if (MathF.Abs(audioScale) > 1e-6f)
             {
                 LaunchLinearF16(_dKv16, blk.CrossKAudio, _dKA, audioTotalTok);
                 LaunchLinearF16(_dKv16, blk.CrossVAudio, _dVA, audioTotalTok);
                 LaunchRmsNorm(_dKA, blk.D_CrossNormKAudio, audioTotalTok, Dim);
 
-                nint qFrameBytes = (nint)((long)spatialTokens * Dim * sizeof(float));
-                nint kvFrameBytes = (nint)((long)AudioTokenCount * Dim * sizeof(float));
-                for (int f = 0; f < latentT; f++)
+                if (useCrossF16)
                 {
-                    IntPtr qF = _dQ + f * qFrameBytes;
-                    IntPtr oF = _dAttnOut + f * qFrameBytes;
-                    IntPtr kaF = _dKA + f * kvFrameBytes;
-                    IntPtr vaF = _dVA + f * kvFrameBytes;
-                    LaunchAttnCross(qF, kaF, vaF, oF, spatialTokens, AudioTokenCount, scale);
+                    LaunchF32ToF16(_dKA, dCk16, audioTotalTok * Dim);
+                    LaunchF32ToF16(_dVA, dCv16, audioTotalTok * Dim);
+                    LaunchAttnCrossFlashF16(dCq16, dCk16, dCv16, _dAttnOut, spatialTokens, AudioTokenCount, latentT, scale);
+                }
+                else
+                {
+                    nint qFrameBytes = (nint)((long)spatialTokens * Dim * sizeof(float));
+                    nint kvFrameBytes = (nint)((long)AudioTokenCount * Dim * sizeof(float));
+                    for (int f = 0; f < latentT; f++)
+                    {
+                        IntPtr qF = _dQ + f * qFrameBytes;
+                        IntPtr oF = _dAttnOut + f * qFrameBytes;
+                        IntPtr kaF = _dKA + f * kvFrameBytes;
+                        IntPtr vaF = _dVA + f * kvFrameBytes;
+                        LaunchAttnCross(qF, kaF, vaF, oF, spatialTokens, AudioTokenCount, scale);
+                    }
                 }
                 if (MathF.Abs(audioScale - 1.0f) < 1e-5f)
                 {
@@ -515,23 +556,35 @@ public sealed unsafe partial class WanAudioDiT
                 LaunchLinearF16(_dX16, blk.SelfQ, _dQ, totalTokens);
                 LaunchLinearF16(_dX16, blk.SelfK, _dK, totalTokens);
                 LaunchLinearF16(_dX16, blk.SelfV, _dV, totalTokens);
-                LaunchRmsNorm(_dQ, blk.D_SelfNormQ, totalTokens, Dim);
-                LaunchRmsNorm(_dK, blk.D_SelfNormK, totalTokens, Dim);
-                LaunchRoPE3D(_dQ, totalTokens);
-                LaunchRoPE3D(_dK, totalTokens);
                 if (_fnAttnBiFlashF16 != IntPtr.Zero && HeadDim == 128 && totalTokens >= 32)
                 {
                     nint qkvHalfBytes = (nint)((long)totalTokens * Dim * sizeof(ushort));
                     IntPtr dQ16 = _dX16;
                     IntPtr dK16 = _dX16 + qkvHalfBytes;
                     IntPtr dV16 = _dX16 + qkvHalfBytes * 2;
-                    LaunchF32ToF16(_dQ, dQ16, totalTokens * Dim);
-                    LaunchF32ToF16(_dK, dK16, totalTokens * Dim);
+                    if (_fnRmsNormRoPE3DF16 != IntPtr.Zero)
+                    {
+                        LaunchRmsNormRoPE3DF16(_dQ, blk.D_SelfNormQ, dQ16, totalTokens);
+                        LaunchRmsNormRoPE3DF16(_dK, blk.D_SelfNormK, dK16, totalTokens);
+                    }
+                    else
+                    {
+                        LaunchRmsNorm(_dQ, blk.D_SelfNormQ, totalTokens, Dim);
+                        LaunchRmsNorm(_dK, blk.D_SelfNormK, totalTokens, Dim);
+                        LaunchRoPE3D(_dQ, totalTokens);
+                        LaunchRoPE3D(_dK, totalTokens);
+                        LaunchF32ToF16(_dQ, dQ16, totalTokens * Dim);
+                        LaunchF32ToF16(_dK, dK16, totalTokens * Dim);
+                    }
                     LaunchF32ToF16(_dV, dV16, totalTokens * Dim);
                     LaunchAttnBiF16(dQ16, dK16, dV16, _dAttnOut, totalTokens, scale);
                 }
                 else
                 {
+                    LaunchRmsNorm(_dQ, blk.D_SelfNormQ, totalTokens, Dim);
+                    LaunchRmsNorm(_dK, blk.D_SelfNormK, totalTokens, Dim);
+                    LaunchRoPE3D(_dQ, totalTokens);
+                    LaunchRoPE3D(_dK, totalTokens);
                     LaunchAttnBi(_dQ, _dK, _dV, _dAttnOut, totalTokens, scale);
                 }
                 LaunchF32ToF16(_dAttnOut, _dX16, totalTokens * Dim);
@@ -544,8 +597,27 @@ public sealed unsafe partial class WanAudioDiT
                 LaunchLinearF16(_dX16, blk.CrossQ, _dQ, totalTokens);
                 LaunchRmsNorm(_dQ, blk.D_CrossNormQ, totalTokens, Dim);
 
-                LaunchAttnCross(_dQ, blk.D_CachedKTxt, blk.D_CachedVTxt, _dComb, totalTokens, txtLen, scale);
-                LaunchAttnCross(_dQ, blk.D_CachedKImg, blk.D_CachedVImg, _dAttnOut, totalTokens, imgLen, scale);
+                bool useCrossF16 = _fnAttnCrossFlashF16 != IntPtr.Zero && HeadDim == 128 && totalTokens >= 32;
+                IntPtr dCq16 = _dX16;
+                IntPtr dCk16 = _dX16 + (nint)((long)totalTokens * Dim * sizeof(ushort));
+                IntPtr dCv16 = dCk16 + (nint)((long)Math.Max(Math.Max(txtLen, imgLen), audioTotalTok) * Dim * sizeof(ushort));
+                if (useCrossF16 && (long)totalTokens * Dim + 2L * Math.Max(Math.Max(txtLen, imgLen), audioTotalTok) * Dim <= (long)(_capX16Bytes / sizeof(ushort)))
+                {
+                    LaunchF32ToF16(_dQ, dCq16, totalTokens * Dim);
+                    LaunchF32ToF16(blk.D_CachedKTxt, dCk16, txtLen * Dim);
+                    LaunchF32ToF16(blk.D_CachedVTxt, dCv16, txtLen * Dim);
+                    LaunchAttnCrossFlashF16(dCq16, dCk16, dCv16, _dComb, totalTokens, txtLen, 1, scale);
+
+                    LaunchF32ToF16(blk.D_CachedKImg, dCk16, imgLen * Dim);
+                    LaunchF32ToF16(blk.D_CachedVImg, dCv16, imgLen * Dim);
+                    LaunchAttnCrossFlashF16(dCq16, dCk16, dCv16, _dAttnOut, totalTokens, imgLen, 1, scale);
+                }
+                else
+                {
+                    useCrossF16 = false;
+                    LaunchAttnCross(_dQ, blk.D_CachedKTxt, blk.D_CachedVTxt, _dComb, totalTokens, txtLen, scale);
+                    LaunchAttnCross(_dQ, blk.D_CachedKImg, blk.D_CachedVImg, _dAttnOut, totalTokens, imgLen, scale);
+                }
                 LaunchVecAdd(_dComb, _dAttnOut, totalTokens * Dim);
 
                 for (int s = 0; s < spkCount; s++)
@@ -555,13 +627,22 @@ public sealed unsafe partial class WanAudioDiT
                     LaunchLinearF16(spkAudio16[s], blk.CrossVAudio, _dVA, audioTotalTok);
                     LaunchRmsNorm(_dKA, blk.D_CrossNormKAudio, audioTotalTok, Dim);
 
-                    for (int f = 0; f < latentT; f++)
+                    if (useCrossF16)
                     {
-                        IntPtr qF = _dQ + f * qFrameBytes;
-                        IntPtr oF = _dAttnOut + f * qFrameBytes;
-                        IntPtr kaF = _dKA + f * kvFrameBytes;
-                        IntPtr vaF = _dVA + f * kvFrameBytes;
-                        LaunchAttnCross(qF, kaF, vaF, oF, spatialTokens, AudioTokenCount, scale);
+                        LaunchF32ToF16(_dKA, dCk16, audioTotalTok * Dim);
+                        LaunchF32ToF16(_dVA, dCv16, audioTotalTok * Dim);
+                        LaunchAttnCrossFlashF16(dCq16, dCk16, dCv16, _dAttnOut, spatialTokens, AudioTokenCount, latentT, scale);
+                    }
+                    else
+                    {
+                        for (int f = 0; f < latentT; f++)
+                        {
+                            IntPtr qF = _dQ + f * qFrameBytes;
+                            IntPtr oF = _dAttnOut + f * qFrameBytes;
+                            IntPtr kaF = _dKA + f * kvFrameBytes;
+                            IntPtr vaF = _dVA + f * kvFrameBytes;
+                            LaunchAttnCross(qF, kaF, vaF, oF, spatialTokens, AudioTokenCount, scale);
+                        }
                     }
 
                     // Single coalesced launch applies 2D spatial mask across ALL latentT frames!
@@ -670,6 +751,26 @@ public sealed unsafe partial class WanAudioDiT
         void** a = stackalloc void*[8];
         a[0] = &dQ16; a[1] = &dK16; a[2] = &dV16; a[3] = &dOut; a[4] = &h; a[5] = &hd; a[6] = &t; a[7] = &sc;
         _gpu!.LaunchKernel(_fnAttnBiFlashF16, (uint)NumHeads, (uint)((tokens + 127) / 128), 1, 256, 1, 1, 0, _stream, (IntPtr)a, "attention_bidirectional_flash_f16_batch");
+    }
+
+    private void LaunchRmsNormRoPE3DF16(IntPtr dSrc, IntPtr dNormW, IntPtr dDstF16, int totalTokens)
+    {
+        int tt = totalTokens, nH = NumHeads, ld = Dim;
+        float eps = 1e-6f;
+        IntPtr dCos = _dRopeCos, dSin = _dRopeSin;
+        void** a = stackalloc void*[9];
+        a[0] = &dSrc; a[1] = &dNormW; a[2] = &dCos; a[3] = &dSin; a[4] = &dDstF16;
+        a[5] = &tt; a[6] = &nH; a[7] = &ld; a[8] = &eps;
+        _gpu!.LaunchKernel(_fnRmsNormRoPE3DF16, (uint)totalTokens, 1, 1, 256, 1, 1, 0, _stream, (IntPtr)a, "wan_rmsnorm_rope3d_f16");
+    }
+
+    private void LaunchAttnCrossFlashF16(IntPtr dQ16, IntPtr dK16, IntPtr dV16, IntPtr dOut, int numQ, int numKv, int numBatches, float scale)
+    {
+        int nH = NumHeads, hd = HeadDim, nq = numQ, nkv = numKv, nb = numBatches; float sc = scale;
+        void** a = stackalloc void*[10];
+        a[0] = &dQ16; a[1] = &dK16; a[2] = &dV16; a[3] = &dOut;
+        a[4] = &nH; a[5] = &hd; a[6] = &nq; a[7] = &nkv; a[8] = &nb; a[9] = &sc;
+        _gpu!.LaunchKernel(_fnAttnCrossFlashF16, (uint)NumHeads, (uint)((numQ + 127) / 128), (uint)numBatches, 256, 1, 1, 0, _stream, (IntPtr)a, "attention_cross_flash_f16_batch");
     }
 
     private void LaunchAttnCross(IntPtr dQ, IntPtr dK, IntPtr dV, IntPtr dOut, int qTokens, int kvTokens, float scale)

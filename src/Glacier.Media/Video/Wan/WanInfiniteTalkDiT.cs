@@ -476,13 +476,52 @@ public sealed unsafe partial class WanInfiniteTalkDiT : IDisposable
                 if (lin.Weight.OwnedBytes != null)
                     model._pinnedHandles.Add(GCHandle.Alloc(lin.Weight.OwnedBytes, GCHandleType.Pinned));
             }
+            bool quantizeAudioQ8 = !string.Equals(Environment.GetEnvironmentVariable("GLACIER_INF_AUDIO_FP16"), "1", StringComparison.Ordinal);
+            float[]? audioF32Scratch = null;
+            void MaybeQuantizeAudioToQ8_0(LinearDesc lin)
+            {
+                if (!quantizeAudioQ8 || lin.Weight.QuantType != GgufType.F16 || lin.Weight.InC < 1024 || (lin.Weight.InC % 32) != 0)
+                    return;
+                int inC = lin.Weight.InC;
+                int outC = lin.Weight.OutC;
+                int elems = checked(inC * outC);
+                if (audioF32Scratch == null || audioF32Scratch.Length < elems)
+                    audioF32Scratch = new float[elems];
+                ushort* src = (ushort*)lin.Weight.DataPtr();
+                Parallel.For(0, outC, r =>
+                {
+                    int off = r * inC;
+                    for (int c = 0; c < inC; c++)
+                        audioF32Scratch[off + c] = (float)BitConverter.UInt16BitsToHalf(src[off + c]);
+                });
+                int q8Bytes = checked((int)Ltx2WeightQuantizer.GetEncodedByteSize(outC, inC, Ltx2WeightPrecision.Q8_0));
+                byte[] q8 = new byte[q8Bytes];
+                Ltx2WeightQuantizer.QuantizeFloatToQ8_0Parallel(audioF32Scratch, q8, outC, inC);
+                lin.Weight = new TensorRef
+                {
+                    QuantType = GgufType.Q8_0,
+                    OwnedBytes = q8,
+                    ByteLength = q8.Length,
+                    InC = inC,
+                    OutC = outC,
+                };
+            }
+
             foreach (var blk in blocks)
             {
+                MaybeQuantizeAudioToQ8_0(blk.AudioQ);
+                MaybeQuantizeAudioToQ8_0(blk.AudioProj);
                 foreach (var lin in new[] { blk.AudioQ, blk.AudioKv, blk.AudioProj })
                 {
                     if (lin.Weight.OwnedBytes != null)
                         model._pinnedHandles.Add(GCHandle.Alloc(lin.Weight.OwnedBytes, GCHandleType.Pinned));
                 }
+            }
+
+            if (loraStore != null && MathF.Abs(loraScale) > 1e-6f &&
+                string.Equals(Environment.GetEnvironmentVariable("GLACIER_FUSE_LORA"), "q4k", StringComparison.OrdinalIgnoreCase))
+            {
+                FuseBlockLorasToQ4K(blocks, baseGgufPath, loraSafetensorsPath!, loraScale, model._pinnedHandles);
             }
 
             model.ApplyLoraScaleToEffectiveParams();
@@ -712,6 +751,113 @@ public sealed unsafe partial class WanInfiniteTalkDiT : IDisposable
             PatchNorm(blk.NormX);
             PatchLin(blk.Ffn0); PatchLin(blk.Ffn2);
         }
+    }
+
+    private static void FuseBlockLorasToQ4K(
+        BlockDesc[] blocks,
+        string baseGgufPath,
+        string loraPath,
+        float loraScale,
+        List<GCHandle> pinnedHandles)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var targets = new List<LinearDesc>(blocks.Length * 12);
+        long totalBytes = 0;
+        foreach (var blk in blocks)
+        {
+            foreach (var lin in new[] { blk.SelfQ, blk.SelfK, blk.SelfV, blk.SelfO, blk.CrossQ, blk.CrossK, blk.CrossV, blk.CrossO, blk.CrossKImg, blk.CrossVImg, blk.Ffn0, blk.Ffn2 })
+            {
+                if (lin.Lora != null && lin.Weight.QuantType == GgufType.Q4_K && (lin.Weight.InC % 256) == 0)
+                {
+                    targets.Add(lin);
+                    totalBytes += lin.Weight.ByteLength;
+                }
+            }
+        }
+        if (targets.Count == 0) return;
+
+        long baseLen = new FileInfo(baseGgufPath).Length;
+        long loraLen = new FileInfo(loraPath).Length;
+        uint scaleBits = BitConverter.SingleToUInt32Bits(loraScale);
+        string cacheDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Glacier", "it_cache");
+        string cacheFile = Path.Combine(cacheDir, $"fused_q4k_{baseLen}_{loraLen}_{scaleBits:X8}.bin");
+
+        bool loadedFromCache = false;
+        if (File.Exists(cacheFile) && new FileInfo(cacheFile).Length == totalBytes)
+        {
+            using var fs = new FileStream(cacheFile, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20);
+            foreach (var lin in targets)
+            {
+                byte[] buf = new byte[lin.Weight.ByteLength];
+                fs.ReadExactly(buf);
+                pinnedHandles.Add(GCHandle.Alloc(buf, GCHandleType.Pinned));
+                lin.Weight = new TensorRef { QuantType = GgufType.Q4_K, OwnedBytes = buf, ByteLength = buf.Length, InC = lin.Weight.InC, OutC = lin.Weight.OutC };
+                lin.Lora = null;
+            }
+            loadedFromCache = true;
+        }
+        else
+        {
+            Directory.CreateDirectory(cacheDir);
+            string tmpFile = cacheFile + ".tmp";
+            using (var fs = new FileStream(tmpFile, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20))
+            {
+                foreach (var lin in targets)
+                {
+                    int inC = lin.Weight.InC;
+                    int outC = lin.Weight.OutC;
+                    int nb = inC / 256;
+                    int rowBytes = nb * 144;
+                    var lora = lin.Lora!;
+                    int rank = lora.Rank;
+
+                    // Pre-decode DownF16 [rank, inC] once to float32 for SIMD inner accumulation
+                    var downF32 = new float[rank * inC];
+                    for (int i = 0; i < downF32.Length; i++)
+                        downF32[i] = (float)BitConverter.UInt16BitsToHalf(lora.DownF16[i]);
+                    ushort[] upF16 = lora.UpF16;
+                    byte* srcW = lin.Weight.DataPtr();
+                    byte[] dstBytes = new byte[lin.Weight.ByteLength];
+
+                    Parallel.For(0, outC, () => new float[inC], (r, _, wRow) =>
+                    {
+                        fixed (float* pRow = wRow)
+                        {
+                            QuantKernels.DequantizeQ4_K((BlockQ4_K*)(srcW + (long)r * rowBytes), pRow, inC);
+                        }
+                        int uOff = r * rank;
+                        for (int k = 0; k < rank; k++)
+                        {
+                            float bVal = (float)BitConverter.UInt16BitsToHalf(upF16[uOff + k]) * loraScale;
+                            if (bVal == 0f) continue;
+                            int dOff = k * inC;
+                            var vB = new Vector<float>(bVal);
+                            int vw = Vector<float>.Count;
+                            int c = 0;
+                            for (; c <= inC - vw; c += vw)
+                            {
+                                var vW = new Vector<float>(wRow, c);
+                                var vA = new Vector<float>(downF32, dOff + c);
+                                (vW + vA * vB).CopyTo(wRow, c);
+                            }
+                            for (; c < inC; c++) wRow[c] += bVal * downF32[dOff + c];
+                        }
+                        Ltx2WeightQuantizer.QuantizeFloatToQ4_K(wRow, dstBytes.AsSpan(r * rowBytes, rowBytes), 1, inC);
+                        return wRow;
+                    }, _ => { });
+
+                    fs.Write(dstBytes, 0, dstBytes.Length);
+                    pinnedHandles.Add(GCHandle.Alloc(dstBytes, GCHandleType.Pinned));
+                    lin.Weight = new TensorRef { QuantType = GgufType.Q4_K, OwnedBytes = dstBytes, ByteLength = dstBytes.Length, InC = inC, OutC = outC };
+                    lin.Lora = null;
+                }
+            }
+            File.Move(tmpFile, cacheFile, overwrite: true);
+        }
+
+        GlacierDiagnostics.LogInformation(
+            $"[InfiniteTalk] Offline-fused {targets.Count} Q4_K+LoRA matrices ({totalBytes / (1024.0 * 1024.0 * 1024.0):F2} GB) " +
+            $"in {sw.Elapsed.TotalSeconds:F2}s ({(loadedFromCache ? "cache hit" : "computed & cached")}).");
     }
 
     private void LogLoraMagnitudeSanity()

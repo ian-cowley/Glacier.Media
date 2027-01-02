@@ -2,6 +2,14 @@
 
 All notable changes to `Glacier.Media` are documented here.
 
+## v1.17.1 (2027-01-02)
+
+- **`1.39x–1.45x` End-to-End `InfiniteTalk 14B` Speedup (`8.76 s`, `219f`, `832x480`):** RTX 4060 (`6-step, shift=7.0`) `35m 40s -> 25m 36s` (`vaeEnc 57.7 -> 32.4 s`, `dit 1,887.0 -> 1,363.5 s`, `vaeDec 159.3 -> 115.8 s`, `pcieWait=0 ms`); Beast RTX 3060 (`8-step, shift=5.0`) `51m 05s -> 35m 21s` (`vaeEnc 177.0 -> 31.9 s`, `dit 2,632.7 -> 1,943.0 s`, `vaeDec 218.3 -> 119.8 s`, `pcieWait=0 ms`).
+- **DiT Kernels, `Q8_0` Audio & Hybrid VRAM Residency (`MediaGpuRuntime`, `WanInfiniteTalkDiT`, `WanInfiniteTalkDiT.Gpu`):** Wired `sm_80+` `128x128x32` `cp.async` INT8 TC GEMMs, load-time `Q8_0` `AudioQ`/`AudioProj` (`SlotVRAM 379.6 -> 332.7 MB/blk`), `SpargeAttn+SageAttn2++` self-attention (opt-out via `GLACIER_SELF_ATTN=fp16|sage2`), pre-packed contiguous static block slabs, hybrid VRAM residency (`1,536 MiB` WDDM reserve), and opt-in `GLACIER_FUSE_LORA=q4k` (default off).
+- **`Wan3DVae` & Pipeline Hoisting:** `tile=64` + `(32, 8, 1)` `32x33` transpose + `wan_spatial_attention_fast` + hoisted `yCond` and `WanInfiniteTalkDiT.Open`.
+- **Cross-Stack Propagation & `MagCache`:** Propagated `wan_rmsnorm_rope3d_f16` and batched `attention_cross_flash_f16_batch` to `EchoMimicV3` (`WanAudioDiT.Gpu`), and added `DiTForecastMode.MagCache` (`MinStepsForMagCache=16` guard) with unit tests in `FlowAndPlatoUpgradeTests`.
+- Aligned `Glacier.Inference` package dependency (`1.19.8` -> `1.19.9`).
+
 ## v1.17.0 (2027-01-02)
 
 - **Pure `.NET 10` `InfiniteTalk 14B` Engine (`WanInfiniteTalkDiT`, `WanInfiniteTalkDiT.Gpu`, `InfiniteTalkPipeline`, `InfiniteTalkTests`):** Composes `Wan2.1-I2V-14B-480P` GGUF + `Wan2_1-InfiniteTalk-Multi_fp16.safetensors` L-RoPE + optional `LightX2V` rank-64 `BF16` LoRA (live `SetLoraScale` without base-weight reload), double-buffered async PCIe block streaming (`0 ms` PCIe wait on RTX 4060 & RTX 3060), ultra-lean `~4.4 GB` VRAM (`3` FP32 buffers + `4096`-token tiled FFN), row-split `AudioKv`, exact `alignedSamples` audio slicing, and verified full-duration `8.76 s` (`219f`, `832x480`) two-actor wide-shot lip-sync (`35m 40s` 6-step `shift=7.0` on RTX 4060; `51m 5s` 8-step `shift=5.0` on RTX 3060).

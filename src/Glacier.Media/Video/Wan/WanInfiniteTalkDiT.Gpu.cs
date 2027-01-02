@@ -48,17 +48,31 @@ public sealed unsafe partial class WanInfiniteTalkDiT
     private readonly IntPtr[] _dSlot = new IntPtr[2];
     private readonly IntPtr[] _hStage = new IntPtr[2];
     private BlockSlotLayout _slotLayout = null!;
+    private BlockSlotLayout[] _blockLayouts = Array.Empty<BlockSlotLayout>();
+    private int _maxSlotBytes;
+    private byte[]?[] _packedSlabs = Array.Empty<byte[]?>();
+    private IntPtr[] _dResidentBlocks = Array.Empty<IntPtr>();
+    private int _residentCount;
+    private bool _residentAttempted;
     private bool _hasPinnedStaging;
 
     // Pre-resolved GPU kernel handles
     private IntPtr _fnAttnBiFlashF16;
     private IntPtr _fnAttnBi;
+    private IntPtr _fnSage2KMean;
+    private IntPtr _fnSage2QuantQk;
+    private IntPtr _fnSage2AttnBi;
+    private IntPtr _fnSpargeBlockMeans;
+    private IntPtr _fnSpargeBuildMask;
     private IntPtr _fnAttnCrossFlashF16;
     private IntPtr _fnAttnCross;
     private IntPtr _fnRefAttnMapF16;
     private IntPtr _fnLRoPEPosFromMap;
     private IntPtr _fnRoPE1D;
     private IntPtr _fnRoPE3D;
+    private IntPtr _fnRmsNormRoPE3DF16;
+    private IntPtr _fnAdaLnQ8F16;
+    private IntPtr _fnGeluQ8F16;
     private IntPtr _fnZeroF32;
     private IntPtr _fnAdaLn;
     private IntPtr _fnLayerNormAffine;
@@ -76,11 +90,33 @@ public sealed unsafe partial class WanInfiniteTalkDiT
     private IntPtr _dRopeCos, _dRopeSin;
     private IntPtr _dLoraMid, _dLoraMid16;
     private IntPtr _dQ8Q, _dQ8DS;
+    private IntPtr _dSageMuK, _dSageQS8, _dSageKS8, _dSageQScale, _dSageKScale;
+    private IntPtr _dSpargeQMeans, _dSpargeKMeans, _dSpargeMask;
+    private nuint _capSageBytes, _capSpargeBytes;
+    private int _selfAttnMode; // 0=fp16, 1=sage2, 2=sparge
+    private bool _selfAttnExplicit;
+    private float _spargeTau = 5.0f;
+    private int _spargeLocalRadius = 2;
 
     private nuint _capTokBytes, _capFfnBytes, _capX16Bytes, _capKv16Bytes;
     private nuint _capTxtBytes, _capImgBytes, _capAudioTokBytes, _capAudioPosBytes;
     private nuint _capRefMaskBytes, _capRefMapBytes, _capRopeBytes;
     private nuint _capLoraMidBytes, _capQ8QBytes, _capQ8DSBytes;
+
+    // Step-invariant cross-attention (Text+CLIP) and per-chunk Audio KV host caches (100% bit-exact!)
+    private sealed class BlockKvCache
+    {
+        public ushort[]? TxtK16, TxtV16, ImgK16, ImgV16;
+        public ushort[]? AudioK16, AudioV16;
+    }
+    private BlockKvCache[]? _kvCache;
+    private object? _kvCrossTxtRef, _kvCrossImgRef;
+    private int _kvCrossTxtLen, _kvCrossImgLen;
+    private object? _kvAudioRef;
+    private int _kvAudioTotalTok, _kvAudioPerFrame;
+    private bool _kvAudioUseLRoPE;
+    private bool _disableKvCache;
+    private bool _disableFusions;
 
     private void InitializeGpu(MediaDevicePreference pref)
     {
@@ -97,12 +133,20 @@ public sealed unsafe partial class WanInfiniteTalkDiT
         {
             _fnAttnBiFlashF16 = gpu.TryGetFunction("attention_bidirectional_flash_f16_batch");
             _fnAttnBi = gpu.TryGetFunction("attention_bidirectional_batch");
+            _fnSage2KMean = gpu.TryGetFunction("sage2_compute_k_mean_f16");
+            _fnSage2QuantQk = gpu.TryGetFunction("sage2_quant_qk_f16_to_s8");
+            _fnSage2AttnBi = gpu.TryGetFunction("attention_bidirectional_sage2_batch");
+            _fnSpargeBlockMeans = gpu.TryGetFunction("sparge_block_means_f16");
+            _fnSpargeBuildMask = gpu.TryGetFunction("sparge_build_tile_mask_f32");
             _fnAttnCrossFlashF16 = gpu.TryGetFunction("attention_cross_flash_f16_batch");
             _fnAttnCross = gpu.TryGetFunction("attention_cross_batch");
             _fnRefAttnMapF16 = gpu.TryGetFunction("infinitetalk_ref_attn_map_f16");
             _fnLRoPEPosFromMap = gpu.TryGetFunction("infinitetalk_lrope_pos_from_map");
             _fnRoPE1D = gpu.TryGetFunction("rope_1d_positions_f32");
             _fnRoPE3D = gpu.TryGetFunction("rope_3d_in_vram");
+            _fnRmsNormRoPE3DF16 = gpu.TryGetFunction("wan_rmsnorm_rope3d_f16");
+            _fnAdaLnQ8F16 = gpu.TryGetFunction("wan_adaln_q8_1_f16");
+            _fnGeluQ8F16 = gpu.TryGetFunction("wan_gelu_q8_1_f16");
             _fnZeroF32 = gpu.TryGetFunction("zero_f32_buf");
             _fnAdaLn = gpu.TryGetFunction("flux_adaln_kernel");
             _fnLayerNormAffine = gpu.TryGetFunction("layer_norm_affine_kernel");
@@ -124,10 +168,41 @@ public sealed unsafe partial class WanInfiniteTalkDiT
             }
 
             _profileBlock0 = string.Equals(Environment.GetEnvironmentVariable("GLACIER_PROFILE_BLOCK"), "1", StringComparison.Ordinal);
+            // Lab measurement: host-RAM KV cache sync upload slightly hurt Pass 1 (99.5s vs 96.3s); opt-in only.
+            _disableKvCache = !string.Equals(Environment.GetEnvironmentVariable("GLACIER_KV_CACHE"), "1", StringComparison.Ordinal);
+            _disableFusions = string.Equals(Environment.GetEnvironmentVariable("GLACIER_NO_FUSIONS"), "1", StringComparison.Ordinal);
+            string? saMode = Environment.GetEnvironmentVariable("GLACIER_SELF_ATTN");
+            bool isCudaSm80Plus = !gpu.IsHip && gpu.ArchString.StartsWith("sm_", StringComparison.OrdinalIgnoreCase) &&
+                int.TryParse(gpu.ArchString.AsSpan(3), out int smArch) && smArch >= 80;
+            _selfAttnExplicit = !string.IsNullOrWhiteSpace(saMode);
+            if (!_selfAttnExplicit)
+            {
+                _selfAttnMode = (isCudaSm80Plus && _fnSage2AttnBi != IntPtr.Zero && _fnSpargeBuildMask != IntPtr.Zero) ? 2 : 0;
+            }
+            else
+            {
+                _selfAttnMode = string.Equals(saMode, "sparge", StringComparison.OrdinalIgnoreCase) ? 2
+                    : string.Equals(saMode, "sage2", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
+            }
+            _spargeTau = 5.0f;
+            if (float.TryParse(Environment.GetEnvironmentVariable("GLACIER_SPARGE_TAU"), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float tau))
+                _spargeTau = tau;
+            if (int.TryParse(Environment.GetEnvironmentVariable("GLACIER_SPARGE_RADIUS"), out int rad) && rad >= 0)
+                _spargeLocalRadius = rad;
 
             _gpu = gpu;
-            _slotLayout = BuildSlotLayout(_blocks[0]);
-            BlockSlotVramBytes = (ulong)_slotLayout.TotalBytes;
+            _blockLayouts = new BlockSlotLayout[NumLayers];
+            _maxSlotBytes = 0;
+            for (int i = 0; i < NumLayers; i++)
+            {
+                var bl = BuildSlotLayout(_blocks[i]);
+                _blockLayouts[i] = bl;
+                if (bl.TotalBytes > _maxSlotBytes) _maxSlotBytes = bl.TotalBytes;
+            }
+            _slotLayout = _blockLayouts[0];
+            _dResidentBlocks = new IntPtr[NumLayers];
+            _packedSlabs = new byte[NumLayers][];
+            BlockSlotVramBytes = (ulong)_maxSlotBytes;
 
             _computeStream = _gpu.CreateStream();
             _copyStream = _gpu.CreateStream();
@@ -136,16 +211,39 @@ public sealed unsafe partial class WanInfiniteTalkDiT
                 _slotReadyEv[i] = _gpu.CreateEvent();
                 _slotDoneEv[i] = _gpu.CreateEvent();
                 _hostFreeEv[i] = _gpu.CreateEvent();
-                _dSlot[i] = _gpu.AllocateDevice((nuint)_slotLayout.TotalBytes);
+                _dSlot[i] = _gpu.AllocateDevice((nuint)_maxSlotBytes);
             }
 
-            _hStage[0] = _gpu.AllocHostPinned((nuint)_slotLayout.TotalBytes);
-            _hStage[1] = _gpu.AllocHostPinned((nuint)_slotLayout.TotalBytes);
+            _hStage[0] = _gpu.AllocHostPinned((nuint)_maxSlotBytes);
+            _hStage[1] = _gpu.AllocHostPinned((nuint)_maxSlotBytes);
             _hasPinnedStaging = _hStage[0] != IntPtr.Zero && _hStage[1] != IntPtr.Zero;
             if (!_hasPinnedStaging)
             {
                 if (_hStage[0] != IntPtr.Zero) { _gpu.FreeHostPinned(_hStage[0]); _hStage[0] = IntPtr.Zero; }
                 if (_hStage[1] != IntPtr.Zero) { _gpu.FreeHostPinned(_hStage[1]); _hStage[1] = IntPtr.Zero; }
+            }
+
+            // Pre-pack contiguous static block slabs when host RAM has comfortable headroom (or GLACIER_PACK_SLABS=1)
+            ulong totalHostBytes = (ulong)GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
+            ulong slabNeedBytes = (ulong)NumLayers * (ulong)_maxSlotBytes;
+            bool packSlabs = _hasPinnedStaging && (
+                string.Equals(Environment.GetEnvironmentVariable("GLACIER_PACK_SLABS"), "1", StringComparison.Ordinal) ||
+                (!string.Equals(Environment.GetEnvironmentVariable("GLACIER_PACK_SLABS"), "0", StringComparison.Ordinal) &&
+                 totalHostBytes >= slabNeedBytes * 2UL + (12UL << 30)));
+            if (packSlabs)
+            {
+                int staticOff = Align256(6 * Dim * sizeof(float));
+                for (int i = 0; i < NumLayers; i++)
+                {
+                    var bl = _blockLayouts[i];
+                    byte[] slab = new byte[bl.TotalBytes - staticOff];
+                    fixed (byte* ps = slab)
+                    {
+                        PackBlockStatic(i, ps - staticOff, bl);
+                    }
+                    _packedSlabs[i] = slab;
+                }
+                GlacierDiagnostics.LogInformation($"[InfiniteTalk] Pre-packed {NumLayers} contiguous block slabs ({slabNeedBytes / (1024.0 * 1024.0 * 1024.0):F2} GiB).");
             }
 
             _gpuReady = true;
@@ -157,7 +255,113 @@ public sealed unsafe partial class WanInfiniteTalkDiT
         }
     }
 
-    private void InvalidateGpuBlockUploadCache() { }
+    private void InvalidateGpuBlockUploadCache()
+    {
+        _kvCrossTxtRef = null;
+        _kvCrossImgRef = null;
+        _kvAudioRef = null;
+        if (_packedSlabs.Length == NumLayers)
+        {
+            for (int i = 0; i < NumLayers; i++) _packedSlabs[i] = null;
+        }
+        FreeResidentBlocks();
+    }
+
+    private void FreeResidentBlocks()
+    {
+        if (_gpu != null && _dResidentBlocks.Length > 0)
+        {
+            for (int i = 0; i < _dResidentBlocks.Length; i++)
+            {
+                FreeDev(ref _dResidentBlocks[i]);
+            }
+        }
+        _residentCount = 0;
+        _residentAttempted = false;
+    }
+
+    private void EnsureResidentBlocks()
+    {
+        if (_residentAttempted || _gpu == null || !_gpuReady) return;
+        _residentAttempted = true;
+        if (_gpu.IsIntegratedApu || string.Equals(Environment.GetEnvironmentVariable("GLACIER_NO_RESIDENT_BLOCKS"), "1", StringComparison.Ordinal))
+            return;
+
+        // Keep 1,536 MiB WDDM headroom so desktop compositor + runtime kernels never page.
+        const ulong WddmReserveBytes = 1536UL * 1024 * 1024;
+        var headroom = _gpu.QueryVramHeadroom(explicitReserveBytes: WddmReserveBytes);
+        if (headroom.SafeAvailableBytes < (ulong)_maxSlotBytes) return;
+
+        int maxFit = (int)Math.Min((ulong)NumLayers, headroom.SafeAvailableBytes / (ulong)_maxSlotBytes);
+        int staticOff = Align256(6 * Dim * sizeof(float));
+        int pinned = 0;
+        for (int b = 0; b < maxFit; b++)
+        {
+            var bl = _blockLayouts[b];
+            IntPtr dPtr;
+            try
+            {
+                dPtr = _gpu.AllocateDevice((nuint)bl.TotalBytes);
+            }
+            catch
+            {
+                break;
+            }
+            _dResidentBlocks[b] = dPtr;
+            int staticBytes = bl.TotalBytes - staticOff;
+            if (_packedSlabs[b] != null)
+            {
+                fixed (byte* ps = _packedSlabs[b])
+                    _gpu.CopyToDevice(dPtr + staticOff, (IntPtr)ps, (nuint)staticBytes);
+            }
+            else if (_hasPinnedStaging)
+            {
+                byte* hBase = (byte*)_hStage[0];
+                PackBlockStatic(b, hBase, bl);
+                _gpu.CopyToDevice(dPtr + staticOff, (IntPtr)(hBase + staticOff), (nuint)staticBytes);
+            }
+            else
+            {
+                byte[] tmp = new byte[staticBytes];
+                fixed (byte* pt = tmp)
+                {
+                    PackBlockStatic(b, pt - staticOff, bl);
+                    _gpu.CopyToDevice(dPtr + staticOff, (IntPtr)pt, (nuint)staticBytes);
+                }
+            }
+            pinned++;
+        }
+        _residentCount = pinned;
+        if (pinned > 0)
+        {
+            GlacierDiagnostics.LogInformation(
+                $"[InfiniteTalk] Hybrid VRAM residency pinned Res={pinned}/{NumLayers} blocks " +
+                $"({pinned * (double)_maxSlotBytes / (1024.0 * 1024.0 * 1024.0):F2} GiB, " +
+                $"safeFreeBefore={headroom.SafeAvailableBytes / (1024.0 * 1024.0):F0} MiB).");
+        }
+    }
+
+    /// <summary>
+    /// Temporarily releases GPU activation/slot VRAM between chunks (e.g. so <see cref="Wan3DVaeDecoder"/>
+    /// has full 8 GB headroom) while keeping all CPU-parsed 14B weights, LoRA tensors, and KV caches alive.
+    /// </summary>
+    public void ReleaseGpuBuffers()
+    {
+        if (_gpu == null) return;
+        _gpu.Synchronize();
+        FreeResidentBlocks();
+        FreeDev(ref _dX); FreeDev(ref _dY); FreeDev(ref _dTmp); FreeDev(ref _dFfn); FreeDev(ref _dX16); FreeDev(ref _dKv16);
+        FreeDev(ref _dTxt); FreeDev(ref _dImg); FreeDev(ref _dKTxt); FreeDev(ref _dVTxt); FreeDev(ref _dKImg); FreeDev(ref _dVImg);
+        FreeDev(ref _dAudio); FreeDev(ref _dAudio16); FreeDev(ref _dAudioK); FreeDev(ref _dAudioV); FreeDev(ref _dAudioK16); FreeDev(ref _dAudioV16); FreeDev(ref _dAudioPos);
+        FreeDev(ref _dRefMasks); FreeDev(ref _dMaskInvSums); FreeDev(ref _dRefAttnMap); FreeDev(ref _dVisualPos);
+        FreeDev(ref _dLoraMid); FreeDev(ref _dLoraMid16);
+        FreeDev(ref _dQ8Q); FreeDev(ref _dQ8DS);
+        FreeDev(ref _dSageMuK); FreeDev(ref _dSageQS8); FreeDev(ref _dSageKS8); FreeDev(ref _dSageQScale); FreeDev(ref _dSageKScale);
+        FreeDev(ref _dSpargeQMeans); FreeDev(ref _dSpargeKMeans); FreeDev(ref _dSpargeMask);
+        _capTokBytes = _capFfnBytes = _capX16Bytes = _capKv16Bytes = 0;
+        _capTxtBytes = _capImgBytes = _capAudioTokBytes = _capAudioPosBytes = 0;
+        _capRefMaskBytes = _capRefMapBytes = _capLoraMidBytes = _capQ8QBytes = _capQ8DSBytes = _capSageBytes = _capSpargeBytes = 0;
+    }
 
     private static int Align256(int v) => (v + 255) & ~255;
 
@@ -224,143 +428,127 @@ public sealed unsafe partial class WanInfiniteTalkDiT
         return layout;
     }
 
+    private void PackBlockStatic(int blockIdx, byte* hBase, BlockSlotLayout L)
+    {
+        var blk = _blocks[blockIdx];
+        void PackLin(LinearDesc lin, int wOff, int bOff, int ldOff, int luOff)
+        {
+            Buffer.MemoryCopy(lin.Weight.DataPtr(), hBase + wOff, lin.Weight.ByteLength, lin.Weight.ByteLength);
+            fixed (float* pb = lin.EffectiveBias)
+                Buffer.MemoryCopy(pb, hBase + bOff, lin.EffectiveBias.Length * sizeof(float), lin.EffectiveBias.Length * sizeof(float));
+            if (lin.Lora != null && ldOff >= 0)
+            {
+                int dBytes = lin.Lora.DownF16.Length * sizeof(ushort);
+                fixed (ushort* pd = lin.Lora.DownF16) Buffer.MemoryCopy(pd, hBase + ldOff, dBytes, dBytes);
+                int uLen = lin.Lora.UpF16.Length;
+                if (MathF.Abs(_loraScale - 1.0f) < 1e-6f)
+                {
+                    fixed (ushort* pu = lin.Lora.UpF16) Buffer.MemoryCopy(pu, hBase + luOff, uLen * sizeof(ushort), uLen * sizeof(ushort));
+                }
+                else
+                {
+                    ushort* dst = (ushort*)(hBase + luOff);
+                    ushort[] up = lin.Lora.UpF16;
+                    for (int i = 0; i < uLen; i++)
+                    {
+                        float v = (float)BitConverter.UInt16BitsToHalf(up[i]) * _loraScale;
+                        dst[i] = BitConverter.HalfToUInt16Bits((Half)Math.Clamp(v, -65504f, 65504f));
+                    }
+                }
+            }
+        }
+
+        void PackF32(float[] arr, int off)
+        {
+            fixed (float* p = arr) Buffer.MemoryCopy(p, hBase + off, arr.Length * sizeof(float), arr.Length * sizeof(float));
+        }
+
+        PackLin(blk.SelfQ, L.OffSelfQ_W, L.OffSelfQ_B, L.OffSelfQ_LD, L.OffSelfQ_LU);
+        PackLin(blk.SelfK, L.OffSelfK_W, L.OffSelfK_B, L.OffSelfK_LD, L.OffSelfK_LU);
+        PackLin(blk.SelfV, L.OffSelfV_W, L.OffSelfV_B, L.OffSelfV_LD, L.OffSelfV_LU);
+        PackLin(blk.SelfO, L.OffSelfO_W, L.OffSelfO_B, L.OffSelfO_LD, L.OffSelfO_LU);
+        PackF32(blk.SelfNormQ.EffectiveW, L.OffSelfNormQ);
+        PackF32(blk.SelfNormK.EffectiveW, L.OffSelfNormK);
+        PackF32(blk.Norm3.EffectiveW, L.OffNorm3W);
+        PackF32(blk.Norm3.EffectiveB!, L.OffNorm3B);
+        PackLin(blk.CrossQ, L.OffCrossQ_W, L.OffCrossQ_B, L.OffCrossQ_LD, L.OffCrossQ_LU);
+        PackLin(blk.CrossK, L.OffCrossK_W, L.OffCrossK_B, L.OffCrossK_LD, L.OffCrossK_LU);
+        PackLin(blk.CrossV, L.OffCrossV_W, L.OffCrossV_B, L.OffCrossV_LD, L.OffCrossV_LU);
+        PackLin(blk.CrossO, L.OffCrossO_W, L.OffCrossO_B, L.OffCrossO_LD, L.OffCrossO_LU);
+        PackLin(blk.CrossKImg, L.OffCrossKImg_W, L.OffCrossKImg_B, L.OffCrossKImg_LD, L.OffCrossKImg_LU);
+        PackLin(blk.CrossVImg, L.OffCrossVImg_W, L.OffCrossVImg_B, L.OffCrossVImg_LD, L.OffCrossVImg_LU);
+        PackF32(blk.CrossNormQ.EffectiveW, L.OffCrossNormQ);
+        PackF32(blk.CrossNormK.EffectiveW, L.OffCrossNormK);
+        PackF32(blk.CrossNormKImg.EffectiveW, L.OffCrossNormKImg);
+        PackF32(blk.NormX.EffectiveW, L.OffNormXW);
+        PackF32(blk.NormX.EffectiveB!, L.OffNormXB);
+        PackLin(blk.AudioQ, L.OffAudioQ_W, L.OffAudioQ_B, -1, -1);
+        int halfKvBytes = blk.AudioKv.Weight.ByteLength / 2;
+        byte* kvPtr = blk.AudioKv.Weight.DataPtr();
+        Buffer.MemoryCopy(kvPtr, hBase + L.OffAudioK_W, halfKvBytes, halfKvBytes);
+        Buffer.MemoryCopy(kvPtr + halfKvBytes, hBase + L.OffAudioV_W, halfKvBytes, halfKvBytes);
+        fixed (float* kb = blk.AudioKv.EffectiveBias)
+        {
+            Buffer.MemoryCopy(kb, hBase + L.OffAudioK_B, Dim * sizeof(float), Dim * sizeof(float));
+            Buffer.MemoryCopy(kb + Dim, hBase + L.OffAudioV_B, Dim * sizeof(float), Dim * sizeof(float));
+        }
+        PackLin(blk.AudioProj, L.OffAudioProj_W, L.OffAudioProj_B, -1, -1);
+        PackLin(blk.Ffn0, L.OffFfn0_W, L.OffFfn0_B, L.OffFfn0_LD, L.OffFfn0_LU);
+        PackLin(blk.Ffn2, L.OffFfn2_W, L.OffFfn2_B, L.OffFfn2_LD, L.OffFfn2_LU);
+    }
+
     private void StageAndEnqueueBlockUpload(int blockIdx, int slot, float[] timeE0)
     {
         var blk = _blocks[blockIdx];
-        var L = _slotLayout;
-        IntPtr dBase = _dSlot[slot];
+        var L = _blockLayouts[blockIdx];
+        bool isResident = blockIdx < _residentCount;
+        IntPtr dBase = isResident ? _dResidentBlocks[blockIdx] : _dSlot[slot];
+        int modLen = 6 * Dim;
+        int modBytes = modLen * sizeof(float);
 
         if (_hasPinnedStaging)
         {
             byte* hBase = (byte*)_hStage[slot];
             float* pMod = (float*)(hBase + L.OffMod);
-            int modLen = 6 * Dim;
             for (int i = 0; i < modLen; i++) pMod[i] = blk.Modulation[i] + timeE0[i];
 
-            void PackLin(LinearDesc lin, int wOff, int bOff, int ldOff, int luOff)
+            if (isResident)
             {
-                Buffer.MemoryCopy(lin.Weight.DataPtr(), hBase + wOff, lin.Weight.ByteLength, lin.Weight.ByteLength);
-                fixed (float* pb = lin.EffectiveBias)
-                    Buffer.MemoryCopy(pb, hBase + bOff, lin.EffectiveBias.Length * sizeof(float), lin.EffectiveBias.Length * sizeof(float));
-                if (lin.Lora != null && ldOff >= 0)
+                _gpu!.CopyToDeviceAsync(dBase + L.OffMod, (IntPtr)pMod, (nuint)modBytes, _copyStream);
+            }
+            else
+            {
+                int staticOff = Align256(modBytes);
+                byte[]? slab = _packedSlabs[blockIdx];
+                if (slab != null)
                 {
-                    int dBytes = lin.Lora.DownF16.Length * sizeof(ushort);
-                    fixed (ushort* pd = lin.Lora.DownF16) Buffer.MemoryCopy(pd, hBase + ldOff, dBytes, dBytes);
-                    int uLen = lin.Lora.UpF16.Length;
-                    if (MathF.Abs(_loraScale - 1.0f) < 1e-6f)
-                    {
-                        fixed (ushort* pu = lin.Lora.UpF16) Buffer.MemoryCopy(pu, hBase + luOff, uLen * sizeof(ushort), uLen * sizeof(ushort));
-                    }
-                    else
-                    {
-                        ushort* dst = (ushort*)(hBase + luOff);
-                        ushort[] up = lin.Lora.UpF16;
-                        for (int i = 0; i < uLen; i++)
-                        {
-                            float v = (float)BitConverter.UInt16BitsToHalf(up[i]) * _loraScale;
-                            dst[i] = BitConverter.HalfToUInt16Bits((Half)Math.Clamp(v, -65504f, 65504f));
-                        }
-                    }
+                    fixed (byte* ps = slab)
+                        Buffer.MemoryCopy(ps, hBase + staticOff, slab.Length, slab.Length);
                 }
+                else
+                {
+                    PackBlockStatic(blockIdx, hBase, L);
+                }
+                _gpu!.CopyToDeviceAsync(dBase, _hStage[slot], (nuint)L.TotalBytes, _copyStream);
             }
-
-            void PackF32(float[] arr, int off)
-            {
-                fixed (float* p = arr) Buffer.MemoryCopy(p, hBase + off, arr.Length * sizeof(float), arr.Length * sizeof(float));
-            }
-
-            PackLin(blk.SelfQ, L.OffSelfQ_W, L.OffSelfQ_B, L.OffSelfQ_LD, L.OffSelfQ_LU);
-            PackLin(blk.SelfK, L.OffSelfK_W, L.OffSelfK_B, L.OffSelfK_LD, L.OffSelfK_LU);
-            PackLin(blk.SelfV, L.OffSelfV_W, L.OffSelfV_B, L.OffSelfV_LD, L.OffSelfV_LU);
-            PackLin(blk.SelfO, L.OffSelfO_W, L.OffSelfO_B, L.OffSelfO_LD, L.OffSelfO_LU);
-            PackF32(blk.SelfNormQ.EffectiveW, L.OffSelfNormQ);
-            PackF32(blk.SelfNormK.EffectiveW, L.OffSelfNormK);
-            PackF32(blk.Norm3.EffectiveW, L.OffNorm3W);
-            PackF32(blk.Norm3.EffectiveB!, L.OffNorm3B);
-            PackLin(blk.CrossQ, L.OffCrossQ_W, L.OffCrossQ_B, L.OffCrossQ_LD, L.OffCrossQ_LU);
-            PackLin(blk.CrossK, L.OffCrossK_W, L.OffCrossK_B, L.OffCrossK_LD, L.OffCrossK_LU);
-            PackLin(blk.CrossV, L.OffCrossV_W, L.OffCrossV_B, L.OffCrossV_LD, L.OffCrossV_LU);
-            PackLin(blk.CrossO, L.OffCrossO_W, L.OffCrossO_B, L.OffCrossO_LD, L.OffCrossO_LU);
-            PackLin(blk.CrossKImg, L.OffCrossKImg_W, L.OffCrossKImg_B, L.OffCrossKImg_LD, L.OffCrossKImg_LU);
-            PackLin(blk.CrossVImg, L.OffCrossVImg_W, L.OffCrossVImg_B, L.OffCrossVImg_LD, L.OffCrossVImg_LU);
-            PackF32(blk.CrossNormQ.EffectiveW, L.OffCrossNormQ);
-            PackF32(blk.CrossNormK.EffectiveW, L.OffCrossNormK);
-            PackF32(blk.CrossNormKImg.EffectiveW, L.OffCrossNormKImg);
-            PackF32(blk.NormX.EffectiveW, L.OffNormXW);
-            PackF32(blk.NormX.EffectiveB!, L.OffNormXB);
-            PackLin(blk.AudioQ, L.OffAudioQ_W, L.OffAudioQ_B, -1, -1);
-            int halfKvBytes = blk.AudioKv.Weight.ByteLength / 2;
-            byte* kvPtr = blk.AudioKv.Weight.DataPtr();
-            Buffer.MemoryCopy(kvPtr, hBase + L.OffAudioK_W, halfKvBytes, halfKvBytes);
-            Buffer.MemoryCopy(kvPtr + halfKvBytes, hBase + L.OffAudioV_W, halfKvBytes, halfKvBytes);
-            fixed (float* kb = blk.AudioKv.EffectiveBias)
-            {
-                Buffer.MemoryCopy(kb, hBase + L.OffAudioK_B, Dim * sizeof(float), Dim * sizeof(float));
-                Buffer.MemoryCopy(kb + Dim, hBase + L.OffAudioV_B, Dim * sizeof(float), Dim * sizeof(float));
-            }
-            PackLin(blk.AudioProj, L.OffAudioProj_W, L.OffAudioProj_B, -1, -1);
-            PackLin(blk.Ffn0, L.OffFfn0_W, L.OffFfn0_B, L.OffFfn0_LD, L.OffFfn0_LU);
-            PackLin(blk.Ffn2, L.OffFfn2_W, L.OffFfn2_B, L.OffFfn2_LD, L.OffFfn2_LU);
-
-            _gpu!.CopyToDeviceAsync(dBase, _hStage[slot], (nuint)L.TotalBytes, _copyStream);
             _gpu.RecordEvent(_hostFreeEv[slot], _copyStream);
         }
         else
         {
-            var mod = new float[6 * Dim];
-            for (int i = 0; i < mod.Length; i++) mod[i] = blk.Modulation[i] + timeE0[i];
-            fixed (float* pm = mod) _gpu!.CopyToDevice(dBase + L.OffMod, (IntPtr)pm, (nuint)(mod.Length * sizeof(float)));
-
-            void UploadLin(LinearDesc lin, int wOff, int bOff, int ldOff, int luOff)
+            var mod = new float[modLen];
+            for (int i = 0; i < modLen; i++) mod[i] = blk.Modulation[i] + timeE0[i];
+            fixed (float* pm = mod) _gpu!.CopyToDevice(dBase + L.OffMod, (IntPtr)pm, (nuint)modBytes);
+            if (!isResident)
             {
-                _gpu.CopyToDevice(dBase + wOff, (IntPtr)lin.Weight.DataPtr(), (nuint)lin.Weight.ByteLength);
-                fixed (float* pb = lin.EffectiveBias) _gpu.CopyToDevice(dBase + bOff, (IntPtr)pb, (nuint)(lin.EffectiveBias.Length * sizeof(float)));
-                if (lin.Lora != null && ldOff >= 0)
+                int staticOff = Align256(modBytes);
+                int staticBytes = L.TotalBytes - staticOff;
+                byte[] tmp = new byte[staticBytes];
+                fixed (byte* pt = tmp)
                 {
-                    fixed (ushort* pd = lin.Lora.DownF16) _gpu.CopyToDevice(dBase + ldOff, (IntPtr)pd, (nuint)(lin.Lora.DownF16.Length * sizeof(ushort)));
-                    var upScaled = new ushort[lin.Lora.UpF16.Length];
-                    for (int i = 0; i < upScaled.Length; i++)
-                    {
-                        float v = (float)BitConverter.UInt16BitsToHalf(lin.Lora.UpF16[i]) * _loraScale;
-                        upScaled[i] = BitConverter.HalfToUInt16Bits((Half)Math.Clamp(v, -65504f, 65504f));
-                    }
-                    fixed (ushort* pu = upScaled) _gpu.CopyToDevice(dBase + luOff, (IntPtr)pu, (nuint)(upScaled.Length * sizeof(ushort)));
+                    PackBlockStatic(blockIdx, pt - staticOff, L);
+                    _gpu.CopyToDevice(dBase + staticOff, (IntPtr)pt, (nuint)staticBytes);
                 }
             }
-            void UploadF32(float[] arr, int off) { fixed (float* p = arr) _gpu.CopyToDevice(dBase + off, (IntPtr)p, (nuint)(arr.Length * sizeof(float))); }
-
-            UploadLin(blk.SelfQ, L.OffSelfQ_W, L.OffSelfQ_B, L.OffSelfQ_LD, L.OffSelfQ_LU);
-            UploadLin(blk.SelfK, L.OffSelfK_W, L.OffSelfK_B, L.OffSelfK_LD, L.OffSelfK_LU);
-            UploadLin(blk.SelfV, L.OffSelfV_W, L.OffSelfV_B, L.OffSelfV_LD, L.OffSelfV_LU);
-            UploadLin(blk.SelfO, L.OffSelfO_W, L.OffSelfO_B, L.OffSelfO_LD, L.OffSelfO_LU);
-            UploadF32(blk.SelfNormQ.EffectiveW, L.OffSelfNormQ);
-            UploadF32(blk.SelfNormK.EffectiveW, L.OffSelfNormK);
-            UploadF32(blk.Norm3.EffectiveW, L.OffNorm3W);
-            UploadF32(blk.Norm3.EffectiveB!, L.OffNorm3B);
-            UploadLin(blk.CrossQ, L.OffCrossQ_W, L.OffCrossQ_B, L.OffCrossQ_LD, L.OffCrossQ_LU);
-            UploadLin(blk.CrossK, L.OffCrossK_W, L.OffCrossK_B, L.OffCrossK_LD, L.OffCrossK_LU);
-            UploadLin(blk.CrossV, L.OffCrossV_W, L.OffCrossV_B, L.OffCrossV_LD, L.OffCrossV_LU);
-            UploadLin(blk.CrossO, L.OffCrossO_W, L.OffCrossO_B, L.OffCrossO_LD, L.OffCrossO_LU);
-            UploadLin(blk.CrossKImg, L.OffCrossKImg_W, L.OffCrossKImg_B, L.OffCrossKImg_LD, L.OffCrossKImg_LU);
-            UploadLin(blk.CrossVImg, L.OffCrossVImg_W, L.OffCrossVImg_B, L.OffCrossVImg_LD, L.OffCrossVImg_LU);
-            UploadF32(blk.CrossNormQ.EffectiveW, L.OffCrossNormQ);
-            UploadF32(blk.CrossNormK.EffectiveW, L.OffCrossNormK);
-            UploadF32(blk.CrossNormKImg.EffectiveW, L.OffCrossNormKImg);
-            UploadF32(blk.NormX.EffectiveW, L.OffNormXW);
-            UploadF32(blk.NormX.EffectiveB!, L.OffNormXB);
-            UploadLin(blk.AudioQ, L.OffAudioQ_W, L.OffAudioQ_B, -1, -1);
-            int halfKvBytes = blk.AudioKv.Weight.ByteLength / 2;
-            byte* kvPtr = blk.AudioKv.Weight.DataPtr();
-            _gpu.CopyToDevice(dBase + L.OffAudioK_W, (IntPtr)kvPtr, (nuint)halfKvBytes);
-            _gpu.CopyToDevice(dBase + L.OffAudioV_W, (IntPtr)(kvPtr + halfKvBytes), (nuint)halfKvBytes);
-            fixed (float* kb = blk.AudioKv.EffectiveBias)
-            {
-                _gpu.CopyToDevice(dBase + L.OffAudioK_B, (IntPtr)kb, (nuint)(Dim * sizeof(float)));
-                _gpu.CopyToDevice(dBase + L.OffAudioV_B, (IntPtr)(kb + Dim), (nuint)(Dim * sizeof(float)));
-            }
-            UploadLin(blk.AudioProj, L.OffAudioProj_W, L.OffAudioProj_B, -1, -1);
-            UploadLin(blk.Ffn0, L.OffFfn0_W, L.OffFfn0_B, L.OffFfn0_LD, L.OffFfn0_LU);
-            UploadLin(blk.Ffn2, L.OffFfn2_W, L.OffFfn2_B, L.OffFfn2_LD, L.OffFfn2_LU);
         }
 
         _gpu.RecordEvent(_slotReadyEv[slot], _copyStream);
@@ -479,7 +667,15 @@ public sealed unsafe partial class WanInfiniteTalkDiT
             _ropeUploaded = false;
         }
 
-        int maxRank = _blocks[0].SelfQ.Lora?.Rank ?? 0;
+        int maxRank = 0;
+        foreach (var blkR in _blocks)
+        {
+            foreach (var linR in new[] { blkR.SelfQ, blkR.SelfK, blkR.SelfV, blkR.SelfO, blkR.CrossQ, blkR.CrossK, blkR.CrossV, blkR.CrossO, blkR.CrossKImg, blkR.CrossVImg, blkR.Ffn0, blkR.Ffn2 })
+            {
+                if (linR.Lora != null && linR.Lora.Rank > maxRank)
+                    maxRank = linR.Lora.Rank;
+            }
+        }
         if (maxRank > 0)
         {
             nuint loraMidBytes = checked((nuint)((long)totalTokens * maxRank * sizeof(float)));
@@ -508,6 +704,38 @@ public sealed unsafe partial class WanInfiniteTalkDiT
             FreeDev(ref _dQ8DS);
             _dQ8DS = _gpu!.AllocateDevice(q8DSBytes);
             _capQ8DSBytes = q8DSBytes;
+        }
+
+        if (_selfAttnMode >= 1 && _fnSage2AttnBi != IntPtr.Zero)
+        {
+            nuint sageBytes = checked((nuint)((long)totalTokens * Dim));
+            if (_capSageBytes < sageBytes)
+            {
+                FreeDev(ref _dSageMuK); FreeDev(ref _dSageQS8); FreeDev(ref _dSageKS8); FreeDev(ref _dSageQScale); FreeDev(ref _dSageKScale);
+                _dSageMuK = _gpu!.AllocateDevice((nuint)((long)NumHeads * HeadDim * sizeof(float)));
+                _dSageQS8 = _gpu.AllocateDevice(sageBytes);
+                _dSageKS8 = _gpu.AllocateDevice(sageBytes);
+                nuint scBytes = checked((nuint)((long)NumHeads * totalTokens * sizeof(float)));
+                _dSageQScale = _gpu.AllocateDevice(scBytes);
+                _dSageKScale = _gpu.AllocateDevice(scBytes);
+                _capSageBytes = sageBytes;
+            }
+        }
+
+        if (_selfAttnMode >= 2 && _fnSpargeBuildMask != IntPtr.Zero)
+        {
+            int nQBlk = (totalTokens + 127) >> 7;
+            int nKBlk = (totalTokens + 31) >> 5;
+            int wpr = (nKBlk + 31) >> 5;
+            nuint spBytes = checked((nuint)((long)NumHeads * nQBlk * wpr * sizeof(uint)));
+            if (_capSpargeBytes < spBytes)
+            {
+                FreeDev(ref _dSpargeQMeans); FreeDev(ref _dSpargeKMeans); FreeDev(ref _dSpargeMask);
+                _dSpargeQMeans = _gpu!.AllocateDevice(checked((nuint)((long)NumHeads * nQBlk * HeadDim * sizeof(float))));
+                _dSpargeKMeans = _gpu.AllocateDevice(checked((nuint)((long)NumHeads * nKBlk * HeadDim * sizeof(float))));
+                _dSpargeMask = _gpu.AllocateDevice(spBytes);
+                _capSpargeBytes = spBytes;
+            }
         }
     }
 
@@ -541,6 +769,33 @@ public sealed unsafe partial class WanInfiniteTalkDiT
         _gpu!.CastF32ToF16(_dAudio, _dAudio16, totalAudioTokens * AudioOutDim, _computeStream);
 
         bool useLRoPE = humanNum == 2 && refTargetMasks != null;
+        bool useFusedOps = !_disableFusions && _fnRmsNormRoPE3DF16 != IntPtr.Zero && _fnAdaLnQ8F16 != IntPtr.Zero && _fnGeluQ8F16 != IntPtr.Zero;
+
+        // Step-invariant KV cache management (100% bit-exact!)
+        bool useKvCache = !_disableKvCache;
+        if (useKvCache && _kvCache == null)
+        {
+            _kvCache = new BlockKvCache[NumLayers];
+            for (int i = 0; i < NumLayers; i++) _kvCache[i] = new BlockKvCache();
+        }
+        bool crossCacheValid = useKvCache &&
+            ReferenceEquals(_kvCrossTxtRef, txtProj) && _kvCrossTxtLen == txtLen &&
+            ReferenceEquals(_kvCrossImgRef, imgProj) && _kvCrossImgLen == imgLen;
+        bool audioCacheValid = useKvCache &&
+            ReferenceEquals(_kvAudioRef, audioTokens) && _kvAudioTotalTok == totalAudioTokens &&
+            _kvAudioPerFrame == audioTokPerFrame && _kvAudioUseLRoPE == useLRoPE;
+        if (useKvCache && !crossCacheValid)
+        {
+            _kvCrossTxtRef = txtProj; _kvCrossTxtLen = txtLen;
+            _kvCrossImgRef = imgProj; _kvCrossImgLen = imgLen;
+            for (int i = 0; i < NumLayers; i++) { _kvCache![i].TxtK16 = null; _kvCache[i].TxtV16 = null; _kvCache[i].ImgK16 = null; _kvCache[i].ImgV16 = null; }
+        }
+        if (useKvCache && !audioCacheValid)
+        {
+            _kvAudioRef = audioTokens; _kvAudioTotalTok = totalAudioTokens;
+            _kvAudioPerFrame = audioTokPerFrame; _kvAudioUseLRoPE = useLRoPE;
+            for (int i = 0; i < NumLayers; i++) { _kvCache![i].AudioK16 = null; _kvCache[i].AudioV16 = null; }
+        }
         if (useLRoPE)
         {
             var invSums = new float[4];
@@ -562,7 +817,8 @@ public sealed unsafe partial class WanInfiniteTalkDiT
             fixed (float* pap = aPos) _gpu.CopyToDevice(_dAudioPos, (IntPtr)pap, (nuint)(aPos.Length * sizeof(float)));
         }
 
-        var L = _slotLayout;
+        EnsureResidentBlocks();
+
         float scale = 1.0f / MathF.Sqrt(HeadDim);
         bool runLora = MathF.Abs(_loraScale) > 1e-6f;
         long pcieWaitTicks = 0;
@@ -579,7 +835,8 @@ public sealed unsafe partial class WanInfiniteTalkDiT
         {
             int curSlot = b & 1;
             int nextSlot = curSlot ^ 1;
-            IntPtr dBase = _dSlot[curSlot];
+            var L = _blockLayouts[b];
+            IntPtr dBase = (b < _residentCount) ? _dResidentBlocks[b] : _dSlot[curSlot];
             var blk = _blocks[b];
             bool prof = _profileBlock0 && b == 0;
             var swP = prof ? Stopwatch.StartNew() : null;
@@ -607,41 +864,66 @@ public sealed unsafe partial class WanInfiniteTalkDiT
             IntPtr dScale1 = dShift0 + sliceF32 * 4;
             IntPtr dGate1 = dShift0 + sliceF32 * 5;
 
-            // 1. Self-Attention (zero extra FP32 buffers: stream Q/K/V through _dTmp -> dQ16/dK16/dV16!)
-            LaunchAdaLn(_dX, _dY, dShift0, dScale0, totalTokens, Dim);
-            bool yPreQ = _gpu.TryQuantizeInputQ8_1(_dY, _dQ8Q, _dQ8DS, Dim, totalTokens, _computeStream);
-
-            // Note: Q/K/V LoRA side-branch needs X_f16; use _dKv16? No, Q/K/V cast into dQ16/dK16/dV16,
-            // so compute Q->dQ16, K->dK16, V->dV16 cleanly: dK16 holds y16 temporarily until Q finishes!
-            // Actually even simpler: dV16 holds y16 while Q and K run, then overwrite dV16 last!
+            // 1. Self-Attention (fused AdaLN->Q8_1+F16 and fused RMSNorm+RoPE3D->F16!)
+            bool yPreQ;
             bool yF16InV16 = false;
             void EnsureYF16InV16()
             {
                 if (!yF16InV16) { _gpu.CastF32ToF16(_dY, dV16, totalTokens * Dim, _computeStream); yF16InV16 = true; }
             }
 
+            if (useFusedOps)
+            {
+                IntPtr dstF16 = (runLora && blk.SelfQ.Lora != null) ? dV16 : IntPtr.Zero;
+                LaunchAdaLnQ8F16(_dX, _dQ8Q, _dQ8DS, dstF16, dShift0, dScale0, totalTokens, Dim);
+                yPreQ = true;
+                yF16InV16 = (dstF16 != IntPtr.Zero);
+            }
+            else
+            {
+                LaunchAdaLn(_dX, _dY, dShift0, dScale0, totalTokens, Dim);
+                yPreQ = _gpu.TryQuantizeInputQ8_1(_dY, _dQ8Q, _dQ8DS, Dim, totalTokens, _computeStream);
+            }
+
             LaunchBaseLinear(blk.SelfQ, dBase + L.OffSelfQ_W, dBase + L.OffSelfQ_B, _dY, _dTmp, Dim, Dim, totalTokens, yPreQ, dV16, EnsureYF16InV16, dBase + L.OffSelfQ_LD, dBase + L.OffSelfQ_LU, runLora);
-            LaunchRmsNorm(_dTmp, dBase + L.OffSelfNormQ, totalTokens, Dim);
-            LaunchRoPE3D(_dTmp, totalTokens);
-            _gpu.CastF32ToF16(_dTmp, dQ16, totalTokens * Dim, _computeStream);
+            if (useFusedOps)
+            {
+                LaunchRmsNormRoPE3DF16(_dTmp, dBase + L.OffSelfNormQ, dQ16, totalTokens);
+            }
+            else
+            {
+                LaunchRmsNorm(_dTmp, dBase + L.OffSelfNormQ, totalTokens, Dim);
+                LaunchRoPE3D(_dTmp, totalTokens);
+                _gpu.CastF32ToF16(_dTmp, dQ16, totalTokens * Dim, _computeStream);
+            }
 
             LaunchBaseLinear(blk.SelfK, dBase + L.OffSelfK_W, dBase + L.OffSelfK_B, _dY, _dTmp, Dim, Dim, totalTokens, yPreQ, dV16, EnsureYF16InV16, dBase + L.OffSelfK_LD, dBase + L.OffSelfK_LU, runLora);
-            LaunchRmsNorm(_dTmp, dBase + L.OffSelfNormK, totalTokens, Dim);
-            LaunchRoPE3D(_dTmp, totalTokens);
-            _gpu.CastF32ToF16(_dTmp, dK16, totalTokens * Dim, _computeStream);
+            if (useFusedOps)
+            {
+                LaunchRmsNormRoPE3DF16(_dTmp, dBase + L.OffSelfNormK, dK16, totalTokens);
+            }
+            else
+            {
+                LaunchRmsNorm(_dTmp, dBase + L.OffSelfNormK, totalTokens, Dim);
+                LaunchRoPE3D(_dTmp, totalTokens);
+                _gpu.CastF32ToF16(_dTmp, dK16, totalTokens * Dim, _computeStream);
+            }
 
             // V needs y16 during LoRA before casting V->dV16; run V into _dTmp while y16 is still live in dV16!
             LaunchBaseLinear(blk.SelfV, dBase + L.OffSelfV_W, dBase + L.OffSelfV_B, _dY, _dTmp, Dim, Dim, totalTokens, yPreQ, dV16, EnsureYF16InV16, dBase + L.OffSelfV_LD, dBase + L.OffSelfV_LU, runLora);
             _gpu.CastF32ToF16(_dTmp, dV16, totalTokens * Dim, _computeStream);
             if (prof) { _gpu.StreamSynchronize(_computeStream); tQkv = swP!.ElapsedMilliseconds; swP.Restart(); }
 
-            if (_fnAttnBiFlashF16 != IntPtr.Zero && HeadDim == 128 && totalTokens >= 32)
+            if (_selfAttnMode >= 1 && (_selfAttnExplicit || totalTokens >= 1024) && _fnSage2AttnBi != IntPtr.Zero && _fnSage2KMean != IntPtr.Zero && _fnSage2QuantQk != IntPtr.Zero && HeadDim == 128 && totalTokens >= 32)
+            {
+                LaunchAttnBiSage2(dQ16, dK16, dV16, _dY, totalTokens, spatialTokens, scale, useSparge: _selfAttnMode >= 2 && _fnSpargeBuildMask != IntPtr.Zero && _fnSpargeBlockMeans != IntPtr.Zero);
+            }
+            else if (_fnAttnBiFlashF16 != IntPtr.Zero && HeadDim == 128 && totalTokens >= 32)
             {
                 LaunchAttnBiFlashF16(dQ16, dK16, dV16, _dY, totalTokens, scale);
             }
             else
             {
-                // Non-FA2 fallback: not expected on sm_80+ HeadDim=128
                 LaunchAttnBi(_dTmp, _dTmp, _dTmp, _dY, totalTokens, scale);
             }
             if (prof) { _gpu.StreamSynchronize(_computeStream); tSa = swP!.ElapsedMilliseconds; swP.Restart(); }
@@ -688,27 +970,59 @@ public sealed unsafe partial class WanInfiniteTalkDiT
             LaunchRmsNorm(_dTmp, dBase + L.OffCrossNormQ, totalTokens, Dim);
             _gpu.CastF32ToF16(_dTmp, _dX16, totalTokens * Dim, _computeStream);
 
-            bool tPreQ = _gpu.TryQuantizeInputQ8_1(_dTxt, _dQ8Q, _dQ8DS, Dim, txtLen, _computeStream);
-            bool tF16Ready = false;
-            void EnsureTF16() { if (!tF16Ready) { _gpu.CastF32ToF16(_dTxt, _dKv16, txtLen * Dim, _computeStream); tF16Ready = true; } }
-            LaunchBaseLinear(blk.CrossK, dBase + L.OffCrossK_W, dBase + L.OffCrossK_B, _dTxt, _dKTxt, Dim, Dim, txtLen, tPreQ, _dKv16, EnsureTF16, dBase + L.OffCrossK_LD, dBase + L.OffCrossK_LU, runLora);
-            LaunchBaseLinear(blk.CrossV, dBase + L.OffCrossV_W, dBase + L.OffCrossV_B, _dTxt, _dVTxt, Dim, Dim, txtLen, tPreQ, _dKv16, EnsureTF16, dBase + L.OffCrossV_LD, dBase + L.OffCrossV_LU, runLora);
-            LaunchRmsNorm(_dKTxt, dBase + L.OffCrossNormK, txtLen, Dim);
-
-            bool iPreQ = _gpu.TryQuantizeInputQ8_1(_dImg, _dQ8Q, _dQ8DS, Dim, imgLen, _computeStream);
-            bool iF16Ready = false;
-            void EnsureIF16() { if (!iF16Ready) { _gpu.CastF32ToF16(_dImg, _dKv16, imgLen * Dim, _computeStream); iF16Ready = true; } }
-            LaunchBaseLinear(blk.CrossKImg, dBase + L.OffCrossKImg_W, dBase + L.OffCrossKImg_B, _dImg, _dKImg, Dim, Dim, imgLen, iPreQ, _dKv16, EnsureIF16, dBase + L.OffCrossKImg_LD, dBase + L.OffCrossKImg_LU, runLora);
-            LaunchBaseLinear(blk.CrossVImg, dBase + L.OffCrossVImg_W, dBase + L.OffCrossVImg_B, _dImg, _dVImg, Dim, Dim, imgLen, iPreQ, _dKv16, EnsureIF16, dBase + L.OffCrossVImg_LD, dBase + L.OffCrossVImg_LU, runLora);
-            LaunchRmsNorm(_dKImg, dBase + L.OffCrossNormKImg, imgLen, Dim);
-
             IntPtr cv16 = _dX16 + qkvHalfBytes;
-            _gpu.CastF32ToF16(_dKTxt, _dKv16, txtLen * Dim, _computeStream);
-            _gpu.CastF32ToF16(_dVTxt, cv16, txtLen * Dim, _computeStream);
-            LaunchAttnCrossFlashF16(_dX16, _dKv16, cv16, _dY, totalTokens, txtLen, 1, scale);
-            _gpu.CastF32ToF16(_dKImg, _dKv16, imgLen * Dim, _computeStream);
-            _gpu.CastF32ToF16(_dVImg, cv16, imgLen * Dim, _computeStream);
-            LaunchAttnCrossFlashF16(_dX16, _dKv16, cv16, _dTmp, totalTokens, imgLen, 1, scale);
+            BlockKvCache? blkCache = useKvCache ? _kvCache![b] : null;
+            int txtKvElems = txtLen * Dim;
+            int imgKvElems = imgLen * Dim;
+            if (blkCache != null && blkCache.TxtK16 != null && blkCache.TxtV16 != null && blkCache.ImgK16 != null && blkCache.ImgV16 != null)
+            {
+                fixed (ushort* p = blkCache.TxtK16) _gpu.CopyToDevice(_dKv16, (IntPtr)p, (nuint)(txtKvElems * sizeof(ushort)));
+                fixed (ushort* p = blkCache.TxtV16) _gpu.CopyToDevice(cv16, (IntPtr)p, (nuint)(txtKvElems * sizeof(ushort)));
+                LaunchAttnCrossFlashF16(_dX16, _dKv16, cv16, _dY, totalTokens, txtLen, 1, scale);
+                fixed (ushort* p = blkCache.ImgK16) _gpu.CopyToDevice(_dKv16, (IntPtr)p, (nuint)(imgKvElems * sizeof(ushort)));
+                fixed (ushort* p = blkCache.ImgV16) _gpu.CopyToDevice(cv16, (IntPtr)p, (nuint)(imgKvElems * sizeof(ushort)));
+                LaunchAttnCrossFlashF16(_dX16, _dKv16, cv16, _dTmp, totalTokens, imgLen, 1, scale);
+            }
+            else
+            {
+                bool tPreQ = _gpu.TryQuantizeInputQ8_1(_dTxt, _dQ8Q, _dQ8DS, Dim, txtLen, _computeStream);
+                bool tF16Ready = false;
+                void EnsureTF16() { if (!tF16Ready) { _gpu.CastF32ToF16(_dTxt, _dKv16, txtLen * Dim, _computeStream); tF16Ready = true; } }
+                LaunchBaseLinear(blk.CrossK, dBase + L.OffCrossK_W, dBase + L.OffCrossK_B, _dTxt, _dKTxt, Dim, Dim, txtLen, tPreQ, _dKv16, EnsureTF16, dBase + L.OffCrossK_LD, dBase + L.OffCrossK_LU, runLora);
+                LaunchBaseLinear(blk.CrossV, dBase + L.OffCrossV_W, dBase + L.OffCrossV_B, _dTxt, _dVTxt, Dim, Dim, txtLen, tPreQ, _dKv16, EnsureTF16, dBase + L.OffCrossV_LD, dBase + L.OffCrossV_LU, runLora);
+                LaunchRmsNorm(_dKTxt, dBase + L.OffCrossNormK, txtLen, Dim);
+
+                bool iPreQ = _gpu.TryQuantizeInputQ8_1(_dImg, _dQ8Q, _dQ8DS, Dim, imgLen, _computeStream);
+                bool iF16Ready = false;
+                void EnsureIF16() { if (!iF16Ready) { _gpu.CastF32ToF16(_dImg, _dKv16, imgLen * Dim, _computeStream); iF16Ready = true; } }
+                LaunchBaseLinear(blk.CrossKImg, dBase + L.OffCrossKImg_W, dBase + L.OffCrossKImg_B, _dImg, _dKImg, Dim, Dim, imgLen, iPreQ, _dKv16, EnsureIF16, dBase + L.OffCrossKImg_LD, dBase + L.OffCrossKImg_LU, runLora);
+                LaunchBaseLinear(blk.CrossVImg, dBase + L.OffCrossVImg_W, dBase + L.OffCrossVImg_B, _dImg, _dVImg, Dim, Dim, imgLen, iPreQ, _dKv16, EnsureIF16, dBase + L.OffCrossVImg_LD, dBase + L.OffCrossVImg_LU, runLora);
+                LaunchRmsNorm(_dKImg, dBase + L.OffCrossNormKImg, imgLen, Dim);
+
+                _gpu.CastF32ToF16(_dKTxt, _dKv16, txtKvElems, _computeStream);
+                _gpu.CastF32ToF16(_dVTxt, cv16, txtKvElems, _computeStream);
+                if (blkCache != null)
+                {
+                    _gpu.StreamSynchronize(_computeStream);
+                    blkCache.TxtK16 = new ushort[txtKvElems];
+                    blkCache.TxtV16 = new ushort[txtKvElems];
+                    fixed (ushort* p = blkCache.TxtK16) _gpu.CopyToHost((IntPtr)p, _dKv16, (nuint)(txtKvElems * sizeof(ushort)));
+                    fixed (ushort* p = blkCache.TxtV16) _gpu.CopyToHost((IntPtr)p, cv16, (nuint)(txtKvElems * sizeof(ushort)));
+                }
+                LaunchAttnCrossFlashF16(_dX16, _dKv16, cv16, _dY, totalTokens, txtLen, 1, scale);
+
+                _gpu.CastF32ToF16(_dKImg, _dKv16, imgKvElems, _computeStream);
+                _gpu.CastF32ToF16(_dVImg, cv16, imgKvElems, _computeStream);
+                if (blkCache != null)
+                {
+                    _gpu.StreamSynchronize(_computeStream);
+                    blkCache.ImgK16 = new ushort[imgKvElems];
+                    blkCache.ImgV16 = new ushort[imgKvElems];
+                    fixed (ushort* p = blkCache.ImgK16) _gpu.CopyToHost((IntPtr)p, _dKv16, (nuint)(imgKvElems * sizeof(ushort)));
+                    fixed (ushort* p = blkCache.ImgV16) _gpu.CopyToHost((IntPtr)p, cv16, (nuint)(imgKvElems * sizeof(ushort)));
+                }
+                LaunchAttnCrossFlashF16(_dX16, _dKv16, cv16, _dTmp, totalTokens, imgLen, 1, scale);
+            }
             LaunchVecAdd(_dY, _dTmp, totalTokens * Dim);
 
             _gpu.CastF32ToF16(_dY, _dX16, totalTokens * Dim, _computeStream);
@@ -717,26 +1031,57 @@ public sealed unsafe partial class WanInfiniteTalkDiT
             LaunchVecAdd(_dX, _dTmp, totalTokens * Dim);
             if (prof) { _gpu.StreamSynchronize(_computeStream); tCross = swP!.ElapsedMilliseconds; swP.Restart(); }
 
-            // 3. InfiniteTalk SingleStreamMutiAttention (Audio + L-RoPE!)
+            // 3. InfiniteTalk SingleStreamMutiAttention (Audio + L-RoPE, with Q8_0 128x128 AudioQ/AudioProj fast path!)
             LaunchLayerNormAffine(_dX, _dY, dBase + L.OffNormXW, dBase + L.OffNormXB, totalTokens, Dim);
-            _gpu.CastF32ToF16(_dY, _dX16, totalTokens * Dim, _computeStream);
-            LaunchF16Linear(dBase + L.OffAudioQ_W, dBase + L.OffAudioQ_B, _dX16, _dY, _dTmp, Dim, Dim, totalTokens);
-            LaunchF16Linear(dBase + L.OffAudioK_W, dBase + L.OffAudioK_B, _dAudio16, _dAudio, _dAudioK, AudioOutDim, Dim, totalAudioTokens);
-            LaunchF16Linear(dBase + L.OffAudioV_W, dBase + L.OffAudioV_B, _dAudio16, _dAudio, _dAudioV, AudioOutDim, Dim, totalAudioTokens);
-
-            if (useLRoPE)
+            if (blk.AudioQ.Weight.QuantType == GgufType.Q8_0 && _gpu.TryQuantizeInputQ8_1(_dY, _dQ8Q, _dQ8DS, Dim, totalTokens, _computeStream))
             {
-                LaunchRoPE1D(_dTmp, _dVisualPos, totalTokens, totalTokens);
-                LaunchRoPE1D(_dAudioK, _dAudioPos, totalAudioTokens, audioTokPerFrame);
+                _gpu.LaunchMatMulBatchPreQuantized(GgufType.Q8_0, dBase + L.OffAudioQ_W, dBase + L.OffAudioQ_B, _dQ8Q, _dQ8DS, _dY, _dTmp, Dim, Dim, totalTokens, default, _computeStream);
+            }
+            else
+            {
+                _gpu.CastF32ToF16(_dY, _dX16, totalTokens * Dim, _computeStream);
+                LaunchF16Linear(dBase + L.OffAudioQ_W, dBase + L.OffAudioQ_B, _dX16, _dY, _dTmp, Dim, Dim, totalTokens);
             }
 
+            int audKvElems = totalAudioTokens * Dim;
+            if (blkCache != null && blkCache.AudioK16 != null && blkCache.AudioV16 != null)
+            {
+                fixed (ushort* p = blkCache.AudioK16) _gpu.CopyToDevice(_dAudioK16, (IntPtr)p, (nuint)(audKvElems * sizeof(ushort)));
+                fixed (ushort* p = blkCache.AudioV16) _gpu.CopyToDevice(_dAudioV16, (IntPtr)p, (nuint)(audKvElems * sizeof(ushort)));
+            }
+            else
+            {
+                LaunchF16Linear(dBase + L.OffAudioK_W, dBase + L.OffAudioK_B, _dAudio16, _dAudio, _dAudioK, AudioOutDim, Dim, totalAudioTokens);
+                LaunchF16Linear(dBase + L.OffAudioV_W, dBase + L.OffAudioV_B, _dAudio16, _dAudio, _dAudioV, AudioOutDim, Dim, totalAudioTokens);
+                if (useLRoPE)
+                    LaunchRoPE1D(_dAudioK, _dAudioPos, totalAudioTokens, audioTokPerFrame);
+                _gpu.CastF32ToF16(_dAudioK, _dAudioK16, audKvElems, _computeStream);
+                _gpu.CastF32ToF16(_dAudioV, _dAudioV16, audKvElems, _computeStream);
+                if (blkCache != null)
+                {
+                    _gpu.StreamSynchronize(_computeStream);
+                    blkCache.AudioK16 = new ushort[audKvElems];
+                    blkCache.AudioV16 = new ushort[audKvElems];
+                    fixed (ushort* p = blkCache.AudioK16) _gpu.CopyToHost((IntPtr)p, _dAudioK16, (nuint)(audKvElems * sizeof(ushort)));
+                    fixed (ushort* p = blkCache.AudioV16) _gpu.CopyToHost((IntPtr)p, _dAudioV16, (nuint)(audKvElems * sizeof(ushort)));
+                }
+            }
+
+            if (useLRoPE)
+                LaunchRoPE1D(_dTmp, _dVisualPos, totalTokens, totalTokens);
+
             _gpu.CastF32ToF16(_dTmp, _dX16, totalTokens * Dim, _computeStream);
-            _gpu.CastF32ToF16(_dAudioK, _dAudioK16, totalAudioTokens * Dim, _computeStream);
-            _gpu.CastF32ToF16(_dAudioV, _dAudioV16, totalAudioTokens * Dim, _computeStream);
             LaunchAttnCrossFlashF16(_dX16, _dAudioK16, _dAudioV16, _dY, spatialTokens, audioTokPerFrame, latentT, scale);
 
-            _gpu.CastF32ToF16(_dY, _dX16, totalTokens * Dim, _computeStream);
-            LaunchF16Linear(dBase + L.OffAudioProj_W, dBase + L.OffAudioProj_B, _dX16, _dY, _dTmp, Dim, Dim, totalTokens);
+            if (blk.AudioProj.Weight.QuantType == GgufType.Q8_0 && _gpu.TryQuantizeInputQ8_1(_dY, _dQ8Q, _dQ8DS, Dim, totalTokens, _computeStream))
+            {
+                _gpu.LaunchMatMulBatchPreQuantized(GgufType.Q8_0, dBase + L.OffAudioProj_W, dBase + L.OffAudioProj_B, _dQ8Q, _dQ8DS, _dY, _dTmp, Dim, Dim, totalTokens, default, _computeStream);
+            }
+            else
+            {
+                _gpu.CastF32ToF16(_dY, _dX16, totalTokens * Dim, _computeStream);
+                LaunchF16Linear(dBase + L.OffAudioProj_W, dBase + L.OffAudioProj_B, _dX16, _dY, _dTmp, Dim, Dim, totalTokens);
+            }
             LaunchVecAdd(_dX, _dTmp, totalTokens * Dim);
             if (prof) { _gpu.StreamSynchronize(_computeStream); tAud = swP!.ElapsedMilliseconds; swP.Restart(); }
 
@@ -749,16 +1094,38 @@ public sealed unsafe partial class WanInfiniteTalkDiT
                 IntPtr dYTile = _dY + offBytes;
                 IntPtr dTmpTile = _dTmp + offBytes;
 
-                LaunchAdaLn(dXTile, dYTile, dShift1, dScale1, cnt, Dim);
-                bool tyPreQ = _gpu.TryQuantizeInputQ8_1(dYTile, _dQ8Q, _dQ8DS, Dim, cnt, _computeStream);
+                bool tyPreQ;
                 bool tyF16 = false;
                 void EnsureTYF16() { if (!tyF16) { _gpu.CastF32ToF16(dYTile, _dX16, cnt * Dim, _computeStream); tyF16 = true; } }
+                if (useFusedOps)
+                {
+                    IntPtr dstF16 = (runLora && blk.Ffn0.Lora != null) ? _dX16 : IntPtr.Zero;
+                    LaunchAdaLnQ8F16(dXTile, _dQ8Q, _dQ8DS, dstF16, dShift1, dScale1, cnt, Dim);
+                    tyPreQ = true;
+                    tyF16 = (dstF16 != IntPtr.Zero);
+                }
+                else
+                {
+                    LaunchAdaLn(dXTile, dYTile, dShift1, dScale1, cnt, Dim);
+                    tyPreQ = _gpu.TryQuantizeInputQ8_1(dYTile, _dQ8Q, _dQ8DS, Dim, cnt, _computeStream);
+                }
                 LaunchBaseLinear(blk.Ffn0, dBase + L.OffFfn0_W, dBase + L.OffFfn0_B, dYTile, _dFfn, Dim, FfnDim, cnt, tyPreQ, _dX16, EnsureTYF16, dBase + L.OffFfn0_LD, dBase + L.OffFfn0_LU, runLora);
-                LaunchGelu(_dFfn, cnt * FfnDim);
 
-                bool tfPreQ = _gpu.TryQuantizeInputQ8_1(_dFfn, _dQ8Q, _dQ8DS, FfnDim, cnt, _computeStream);
+                bool tfPreQ;
                 bool tfF16 = false;
                 void EnsureTFF16() { if (!tfF16) { _gpu.CastF32ToF16(_dFfn, _dX16, cnt * FfnDim, _computeStream); tfF16 = true; } }
+                if (useFusedOps)
+                {
+                    IntPtr dstF16 = (runLora && blk.Ffn2.Lora != null) ? _dX16 : IntPtr.Zero;
+                    LaunchGeluQ8F16(_dFfn, _dQ8Q, _dQ8DS, dstF16, cnt, FfnDim);
+                    tfPreQ = true;
+                    tfF16 = (dstF16 != IntPtr.Zero);
+                }
+                else
+                {
+                    LaunchGelu(_dFfn, cnt * FfnDim);
+                    tfPreQ = _gpu.TryQuantizeInputQ8_1(_dFfn, _dQ8Q, _dQ8DS, FfnDim, cnt, _computeStream);
+                }
                 LaunchBaseLinear(blk.Ffn2, dBase + L.OffFfn2_W, dBase + L.OffFfn2_B, _dFfn, dTmpTile, FfnDim, Dim, cnt, tfPreQ, _dX16, EnsureTFF16, dBase + L.OffFfn2_LD, dBase + L.OffFfn2_LU, runLora);
                 LaunchResidualGated(dXTile, dTmpTile, dGate1, cnt * Dim, Dim);
             }
@@ -844,6 +1211,58 @@ public sealed unsafe partial class WanInfiniteTalkDiT
         }
     }
 
+    private void LaunchAttnBiSage2(IntPtr dQ16, IntPtr dK16, IntPtr dV16, IntPtr dOut, int numTokens, int spatialTokens, float scale, bool useSparge)
+    {
+        int nH = NumHeads, nt = numTokens, st = spatialTokens;
+        float sc = scale;
+        IntPtr dMuK = _dSageMuK, dQS8 = _dSageQS8, dKS8 = _dSageKS8, dQSc = _dSageQScale, dKSc = _dSageKScale;
+        IntPtr dQM = _dSpargeQMeans, dKM = _dSpargeKMeans, dSpMask = _dSpargeMask;
+
+        // 1. Per-head SmoothK mean -> muK[nH, 128]
+        void** argsMu = stackalloc void*[4];
+        argsMu[0] = &dK16; argsMu[1] = &dMuK; argsMu[2] = &nt; argsMu[3] = &nH;
+        _gpu!.LaunchKernel(_fnSage2KMean, (uint)nH, 1, 1, 128, 1, 1, 0, _computeStream, (IntPtr)argsMu, "sage2_compute_k_mean_f16");
+
+        // 2. Per-token INT8 quantize Q and (K - muK)
+        void** argsQ = stackalloc void*[9];
+        argsQ[0] = &dQ16; argsQ[1] = &dK16; argsQ[2] = &dMuK;
+        argsQ[3] = &dQS8; argsQ[4] = &dKS8;
+        argsQ[5] = &dQSc; argsQ[6] = &dKSc;
+        argsQ[7] = &nt; argsQ[8] = &nH;
+        _gpu.LaunchKernel(_fnSage2QuantQk, (uint)nH, (uint)((numTokens + 7) / 8), 1, 256, 1, 1, 0, _computeStream, (IntPtr)argsQ, "sage2_quant_qk_f16_to_s8");
+
+        IntPtr dMask = IntPtr.Zero;
+        int wpr = 0;
+        if (useSparge)
+        {
+            int nQBlk = (numTokens + 127) >> 7;
+            int nKBlk = (numTokens + 31) >> 5;
+            wpr = (nKBlk + 31) >> 5;
+            int rad = _spargeLocalRadius;
+            float tau = _spargeTau;
+
+            void** argsBm = stackalloc void*[8];
+            argsBm[0] = &dQ16; argsBm[1] = &dK16; argsBm[2] = &dQM; argsBm[3] = &dKM;
+            argsBm[4] = &nt; argsBm[5] = &nH; argsBm[6] = &nQBlk; argsBm[7] = &nKBlk;
+            _gpu.LaunchKernel(_fnSpargeBlockMeans, (uint)nH, (uint)Math.Max(nQBlk, nKBlk), 1, 128, 1, 1, 0, _computeStream, (IntPtr)argsBm, "sparge_block_means_f16");
+
+            void** argsM = stackalloc void*[11];
+            argsM[0] = &dQM; argsM[1] = &dKM; argsM[2] = &dSpMask;
+            argsM[3] = &nH; argsM[4] = &nQBlk; argsM[5] = &nKBlk; argsM[6] = &wpr;
+            argsM[7] = &st; argsM[8] = &rad; argsM[9] = &sc; argsM[10] = &tau;
+            _gpu.LaunchKernel(_fnSpargeBuildMask, (uint)nH, (uint)nQBlk, 1, 128, 1, 1, 0, _computeStream, (IntPtr)argsM, "sparge_build_tile_mask_f32");
+            dMask = dSpMask;
+        }
+
+        // 3. SageAttention2++ INT8 QK + FP16 PV FlashAttention-2 (+ optional SpargeAttn tile mask)
+        void** argsA = stackalloc void*[11];
+        argsA[0] = &dQS8; argsA[1] = &dKS8; argsA[2] = &dV16;
+        argsA[3] = &dQSc; argsA[4] = &dKSc;
+        argsA[5] = &dMask; argsA[6] = &wpr;
+        argsA[7] = &dOut; argsA[8] = &nH; argsA[9] = &nt; argsA[10] = &sc;
+        _gpu.LaunchKernel(_fnSage2AttnBi, (uint)nH, (uint)((numTokens + 127) / 128), 1, 256, 1, 1, 0, _computeStream, (IntPtr)argsA, "attention_bidirectional_sage2_batch");
+    }
+
     private void LaunchAttnBiFlashF16(IntPtr dQ16, IntPtr dK16, IntPtr dV16, IntPtr dOut, int numTokens, float scale)
     {
         int nH = NumHeads, hd = HeadDim, nt = numTokens;
@@ -899,6 +1318,36 @@ public sealed unsafe partial class WanInfiniteTalkDiT
         void** args = stackalloc void*[7];
         args[0] = &dData; args[1] = &dPos; args[2] = &tt; args[3] = &nH; args[4] = &hd; args[5] = &pl; args[6] = &theta;
         _gpu!.LaunchKernel(_fnRoPE1D, (uint)totalTokens, (uint)NumHeads, 1, (uint)(HeadDim / 2), 1, 1, 0, _computeStream, (IntPtr)args, "rope_1d_positions_f32");
+    }
+
+    private void LaunchRmsNormRoPE3DF16(IntPtr dSrc, IntPtr dNormW, IntPtr dDstF16, int totalTokens)
+    {
+        int tt = totalTokens, nH = NumHeads, ld = Dim;
+        float eps = 1e-6f;
+        IntPtr dCos = _dRopeCos, dSin = _dRopeSin;
+        void** args = stackalloc void*[9];
+        args[0] = &dSrc; args[1] = &dNormW; args[2] = &dCos; args[3] = &dSin; args[4] = &dDstF16;
+        args[5] = &tt; args[6] = &nH; args[7] = &ld; args[8] = &eps;
+        _gpu!.LaunchKernel(_fnRmsNormRoPE3DF16, (uint)totalTokens, 1, 1, 256, 1, 1, 0, _computeStream, (IntPtr)args, "wan_rmsnorm_rope3d_f16");
+    }
+
+    private void LaunchAdaLnQ8F16(IntPtr dSrc, IntPtr dQ8Q, IntPtr dQ8DS, IntPtr dDstF16, IntPtr dShift, IntPtr dScale, int tokens, int dim)
+    {
+        int lt = tokens, ld = dim;
+        void** args = stackalloc void*[8];
+        args[0] = &dSrc; args[1] = &dQ8Q; args[2] = &dQ8DS; args[3] = &dDstF16;
+        args[4] = &dShift; args[5] = &dScale; args[6] = &lt; args[7] = &ld;
+        _gpu!.LaunchKernel(_fnAdaLnQ8F16, (uint)tokens, 1, 1, 256, 1, 1, 0, _computeStream, (IntPtr)args, "wan_adaln_q8_1_f16");
+    }
+
+    private void LaunchGeluQ8F16(IntPtr dSrc, IntPtr dQ8Q, IntPtr dQ8DS, IntPtr dDstF16, int tokens, int dim)
+    {
+        int lt = tokens, ld = dim;
+        uint gx = (uint)(((dim >> 5) + 31) / 32);
+        void** args = stackalloc void*[6];
+        args[0] = &dSrc; args[1] = &dQ8Q; args[2] = &dQ8DS; args[3] = &dDstF16;
+        args[4] = &lt; args[5] = &ld;
+        _gpu!.LaunchKernel(_fnGeluQ8F16, gx, (uint)tokens, 1, 256, 1, 1, 0, _computeStream, (IntPtr)args, "wan_gelu_q8_1_f16");
     }
 
     private void LaunchRoPE3D(IntPtr dQk, int totalTokens)
@@ -971,6 +1420,7 @@ public sealed unsafe partial class WanInfiniteTalkDiT
         try
         {
             _gpu.Synchronize();
+            FreeResidentBlocks();
             for (int i = 0; i < 2; i++)
             {
                 if (_slotReadyEv[i] != IntPtr.Zero) { _gpu.DestroyEvent(_slotReadyEv[i]); _slotReadyEv[i] = IntPtr.Zero; }
@@ -988,6 +1438,8 @@ public sealed unsafe partial class WanInfiniteTalkDiT
             FreeDev(ref _dRopeCos); FreeDev(ref _dRopeSin);
             FreeDev(ref _dLoraMid); FreeDev(ref _dLoraMid16);
             FreeDev(ref _dQ8Q); FreeDev(ref _dQ8DS);
+            FreeDev(ref _dSageMuK); FreeDev(ref _dSageQS8); FreeDev(ref _dSageKS8); FreeDev(ref _dSageQScale); FreeDev(ref _dSageKScale);
+            FreeDev(ref _dSpargeQMeans); FreeDev(ref _dSpargeKMeans); FreeDev(ref _dSpargeMask);
         }
         finally
         {

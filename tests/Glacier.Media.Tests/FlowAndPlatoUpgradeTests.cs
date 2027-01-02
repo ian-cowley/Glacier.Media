@@ -1042,6 +1042,78 @@ public sealed class FlowAndPlatoUpgradeTests
         Assert.True(speedup > 2.0, $"Expected >2x SgemmNT speedup over scalar loop, got {speedup:F2}x");
     }
 
+    [Fact]
+    public void DiTStepForecaster_MagCache_DisabledOnDistilledLowStepRuns()
+    {
+        var forecaster = new DiTStepForecaster(new DiTStepForecasterOptions
+        {
+            Mode = DiTForecastMode.MagCache,
+            Threshold = 0.25f,
+            WarmupSteps = 1,
+            MaxConsecutiveSkips = 4,
+            ForceFinalStepFull = true,
+        });
+
+        const int dim = 64;
+        forecaster.BeginTrajectory(totalSteps: 8, residualLength: dim);
+        var probe = new float[dim];
+        var residual = new float[dim];
+        Array.Fill(probe, 1.0f);
+        Array.Fill(residual, 0.5f);
+
+        for (int step = 0; step < 8; step++)
+        {
+            bool skipped = forecaster.ShouldSkipRemainingBlocks(step, 1.0f - step / 8.0f, probe);
+            Assert.False(skipped, $"MagCache must remain strictly OFF for distilled 8-step runs (step {step}).");
+            forecaster.RecordFullResidual(1.0f - step / 8.0f, residual);
+        }
+
+        Assert.Equal(0, forecaster.CacheHits);
+        Assert.Equal(8, forecaster.FullEvaluations);
+    }
+
+    [Fact]
+    public void DiTStepForecaster_MagCache_SkipsWhenMagnitudeStableAndRecomputesOnJump()
+    {
+        var forecaster = new DiTStepForecaster(new DiTStepForecasterOptions
+        {
+            Mode = DiTForecastMode.MagCache,
+            Threshold = 0.15f,
+            WarmupSteps = 1,
+            MaxConsecutiveSkips = 4,
+            ForceFinalStepFull = true,
+        });
+
+        const int dim = 64;
+        const int totalSteps = 20;
+        forecaster.BeginTrajectory(totalSteps: totalSteps, residualLength: dim);
+        var probe = new float[dim];
+        var residual = new float[dim];
+        Array.Fill(residual, 0.25f);
+
+        bool skippedStable = false;
+        bool recomputedOnJump = false;
+        for (int step = 0; step < totalSteps; step++)
+        {
+            float amp = step == 10 ? 3.5f : (1.0f + 0.01f * (step % 3));
+            Array.Fill(probe, amp);
+            bool skipped = forecaster.ShouldSkipRemainingBlocks(step, 1.0f - step / (float)totalSteps, probe);
+            if (step == 10)
+                recomputedOnJump = !skipped;
+            else if (step >= 1 && step < totalSteps - 1 && skipped)
+                skippedStable = true;
+            else if (step == totalSteps - 1)
+                Assert.False(skipped, "Final step must force full evaluation.");
+
+            if (!skipped)
+                forecaster.RecordFullResidual(1.0f - step / (float)totalSteps, residual);
+        }
+
+        Assert.True(skippedStable, "MagCache should skip blocks on stable-magnitude 20-step trajectories.");
+        Assert.True(recomputedOnJump, "MagCache must force full recomputation on a large magnitude jump.");
+        Assert.True(forecaster.CacheHits > 0);
+    }
+
     #endregion
 
     private static float[] RandomArray(int len, Random rng, float amplitude = 1.0f)
