@@ -148,8 +148,10 @@ public sealed class CinemaAudioMixer
             float gAmb = 1.0f + duckAmount * (ambDuckFloor - 1.0f);
             if (gScore < minScoreGain) minScoreGain = gScore;
 
-            master[i] = dL + busFoley[i] + busAmbience[i] * gAmb + busScore[i] * gScore;
-            master[i + 1] = dR + busFoley[i + 1] + busAmbience[i + 1] * gAmb + busScore[i + 1] * gScore;
+            float sL = dL + busFoley[i] + busAmbience[i] * gAmb + busScore[i] * gScore;
+            float sR = dR + busFoley[i + 1] + busAmbience[i + 1] * gAmb + busScore[i + 1] * gScore;
+            master[i] = float.IsFinite(sL) ? sL : 0f;
+            master[i + 1] = float.IsFinite(sR) ? sR : 0f;
         }
 
         // K-weighted integrated loudness normalization to TargetLufs

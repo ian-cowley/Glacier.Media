@@ -2,6 +2,12 @@
 
 All notable changes to `Glacier.Media` are documented here.
 
+## v1.18.1 (2027-01-02)
+
+- **Fix FP32 `sin(pi)` `NaN` in `CinemaSoundscapeSynthesizer` & Bus-Sum Sanitization (`CinemaAudioMixer`):**
+  - Clamped `MathF.Sin(...)` base `>= 0` before fractional `MathF.Pow(..., 1.4f)` in `GenerateDarkCelloScore` (and `WetDogShake`), eliminating the note-boundary `NaN` that poisoned the 1-pole low-pass filter on long cues (e.g. `80.90 s`, `climaxSec = 53.77`).
+  - Added per-sample `float.IsFinite` guard on `CinemaAudioMixer.Mix` master bus summation and added regression test `GenerateDarkCelloScore_LongDurationBoundary_ZeroNonFiniteAndAudibleTail` in `CinemaAudioMixerTests`.
+
 ## v1.18.0 (2027-01-02)
 
 - **Standalone Wan 2.2 I2V A14B MoE Pipeline (`Wan22I2vPipeline`, `WanInfiniteTalkDiT`, `.Gpu`, `.Metal`, `Wan22I2vTests`):**

@@ -220,7 +220,7 @@ public static class CinemaSoundscapeSynthesizer
                 {
                     float t = (float)f / SampleRate;
                     float env = MathF.Sin(MathF.PI * Math.Clamp(t / (float)durationSec, 0f, 1f));
-                    float shakeMod = MathF.Pow(0.5f + 0.5f * MathF.Sin(2f * MathF.PI * 11.5f * t), 2f);
+                    float shakeMod = MathF.Pow(MathF.Max(0f, 0.5f + 0.5f * MathF.Sin(2f * MathF.PI * 11.5f * t)), 2f);
                     float pan = 0.5f + 0.4f * MathF.Sin(2f * MathF.PI * 11.5f * t);
                     float nL = NextWhite(rng);
                     float nR = NextWhite(rng);
@@ -290,7 +290,7 @@ public static class CinemaSoundscapeSynthesizer
             double noteDur = Math.Max(4.0, climaxSec / motifNotes.Length);
             int idx = Math.Min(motifNotes.Length - 1, (int)(t / noteDur));
             double noteU = (t - idx * noteDur) / noteDur;
-            float noteEnv = MathF.Pow(MathF.Sin((float)(Math.PI * Math.Clamp(noteU, 0.0, 1.0))), 1.4f);
+            float noteEnv = MathF.Pow(MathF.Max(0f, MathF.Sin((float)(Math.PI * Math.Clamp(noteU, 0.0, 1.0)))), 1.4f);
             double mf = motifNotes[idx] * vib;
             mPhase1 += 2.0 * Math.PI * mf / SampleRate;
             mPhase2 += 2.0 * Math.PI * (mf * 1.0025) / SampleRate;

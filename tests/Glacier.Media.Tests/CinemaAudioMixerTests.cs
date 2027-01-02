@@ -97,6 +97,30 @@ public sealed class CinemaAudioMixerTests
             CheckStem(kind.ToString(), CinemaSoundscapeSynthesizer.GenerateFoleyEvent(kind, 1.0));
     }
 
+    [Fact]
+    public void GenerateDarkCelloScore_LongDurationBoundary_ZeroNonFiniteAndAudibleTail()
+    {
+        float[] score = CinemaSoundscapeSynthesizer.GenerateDarkCelloScore(80.8975, climaxSec: 53.77, seed: 505);
+        int sr = CinemaSoundscapeSynthesizer.SampleRate;
+        for (int i = 0; i < score.Length; i++)
+            Assert.True(float.IsFinite(score[i]), $"Non-finite sample at index {i} ({i / (double)(sr * 2):F4}s)");
+
+        double midRms = WindowRms(score, sr, 30.0, 40.0);
+        double climaxRms = WindowRms(score, sr, 54.0, 56.5);
+        _output.WriteLine($"Score midRMS(30-40s)={midRms:F5}, climaxRMS(54-56.5s)={climaxRms:F5}");
+        Assert.True(midRms > 1e-3, $"Mid score section silent/too quiet: {midRms}");
+        Assert.True(climaxRms > 1e-3, $"Climax score section silent/too quiet: {climaxRms}");
+    }
+
+    private static double WindowRms(float[] stereo, int sr, double startSec, double endSec)
+    {
+        int s = Math.Max(0, (int)(startSec * sr) * 2);
+        int e = Math.Min(stereo.Length, (int)(endSec * sr) * 2);
+        double sumSq = 0;
+        for (int i = s; i < e; i++) sumSq += (double)stereo[i] * stereo[i];
+        return Math.Sqrt(sumSq / Math.Max(1, e - s));
+    }
+
     private void CheckStem(string name, float[] stereo)
     {
         double sumSq = 0;
